@@ -1,0 +1,43 @@
+enum First { A, B(int32 x) }
+enum Second { A, C }
+First!int32 first() { fail .A; }
+Second!int32 second() { fail .C; }
+!int32 both(bool b) { return if (b) try first() else try second(); }
+
+int32 plain() {
+    _ = try first();                              // error: 'plain' cannot fail, so 'try' is not allowed in it
+    fail First.A;                                 // error: 'plain' cannot fail, so 'fail' is not allowed in it
+}
+First!int32 wrong() { return try second(); }      // error: 'wrong' fails with a First, and this error is a Second
+First!int32 other() { fail Second.C; }            // error: 'other' fails with a First, and this error is a Second
+!int32 number() { fail 5; }                       // error: an error is an enum, not a whole number
+!int32 unknown() { fail .A; }                     // error: the enum of '.A' is not known here
+!int32 forever() { return try forever(); }        // error: the errors of 'forever' depend on this call
+!int32 ping() { return try pong(); }
+!int32 pong() { return try ping(); }              // error: the errors of 'ping' depend on this call
+First!int32 named(int32 n) { return if (n == 0) 1 else try named(n - 1); }
+int32!int32 bad() { return 1; }                   // error: an error is an enum, not 'int32'
+!int32 noEnd(bool b) { if (b) { return 1; } }     // error: must return an int32 on every path
+void takes(!int32() f) {}                         // error: the error type must be named here
+extern "C" First!int32 outside();                 // error: C has no error results
+!int32 untried() { return first(); }              // error: this can be an error
+
+void uses(bool b) {
+    first();                                      // error: this call can fail, and its error is not handled
+    _ = first() + 1;                              // error: 'First!int32'
+    int32 a = first();                            // error: expected an int32, found a First!int32
+    _ = plain() catch (e) 1;                      // error: this cannot fail, so there is nothing to catch
+    _ = first() catch (e) true;                   // error: expected an int32, found a bool
+    _ = first() catch (e) { };                    // error: this block must not reach its end
+    _ = both(b) catch (e) switch (e) {            // error: this 'switch' has no case for '.A'
+        .B(x) => x, .C => 1, .A => 2,             // error: 'A' is an error of more than one enum here
+    };
+    _ = both(b) catch (e) switch (e) { .B(x) => x, .C => 1, else => 2, };
+    errdefer takes2();                            // error: 'uses' cannot fail, so this never runs
+}
+void takes2() {}
+!void inDefer() {
+    defer { _ = try first(); }                    // error: 'try' is not allowed inside 'defer'
+    errdefer { fail First.A; }                    // error: 'fail' is not allowed inside 'defer'
+    _ = try plain();                              // error: this cannot fail
+}

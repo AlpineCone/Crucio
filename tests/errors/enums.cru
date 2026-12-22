@@ -1,0 +1,78 @@
+enum Color { Red, Green, Blue }
+enum Shape { Circle(int32 radius), Rect(int32 w, int32 h), Empty }
+enum Twice { A, A }                               // error: 'Twice' already has a value 'A'
+enum Same { A = 1, B = 1 }                        // error: another value of 'Same' has the same number
+enum Tight : uint8 { A = 255, B }                 // error: the number of 'B' does not fit in 'uint8'
+enum Data : uint8 { A(int32 x) }                  // error: only an enum without data can have an integer type
+enum Numbered { A(int32 x) = 4 }                  // error: a value with data cannot have a number
+enum Real : float32 { A }                         // error: an enum can have one integer type
+enum Self1 { A(Self1 inner), B }                  // error: 'Self1' would contain itself
+enum Loop { A([2]Hold inner), B }                 // error: 'Hold' would contain itself
+struct Hold { ?Loop loop; }
+enum Clash { A, void f() {} void f() {} }         // error: 'Clash' already has a method 'f'
+type Hue = Color;
+extern "C" int32 paint(Color c);
+extern "C" int32 draw(Shape s);                   // error: passing 'Shape' to or from C is not supported yet
+Color free = .Red;
+
+int32 values(Color c, Shape s, ?Color o) {
+    _ = .Red;                                     // error: the enum of '.Red' is not known here
+    _ = Color.Pink;                               // error: 'Color' has no value 'Pink'
+    _ = Shape.Circle;                             // error: 'Circle' has 1 value of data, and 0 are given
+    _ = Shape.Circle(1, 2);                       // error: 'Circle' has 1 value of data, and 2 are given
+    _ = Shape.Circle(true);                       // error: expected an int32, found a bool
+    _ = Color.Red(1);                             // error: 'Red' has no data
+    _ = Hue.Red;
+    int32 a = .Red;                               // error: expected an int32, found the value '.Red' of an enum
+    int32 b = c;                                  // error: expected an int32, found a Color
+    _ = c == s;                                   // error: 'Color' and 'Shape' do not mix
+    _ = c < c;                                    // error: '<' does not work on 'Color'
+    _ = c + 1;                                    // error: expected a Color, found a whole number
+    _ = cast<int32>(s);                           // error: there is no conversion from 'Shape' to 'int32'
+    _ = cast<Color>(3);                           // error: no value of 'Color' has this number
+    _ = cast<int8>(Color.Blue);
+    _ = c.Red;                                    // error: a Color has no 'Red'
+    return if (c == .Red) 1 else 2;
+}
+
+int32 switches(Color c, Shape s, int32 n, uint8 b, bool f, string t, ?Color o, float32 r, char8 h) {
+    _ = switch (c) { .Red => 1, .Green => 2, };   // error: this 'switch' has no case for '.Blue'
+    _ = switch (c) { .Red, .Green, .Blue => 1, else => 2, }; // error: the 'else' can never match
+    _ = switch (c) { .Red, .Red => 1, else => 2, }; // error: this case can never match
+    _ = switch (c) { .Pink => 1, else => 2, };    // error: 'Color' has no value 'Pink'
+    _ = switch (c) { .Red => 1, else => 2, .Blue => 3, }; // error: it comes after 'else'
+    _ = switch (c) { 1 => 1, else => 2, };        // error: expected a Color, found a whole number
+    _ = switch (n) { 1 => 1, };                   // error: does not cover every int32
+    _ = switch (n) { 1..=5 => 1, 3 => 2, else => 3, }; // error: this case can never match
+    _ = switch (n) { 1..=5, 6..=9 => 1, 2..=8 => 2, else => 3, }; // error: this case can never match
+    _ = switch (n) { 5..=1 => 1, else => 2, };    // error: this range is empty
+    _ = switch (n) { .Red => 1, else => 2, };     // error: '.Red' is a value of an enum
+    _ = switch (b) { 0..=127 => 1, 128..=255 => 2, else => 3, }; // error: the 'else' can never match
+    _ = switch (b) { 0..=127 => 1, 129..=255 => 2, }; // error: does not cover every uint8
+    _ = switch (b) { 256 => 1, else => 2, };      // error: 256 does not fit in 'uint8'
+    _ = switch (f) { true => 1, };                // error: does not cover every bool
+    _ = switch (t) { "a" => 1, };                 // error: does not cover every string
+    _ = switch (t) { "a", "a" => 1, else => 2, }; // error: this case can never match
+    _ = switch (o) { .Red => 1, else => 2, };     // error: a 'switch' does not work on '?Color'
+    _ = switch (s) { .Circle(x, y) => 1, else => 2, }; // error: 'Circle' has 1 value of data, and 2 are named here
+    _ = switch (s) { .Empty(a) => 1, else => 2, }; // error: 'Empty' has 0 values of data, and 1 are named here
+    _ = switch (s) { .Circle(a), .Rect(a, z) => 1, else => 2, }; // error: must be the only one of its arm // error: must be the only one of its arm // error: 'a' is already declared
+    _ = switch (s) { .Circle(*var a) => 1, else => 2, }; // error: cannot point into this: 's' is immutable
+    _ = switch (c) { .Red => 1, else => true, };  // error: expected a bool, found a whole number
+    _ = switch (c) { .Red => { } else => 1, };    // error: this block must not reach its end
+    switch (c) { .Red => 1, else => {} }          // error: this value is not used
+    switch (c) { .Red => { return 1; } else => { return 2; } }
+}
+
+void pointers() {
+    var s = Shape.Circle(1);
+    switch (s) {
+        .Circle(*r) => {
+            s = .Empty;                           // error: a pointer of this 'switch' points into 's'
+            _ = &var s;                           // error: a pointer of this 'switch' points into 's'
+        }
+        else => { s = .Empty; }
+    }
+    s = .Empty;
+}
+void main() {}

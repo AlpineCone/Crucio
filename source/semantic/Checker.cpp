@@ -46,6 +46,9 @@ public:
         for (StructInfo& info : program.structs) {
             resolveStruct(info);
         }
+        for (EnumInfo& info : program.enums) {
+            resolveEnum(info);
+        }
         for (const auto& [type, range] : pendingArrays) {
             checkArraySize(type, range);
         }
@@ -59,8 +62,9 @@ public:
         for (auto& [declaration, global] : globalDeclarations) {
             resolveGlobal(*global);
         }
-        for (Function& function : program.functions) {
-            checkBody(function);
+        // By index, because sets of errors may be added while this runs.
+        for (size_t i = 0; i < program.functions.size(); ++i) {
+            checkBody(program.functions[i]);
         }
         checkMain();
     }
@@ -86,8 +90,11 @@ private:
     /// checked.
     std::vector<std::pair<const Type*, SourceRange>> pendingArrays;
     bool structsDone = false;
+    std::map<std::vector<const Type*>, const Type*> errorSets;
+    /// How many bodies are being checked, each because the last one needs its errors.
+    int bodyDepth = 0;
     std::map<const Global*, bool> globalsDone; ///< False while being resolved.
-    StructInfo* currentStruct = nullptr;
+    TypeInfo* currentType = nullptr;
     /// The expression that is being called, rather than used as a value.
     const Node* calledNode = nullptr;
 
@@ -233,6 +240,26 @@ private:
             }
             break;
         }
+        case NodeKind::EnumDecl: {
+            const auto& declaration = *as<EnumDecl>(item);
+            checkModifiers(declaration.modifiers);
+            if (!declaration.generics.empty()) {
+                unsupported(item, "generic types are");
+                break;
+            }
+            if (declaration.isResource) {
+                unsupported(item, "resources are");
+                break;
+            }
+            EnumInfo& info = program.enums.emplace_back();
+            info.name = declaration.name.text;
+            info.declaration = &declaration;
+            info.type = types.enumeration(info.name, &info);
+            if (declaration.name) {
+                declare(declaration.name, {.type = info.type});
+            }
+            break;
+        }
         case NodeKind::GlobalDecl: {
             const auto& declaration = *as<GlobalDecl>(item);
             checkModifiers(declaration.modifiers);
@@ -264,7 +291,6 @@ private:
             break;
         case NodeKind::ImportDecl:
         case NodeKind::HeaderImportDecl: unsupported(item, "imports are"); break;
-        case NodeKind::EnumDecl: unsupported(item, "enums are"); break;
         case NodeKind::UnionDecl: unsupported(item, "unions are"); break;
         case NodeKind::InterfaceDecl: unsupported(item, "interfaces are"); break;
         case NodeKind::TestDecl: unsupported(item, "tests are"); break;
@@ -272,7 +298,7 @@ private:
         }
     }
 
-    Function* declareFunction(const FunctionDecl& declaration, StructInfo* owner, bool isExtern) {
+    Function* declareFunction(const FunctionDecl& declaration, TypeInfo* owner, bool isExtern) {
         checkModifiers(declaration.modifiers);
         Function& function = program.functions.emplace_back();
         function.name = declaration.name.text;
@@ -325,10 +351,29 @@ private:
             }
             return types.function(result, parameters);
         }
-        case NodeKind::ResultType: unsupported(node, "error results are"); return types.error;
+        case NodeKind::ResultType: {
+            const auto& result = *as<ResultType>(node);
+            const Type* value = resolveType(result.value);
+            if (result.error == nullptr) {
+                errorWithHint(rangeOf(node), "the error type must be named here",
+                              "only a function with a body can leave it out");
+                return types.error;
+            }
+            const Type* failure = resolveErrorType(result.error);
+            return types.result(value, failure);
+        }
         case NodeKind::ErrorNode: return types.error;
         default: error(rangeOf(node), "expected a type"); return types.error;
         }
+    }
+
+    const Type* resolveErrorType(const Node* node) {
+        const Type* type = resolveType(node);
+        if (!type->isError() && !type->is(TypeKind::Enum)) {
+            error(rangeOf(node), "an error is an enum, not {}", quoted(type));
+            return types.error;
+        }
+        return type;
     }
 
     /// Resolves a type that must have values, so not `void` or `never`.
@@ -351,9 +396,9 @@ private:
             return;
         }
         symbol.isBusy = true;
-        StructInfo* const outer = std::exchange(currentStruct, nullptr);
+        TypeInfo* const outer = std::exchange(currentType, nullptr);
         const Type* target = resolveType(symbol.alias->target);
-        currentStruct = outer;
+        currentType = outer;
         if (symbol.type == nullptr) {
             symbol.type = target;
         }
@@ -377,11 +422,11 @@ private:
             return types.error;
         }
         if (name.text == "Self") {
-            if (currentStruct == nullptr) {
+            if (currentType == nullptr) {
                 error(rangeOf(&named), "'Self' has a meaning only inside a type");
                 return types.error;
             }
-            return currentStruct->type;
+            return currentType->type;
         }
         if (const Type* builtin = types.find(name.text)) {
             if (builtin->is(TypeKind::Float) && builtin->bits == 128 && !program.hasFloat128) {
@@ -442,20 +487,195 @@ private:
         return value->integer->getZExtValue();
     }
 
-    void resolveStruct(StructInfo& info) {
-        if (info.state != StructInfo::State::New) {
+    void declareMethod(const FunctionDecl& declaration, TypeInfo& info) {
+        Function* function = declareFunction(declaration, &info, false);
+        if (declaration.name && !info.methods.emplace(declaration.name.text, function).second) {
+            error(rangeOf(declaration.name), "'{}' already has a method '{}'", info.name,
+                  declaration.name.text);
+        }
+    }
+
+    /// What declares the methods of a type, or null if it has none.
+    TypeInfo* infoOf(const Type* type) {
+        if (type->is(TypeKind::Struct)) {
+            resolveStruct(*type->structure);
+            return type->structure;
+        }
+        if (type->is(TypeKind::Enum)) {
+            resolveEnum(*type->enumeration);
+            return type->enumeration;
+        }
+        return nullptr;
+    }
+
+    void resolveEnum(EnumInfo& info) {
+        if (info.state != State::New) {
             return;
         }
-        info.state = StructInfo::State::Busy;
-        StructInfo* const outer = std::exchange(currentStruct, &info);
+        info.state = State::Busy;
+        TypeInfo* const outer = std::exchange(currentType, &info);
+        const EnumDecl& declaration = *info.declaration;
+        const Type* named = nullptr;
+        for (const Node* base : declaration.bases) {
+            const Type* type = resolveType(base);
+            if (type->isError()) {
+                named = types.int32; // Already reported.
+            } else if (!type->is(TypeKind::Integer) || named != nullptr) {
+                error(rangeOf(base), "an enum can have one integer type, and interfaces are not supported yet");
+            } else {
+                named = type;
+            }
+        }
+        std::vector<Variant> variants;
+        std::vector<APSInt> values;
+        for (const Node* member : declaration.members) {
+            if (const auto* method = as<FunctionDecl>(member)) {
+                declareMethod(*method, info);
+            } else if (const auto* variant = as<VariantDecl>(member); variant != nullptr && variant->name) {
+                declareVariant(*variant, info, named, variants, values);
+            }
+        }
+        for (const Variant& variant : variants) {
+            if (const auto method = info.methods.find(variant.name); method != info.methods.end()) {
+                error(rangeOf(method->second->declaration->name), "'{}' already has a value with this name",
+                      info.name);
+            }
+        }
+        if (variants.empty()) {
+            error(rangeOf(declaration.name), "'{}' needs at least one value", info.name);
+        }
+        if (info.hasPayload && named != nullptr) {
+            error(rangeOf(declaration.bases[0]), "only an enum without data can have an integer type");
+            named = nullptr;
+        }
+        finishEnum(info, variants, values, named);
+        currentType = outer;
+    }
+
+    void declareVariant(const VariantDecl& declaration, EnumInfo& info, const Type* named,
+                        std::vector<Variant>& variants, std::vector<APSInt>& values) {
+        Variant variant;
+        variant.name = declaration.name.text;
+        variant.origin = info.type;
+        variant.originIndex = static_cast<uint32_t>(variants.size());
+        if (std::ranges::contains(variants, variant.name, &Variant::name)) {
+            error(rangeOf(declaration.name), "'{}' already has a value '{}'", info.name, variant.name);
+            return;
+        }
+        std::vector<const Type*> payload;
+        for (const Parameter& parameter : declaration.payload) {
+            if (parameter.kind != Parameter::Kind::Normal || parameter.defaultValue != nullptr) {
+                error(rangeOf(declaration.name), "the data of '{}' can only have types and names", variant.name);
+                continue;
+            }
+            const Type* type = resolveValueType(parameter.type, "data is");
+            payload.push_back(isFinite(type, parameter.type) ? type : types.error);
+        }
+        info.hasPayload |= !declaration.payload.empty();
+        variant.payload = program.arena.copy(payload);
+        APSInt value = values.empty() ? APSInt(APInt(literalBits, 0), false) : values.back();
+        if (!values.empty()) {
+            ++value;
+        }
+        if (declaration.value != nullptr) {
+            Expr* given = checkConstant(declaration.value, named != nullptr ? named : types.int64,
+                                        "the number of an enum value");
+            if (given->kind == ExprKind::Integer) {
+                value = widened(*given->integer);
+            }
+            if (!declaration.payload.empty()) {
+                error(given->range, "a value with data cannot have a number");
+            }
+        }
+        if (named != nullptr && !fits(value, named)) {
+            error(rangeOf(declaration.name), "the number of '{}' does not fit in {}", variant.name, quoted(named));
+        }
+        if (std::ranges::contains(values, value)) {
+            error(rangeOf(declaration.name), "another value of '{}' has the same number", info.name);
+        }
+        variants.push_back(variant);
+        values.push_back(value);
+    }
+
+    /// Chooses how the variants are told apart in memory.
+    void finishEnum(EnumInfo& info, std::vector<Variant>& variants, std::vector<APSInt>& values,
+                    const Type* named) {
+        if (info.hasPayload || values.size() != variants.size()) {
+            values.clear();
+            for (size_t i = 0; i < variants.size(); ++i) {
+                values.emplace_back(APInt(literalBits, i), false);
+            }
+        }
+        info.tag = named;
+        if (named == nullptr) {
+            for (const std::string_view name :
+                 {"uint8", "int8", "uint16", "int16", "uint32", "int32", "uint64", "int64"}) {
+                const Type* type = types.find(name);
+                if (std::ranges::all_of(values, [&](const APSInt& value) { return fits(value, type); })) {
+                    info.tag = type;
+                    break;
+                }
+            }
+        }
+        if (info.tag == nullptr) {
+            error(rangeOf(info.declaration->name), "no integer type can hold the numbers of '{}'", info.name);
+            info.tag = types.int64;
+        }
+        for (size_t i = 0; i < variants.size(); ++i) {
+            variants[i].value = &program.integers.emplace_back(APSInt(values[i].trunc(info.tag->bits), !info.tag->isSigned));
+        }
+        info.variants = program.arena.copy(variants);
+        info.state = State::Done;
+    }
+
+    /// One type for all errors of several enums.
+    const Type* errorSet(std::vector<const Type*> members) {
+        if (members.size() == 1) {
+            return members[0];
+        }
+        // In the order of declaration, so the same errors always give one type.
+        std::ranges::sort(members, {}, [&](const Type* type) {
+            return std::pair(type->enumeration->declaration->firstToken, type);
+        });
+        const Type*& type = errorSets[members];
+        if (type != nullptr) {
+            return type;
+        }
+        EnumInfo& info = program.enums.emplace_back();
+        std::string name;
+        std::vector<Variant> variants;
+        for (const Type* member : members) {
+            name += (name.empty() ? "(" : " or ") + std::string(member->name);
+            for (const Variant& variant : member->enumeration->variants) {
+                variants.push_back(variant);
+            }
+            info.hasPayload |= member->enumeration->hasPayload;
+        }
+        info.name = program.texts.emplace_back(name.empty() ? "(no errors)" : name + ")");
+        info.members = program.arena.copy(members);
+        std::vector<APSInt> values;
+        finishEnum(info, variants, values, nullptr);
+        info.type = types.enumeration(info.name, &info);
+        return type = info.type;
+    }
+
+    /// The enums that an error type stands for.
+    static std::vector<const Type*> membersOf(const Type* failure) {
+        const EnumInfo& info = *failure->enumeration;
+        return info.declaration != nullptr ? std::vector<const Type*>{failure}
+                                           : std::vector<const Type*>(info.members.begin(), info.members.end());
+    }
+
+    void resolveStruct(StructInfo& info) {
+        if (info.state != State::New) {
+            return;
+        }
+        info.state = State::Busy;
+        TypeInfo* const outer = std::exchange(currentType, &info);
         std::vector<Field> fields;
         for (const Node* member : info.declaration->members) {
             if (const auto* method = as<FunctionDecl>(member)) {
-                Function* function = declareFunction(*method, &info, false);
-                if (method->name && !info.methods.emplace(method->name.text, function).second) {
-                    error(rangeOf(method->name), "'{}' already has a method '{}'", info.name,
-                          method->name.text);
-                }
+                declareMethod(*method, info);
                 continue;
             }
             const auto* declaration = as<FieldDecl>(member);
@@ -480,34 +700,39 @@ private:
             }
         }
         info.fields = program.arena.copy(fields);
-        info.state = StructInfo::State::Done;
-        currentStruct = outer;
+        info.state = State::Done;
+        currentType = outer;
     }
 
     /// Makes sure that the size of a struct used by value is known, or reports
     /// that it cannot be.
     bool isFinite(const Type* type, const Node* node) {
-        while (type->is(TypeKind::Array) || type->is(TypeKind::Optional)) {
+        while (type->is(TypeKind::Array) || type->is(TypeKind::Optional) || type->is(TypeKind::Result)) {
+            if (type->is(TypeKind::Result) && !isFinite(type->failure, node)) {
+                return false;
+            }
             type = type->element;
         }
-        if (!type->is(TypeKind::Struct)) {
+        const TypeInfo* info = type->is(TypeKind::Struct) ? static_cast<const TypeInfo*>(type->structure)
+                                                          : type->enumeration;
+        if (info == nullptr) {
             return true;
         }
-        if (type->structure->state == StructInfo::State::Busy) {
+        if (info->state == State::Busy) {
             errorWithHint(rangeOf(node), std::format("'{}' would contain itself", type->name),
                           std::format("hold a pointer, as in '?*{}'", type->name));
             return false;
         }
-        resolveStruct(*type->structure);
+        infoOf(type);
         return true;
     }
 
     void checkFieldDefaults(StructInfo& info) {
-        if (info.defaults != StructInfo::State::New) {
+        if (info.defaults != State::New) {
             return;
         }
-        info.defaults = StructInfo::State::Busy;
-        StructInfo* const outer = std::exchange(currentStruct, &info);
+        info.defaults = State::Busy;
+        TypeInfo* const outer = std::exchange(currentType, &info);
         for (const Node* member : info.declaration->members) {
             const auto* field = as<FieldDecl>(member);
             if (field == nullptr || field->defaultValue == nullptr) {
@@ -520,21 +745,35 @@ private:
                 }
             }
         }
-        info.defaults = StructInfo::State::Done;
-        currentStruct = outer;
+        info.defaults = State::Done;
+        currentType = outer;
     }
 
     void resolveSignature(Function& function) {
-        if (function.result != nullptr) {
+        if (function.signature != State::New) {
             return;
         }
+        function.signature = State::Busy;
         const FunctionDecl& declaration = *function.declaration;
-        StructInfo* const outer = std::exchange(currentStruct, function.owner);
+        TypeInfo* const outer = std::exchange(currentType, function.owner);
         if (!declaration.generics.empty()) {
             unsupported(&declaration, "generic functions are");
         }
         function.isUnsafe = declaration.isUnsafe;
-        function.result = resolveType(declaration.result);
+        if (const auto* result = as<ResultType>(declaration.result)) {
+            function.isFallible = true;
+            function.success = resolveType(result->value);
+            if (result->error != nullptr) {
+                function.result = types.result(function.success, resolveErrorType(result->error));
+            } else if (declaration.body == nullptr) {
+                error(rangeOf(declaration.result), "the error type must be named, because there is no body to find it in");
+                function.result = types.error;
+            } else {
+                function.infersErrors = true;
+            }
+        } else {
+            function.result = function.success = resolveType(declaration.result);
+        }
         std::vector<const Type*> parameterTypes;
         for (size_t i = 0; i < declaration.parameters.size(); ++i) {
             const Parameter& parameter = declaration.parameters[i];
@@ -579,7 +818,10 @@ private:
             function.defaults.push_back(defaultValue);
             parameterTypes.push_back(local->type);
         }
-        function.type = types.function(function.result, parameterTypes);
+        function.signature = State::Done;
+        if (!function.infersErrors) {
+            function.type = types.function(function.result, parameterTypes);
+        }
         if (function.isExtern || function.isExported) {
             if (function.linkName == "main") {
                 error(rangeOf(declaration.name), "the name 'main' is used by the start of the program");
@@ -591,7 +833,7 @@ private:
             errorWithHint(rangeOf(declaration.name), std::format("'{}' has no body", function.name),
                           "write 'extern \"C\"' before it if it is defined in C");
         }
-        currentStruct = outer;
+        currentType = outer;
     }
 
     const Type* selfType(const Function& function, Parameter::Kind kind) {
@@ -607,6 +849,10 @@ private:
     }
 
     void checkExternSignature(Function& function) {
+        if (function.isFallible) {
+            error(rangeOf(function.declaration->result), "C has no error results");
+            return;
+        }
         bool hasPointer = false;
         const auto examine = [&](const Type* type, const Node* node) {
             const Type* inner = type->is(TypeKind::Optional) ? type->element : type;
@@ -615,7 +861,7 @@ private:
             if (isPointer || type->isError() || type->is(TypeKind::Void) || type->is(TypeKind::Never) ||
                 type->is(TypeKind::Bool) || type->is(TypeKind::Character) ||
                 (type->isNumber() && type->bits != 16 && type->bits != 128) ||
-                (type->is(TypeKind::Integer) && type->bits <= 64)) {
+                (type->is(TypeKind::Integer) && type->bits <= 64) || isPlainEnum(type)) {
                 return;
             }
             const bool never = type->is(TypeKind::Slice) || type->is(TypeKind::Optional);
@@ -635,6 +881,14 @@ private:
         function.isUnsafe |= function.isExtern && (hasPointer || function.isVariadic);
     }
 
+    bool isPlainEnum(const Type* type) {
+        if (!type->is(TypeKind::Enum)) {
+            return false;
+        }
+        resolveEnum(*type->enumeration);
+        return !type->enumeration->hasPayload && type->enumeration->declaration != nullptr;
+    }
+
     void resolveGlobal(Global& global) {
         const auto [state, isNew] = globalsDone.emplace(&global, false);
         if (!isNew) {
@@ -643,7 +897,7 @@ private:
         const auto entry = std::ranges::find(globalDeclarations, &global,
                                              &std::pair<const GlobalDecl*, Global*>::second);
         const GlobalDecl& declaration = *entry->first;
-        StructInfo* const outer = std::exchange(currentStruct, nullptr);
+        TypeInfo* const outer = std::exchange(currentType, nullptr);
         const Type* wanted = declaration.type != nullptr
                                  ? resolveValueType(declaration.type, "a global is")
                                  : nullptr;
@@ -653,7 +907,7 @@ private:
             global.type = global.value->type;
         }
         globalsDone[&global] = true;
-        currentStruct = outer;
+        currentType = outer;
     }
 
     void checkMain() {
@@ -667,9 +921,11 @@ private:
             // Reported with its signature.
         } else if (!main->parameters.empty()) {
             error(range, "'main' takes no parameters");
+        } else if (main->isFallible && main->success->is(TypeKind::Void)) {
+            // The start of the program prints the error.
         } else if (!main->result->is(TypeKind::Void) && main->result != types.int32 &&
                    !main->result->isError() && !main->result->is(TypeKind::Never)) {
-            error(range, "'main' returns void or int32, not {}", quoted(main->result));
+            error(range, "'main' returns void, int32 or !void, not {}", quoted(main->result));
         }
         program.main = main;
     }
@@ -683,6 +939,7 @@ private:
         case ExprKind::Null:
         case ExprKind::String:
         case ExprKind::Function: return true;
+        case ExprKind::Variant:
         case ExprKind::Struct:
         case ExprKind::Array: return std::ranges::all_of(expr->items, isConstant);
         case ExprKind::Fill: return isConstant(expr->a);
@@ -754,6 +1011,8 @@ private:
         bool inUnsafe = false;
         /// Inside `defer`, the number of loops outside of it, or -1.
         int deferLoops = -1;
+        /// Locals that a pointer in an arm of a `switch` points into.
+        std::vector<const Local*> locked;
     };
     Body body;
 
@@ -855,11 +1114,15 @@ private:
     // ------------------------------------------------------------ bodies
 
     void checkBody(Function& function) {
-        if (function.declaration->body == nullptr) {
+        if (function.declaration->body == nullptr || function.check != State::New) {
             return;
         }
-        currentStruct = function.owner;
-        body = {};
+        function.check = State::Busy;
+        // This may happen in the middle of another body.
+        const Body outerBody = std::exchange(body, Body{});
+        TypeInfo* const outerType = std::exchange(currentType, function.owner);
+        const Node* const outerCalled = std::exchange(calledNode, nullptr);
+        ++bodyDepth;
         body.function = &function;
         for (Local* parameter : function.parameters) {
             if (parameter->name != "_") {
@@ -868,15 +1131,27 @@ private:
         }
         function.body = checkBlock(*function.declaration->body);
         const SourceRange name = rangeOf(function.declaration->name);
-        if (body.isReachable && !function.result->isError()) {
-            if (function.result->is(TypeKind::Never)) {
+        const Type* success = function.success;
+        if (body.isReachable && !success->isError()) {
+            if (success->is(TypeKind::Never)) {
                 error(name, "'{}' returns never, but its end can be reached", function.name);
-            } else if (!function.result->is(TypeKind::Void)) {
-                error(name, "'{}' must return {} on every path", function.name,
-                      withArticle(function.result));
+            } else if (!success->is(TypeKind::Void)) {
+                error(name, "'{}' must return {} on every path", function.name, withArticle(success));
             }
         }
-        currentStruct = nullptr;
+        if (function.infersErrors) {
+            function.result = types.result(success, errorSet(function.errors));
+            std::vector<const Type*> parameters;
+            for (const Local* parameter : function.parameters) {
+                parameters.push_back(parameter->type);
+            }
+            function.type = types.function(function.result, parameters);
+        }
+        function.check = State::Done;
+        --bodyDepth;
+        body = outerBody;
+        currentType = outerType;
+        calledNode = outerCalled;
     }
 
     Stmt* checkBlock(const Block& block) {
@@ -912,11 +1187,12 @@ private:
         case NodeKind::ForStmt: return checkFor(*as<ForStmt>(node));
         case NodeKind::DeferStmt: {
             const auto& defer = *as<DeferStmt>(node);
-            if (defer.onErrorOnly) {
-                unsupported(node, "'errdefer' is");
-                return nullptr;
+            if (defer.onErrorOnly && !body.function->isFallible) {
+                errorWithHint(range, std::format("'{}' cannot fail, so this never runs", body.function->name),
+                              "use 'defer'");
             }
             Stmt* stmt = makeStmt(StmtKind::Defer, range);
+            stmt->onErrorOnly = defer.onErrorOnly;
             const int outer = std::exchange(body.deferLoops, static_cast<int>(body.loops.size()));
             const Facts before = body.present;
             const size_t errorCount = diagnostics.all().size();
@@ -943,7 +1219,14 @@ private:
             body.inUnsafe = outer;
             return stmt;
         }
-        case NodeKind::SwitchExpr: unsupported(node, "'switch' is"); return nullptr;
+        case NodeKind::SwitchExpr: {
+            Stmt* stmt = makeStmt(StmtKind::Expr, range);
+            stmt->value = checkSwitch(*as<SwitchExpr>(node), nullptr, true);
+            if (stmt->value->type->is(TypeKind::Never)) {
+                body.isReachable = false;
+            }
+            return stmt;
+        }
         case NodeKind::AsmStmt: unsupported(node, "inline assembly is"); return nullptr;
         default: unsupported(node, "'comptime' is"); return nullptr;
         }
@@ -1023,13 +1306,12 @@ private:
     }
 
     Stmt* checkCallStatement(const CallStmt& node) {
-        if (node.call->kind == NodeKind::CatchExpr) {
-            unsupported(node.call, "'catch' is");
-            return nullptr;
-        }
         Expr* value = checkValue(node.call, nullptr);
         const Type* type = value->type;
-        if (!type->isError() && !type->is(TypeKind::Void) && !type->is(TypeKind::Never)) {
+        if (type->is(TypeKind::Result)) {
+            errorWithHint(value->range, "this call can fail, and its error is not handled",
+                          "write 'try' before it or 'catch (e) { ... }' after it");
+        } else if (!type->isError() && !type->is(TypeKind::Void) && !type->is(TypeKind::Never)) {
             errorWithHint(value->range, std::format("this call gives {} that is not used", withArticle(type)),
                           "write '_ = ...;' to discard it");
         }
@@ -1214,7 +1496,7 @@ private:
         }
         Stmt* stmt = nullptr;
         switch (node.jump) {
-        case JumpKind::Fail: unsupported(&node, "'fail' is"); break;
+        case JumpKind::Fail: stmt = checkFail(node); break;
         case JumpKind::Return: stmt = checkReturn(node); break;
         case JumpKind::Break:
         case JumpKind::Continue: stmt = checkLoopJump(node); break;
@@ -1226,7 +1508,7 @@ private:
     Stmt* checkReturn(const JumpExpr& node) {
         const SourceRange range = rangeOf(&node);
         Stmt* stmt = makeStmt(StmtKind::Return, range);
-        const Type* result = body.function->result;
+        const Type* result = body.function->success;
         if (body.deferLoops >= 0) {
             error(range, "'return' is not allowed inside 'defer'");
         }
@@ -1240,6 +1522,10 @@ private:
             return stmt;
         }
         Expr* value = checkValue(node.value, result);
+        if (value->type->is(TypeKind::Result)) {
+            errorWithHint(value->range, "this can be an error", "write 'return try ...'");
+            return stmt;
+        }
         if (result->is(TypeKind::Void)) {
             if (!value->type->is(TypeKind::Void) && !value->type->isError()) {
                 error(value->range, "'{}' returns nothing", body.function->name);
@@ -1248,6 +1534,73 @@ private:
             return stmt;
         }
         stmt->value = result->is(TypeKind::Never) ? value : coerce(value, result);
+        return stmt;
+    }
+
+    /// Whether this place may leave the function with an error.
+    bool canFail(SourceRange range, std::string_view word) {
+        if (body.function == nullptr) {
+            error(range, "'{}' is allowed only inside a function", word);
+        } else if (body.deferLoops >= 0) {
+            error(range, "'{}' is not allowed inside 'defer'", word);
+        } else if (!body.function->isFallible) {
+            errorWithHint(range, std::format("'{}' cannot fail, so '{}' is not allowed in it", body.function->name, word),
+                          std::format("write '!{}' as its result type", toString(body.function->success)));
+        } else {
+            return true;
+        }
+        return false;
+    }
+
+    /// Converts an error to the error type of the function, or notes that the
+    /// function can fail with it. Returns false after reporting that it may not.
+    bool passError(const Type* failure, SourceRange range) {
+        Function& function = *body.function;
+        if (function.infersErrors) {
+            for (const Type* member : membersOf(failure)) {
+                if (!std::ranges::contains(function.errors, member)) {
+                    function.errors.push_back(member);
+                }
+            }
+            return true;
+        }
+        if (function.result->isError()) {
+            return false;
+        }
+        const Type* wanted = function.result->failure;
+        if (std::ranges::all_of(membersOf(failure), [&](const Type* member) { return member == wanted; })) {
+            return true;
+        }
+        errorWithHint(range,
+                      std::format("'{}' fails with {}, and this error is {}", function.name, withArticle(wanted),
+                                  withArticle(failure)),
+                      "handle it with 'catch', or leave out the error type before '!'");
+        return false;
+    }
+
+    Stmt* checkFail(const JumpExpr& node) {
+        const SourceRange range = rangeOf(&node);
+        const bool isAllowed = canFail(range, "fail");
+        if (node.value == nullptr) {
+            return nullptr;
+        }
+        const Type* wanted = isAllowed && !body.function->infersErrors && !body.function->result->isError()
+                                 ? body.function->result->failure
+                                 : nullptr;
+        Expr* value = checkValue(node.value, wanted);
+        if (!isAllowed || value->type->isError()) {
+            return nullptr;
+        }
+        if (!value->type->is(TypeKind::Enum)) {
+            error(value->range, "an error is an enum, not {}",
+                  value->isUntyped ? describeLiteral(value) : quoted(value->type));
+            return nullptr;
+        }
+        if (!passError(value->type, value->range)) {
+            return nullptr;
+        }
+        Stmt* stmt = makeStmt(StmtKind::Fail, range);
+        stmt->value = value;
         return stmt;
     }
 
@@ -1422,11 +1775,12 @@ private:
             return errorExpr(value->range);
         }
         if (value->isUntyped) {
-            if (type->is(TypeKind::Optional)) {
+            if (type->is(TypeKind::Optional) || type->is(TypeKind::Result)) {
                 Expr* inner = tryCoerce(value, type->element);
                 return inner == nullptr || inner->kind == ExprKind::Error
                            ? inner
-                           : convert(inner, Conversion::Wrap, type);
+                           : convert(inner,
+                                     type->is(TypeKind::Optional) ? Conversion::Wrap : Conversion::Succeed, type);
             }
             return coerceLiteral(value, type);
         }
@@ -1434,7 +1788,12 @@ private:
             return value;
         }
         if (value->kind == ExprKind::Null) {
-            return type->is(TypeKind::Optional) ? make(ExprKind::Null, type, value->range) : nullptr;
+            if (type->is(TypeKind::Optional)) {
+                return make(ExprKind::Null, type, value->range);
+            }
+            if (!type->is(TypeKind::Result) || !type->element->is(TypeKind::Optional)) {
+                return nullptr;
+            }
         }
         if (from->is(TypeKind::Never)) {
             // Never gives a value, so any type will do.
@@ -1458,6 +1817,11 @@ private:
             text->text = value->text;
             return text;
         }
+        if (type->is(TypeKind::Result) && !from->is(TypeKind::Void)) {
+            if (Expr* inner = tryCoerce(value, type->element)) {
+                return inner->kind == ExprKind::Error ? inner : convert(inner, Conversion::Succeed, type);
+            }
+        }
         if (type->is(TypeKind::Optional)) {
             if (Expr* inner = tryCoerce(value, type->element)) {
                 return inner->kind == ExprKind::Error ? inner : convert(inner, Conversion::Wrap, type);
@@ -1478,6 +1842,8 @@ private:
         std::string hint;
         if (from->is(TypeKind::Optional) && from->element == type) {
             hint = "it can be null; check it first, or use '\?\?'";
+        } else if (from->is(TypeKind::Result)) {
+            hint = "it can be an error; write 'try' before it or 'catch' after it";
         } else if (!value->isUntyped && castable(from, type)) {
             hint = std::format("write 'cast<{}>(...)' to convert it with a check", toString(type));
         } else if (from->is(TypeKind::Array) && type->is(TypeKind::Slice) && from->element == type->element) {
@@ -1495,7 +1861,13 @@ private:
                                                               : "a whole number";
     }
 
-    static bool castable(const Type* from, const Type* to) {
+    bool castable(const Type* from, const Type* to) {
+        if (from->is(TypeKind::Integer) && isPlainEnum(to)) {
+            return true;
+        }
+        if (isPlainEnum(from) && to->is(TypeKind::Integer)) {
+            return true;
+        }
         const auto isPlain = [](const Type* type) {
             return type->isNumber() || type->is(TypeKind::Character);
         };
@@ -1593,12 +1965,17 @@ private:
             return false;
         }
         const std::string reason = whyImmutable(place);
-        if (reason.empty()) {
-            return true;
-        }
         const Expr* root = place;
         while (root->kind == ExprKind::Field || root->kind == ExprKind::Element) {
             root = root->a;
+        }
+        if (root->kind == ExprKind::Local && std::ranges::contains(body.locked, root->local)) {
+            error(place->range, "cannot {} this: a pointer of this 'switch' points into '{}'", action,
+                  root->local->name);
+            return false;
+        }
+        if (reason.empty()) {
+            return true;
         }
         std::string hint;
         if (root->kind == ExprKind::Local) {
@@ -1652,7 +2029,7 @@ private:
     Expr* checkExpr(const Node* node, const Type* wanted) {
         const SourceRange range = rangeOf(node);
         // `?T` around a literal wants the same as T.
-        while (wanted != nullptr && wanted->is(TypeKind::Optional) && node->kind != NodeKind::NameExpr) {
+        while (wanted != nullptr && (wanted->is(TypeKind::Optional) || wanted->is(TypeKind::Result)) && node->kind != NodeKind::NameExpr) {
             wanted = wanted->element;
         }
         switch (node->kind) {
@@ -1670,7 +2047,7 @@ private:
         case NodeKind::MemberExpr: return checkMember(*as<MemberExpr>(node));
         case NodeKind::IndexExpr: return checkIndex(*as<IndexExpr>(node));
         case NodeKind::SliceExpr: return checkSlice(*as<SliceExpr>(node), false);
-        case NodeKind::CallExpr: return checkCall(*as<CallExpr>(node));
+        case NodeKind::CallExpr: return checkCall(*as<CallExpr>(node), wanted);
         case NodeKind::UnaryExpr: return checkUnary(*as<UnaryExpr>(node), wanted);
         case NodeKind::BinaryExpr: return checkBinary(*as<BinaryExpr>(node), wanted);
         case NodeKind::IfExpr: return checkIfExpr(*as<IfExpr>(node), wanted);
@@ -1682,13 +2059,501 @@ private:
             expr->jump = checkJump(*as<JumpExpr>(node));
             return expr->jump != nullptr ? expr : errorExpr(range);
         }
-        case NodeKind::VariantExpr: unsupported(node, "enums are"); break;
-        case NodeKind::CatchExpr: unsupported(node, "'catch' is"); break;
-        case NodeKind::SwitchExpr: unsupported(node, "'switch' is"); break;
+        case NodeKind::VariantExpr: return checkVariant(as<VariantExpr>(node)->name, wanted, nullptr, range);
+        case NodeKind::CatchExpr: return checkCatch(*as<CatchExpr>(node), wanted);
+        case NodeKind::SwitchExpr: return checkSwitch(*as<SwitchExpr>(node), wanted, false);
         case NodeKind::InlineFunction: unsupported(node, "inline functions are"); break;
         default: unsupported(node, "this is"); break;
         }
         return errorExpr(range);
+    }
+
+    /// `.Name` or `.Name(...)` as a value of an enum. `type` may be null.
+    Expr* checkVariant(const Name& name, const Type* type, const CallExpr* call, SourceRange range) {
+        const auto checkData = [&] {
+            for (const Node* argument : call != nullptr ? call->arguments : List<Node*>()) {
+                checkValue(argument, nullptr);
+            }
+            return errorExpr(range);
+        };
+        if (!name || (type != nullptr && type->isError())) {
+            return checkData();
+        }
+        if (type == nullptr || !type->is(TypeKind::Enum)) {
+            if (type != nullptr) {
+                error(range, "expected {}, found the value '.{}' of an enum", withArticle(type), name.text);
+            } else {
+                errorWithHint(range, std::format("the enum of '.{}' is not known here", name.text),
+                              std::format("write its name, as in 'Color.{}'", name.text));
+            }
+            return checkData();
+        }
+        resolveEnum(*type->enumeration);
+        const int index = findVariant(*type->enumeration, name);
+        if (index < 0) {
+            return checkData();
+        }
+        const Variant& variant = type->enumeration->variants[static_cast<size_t>(index)];
+        const size_t given = call != nullptr ? call->arguments.size() : 0;
+        if (given != variant.payload.size() || (call != nullptr && given == 0)) {
+            if (variant.payload.empty()) {
+                errorWithHint(range, std::format("'{}' has no data", name.text), "leave out the parentheses");
+            } else {
+                error(range, "'{}' has {} value{} of data, and {} are given", name.text, variant.payload.size(),
+                      variant.payload.size() == 1 ? "" : "s", given);
+            }
+            return checkData();
+        }
+        std::vector<Expr*> items;
+        bool good = true;
+        for (size_t i = 0; i < given; ++i) {
+            Expr* item = coerce(checkValue(call->arguments[i], variant.payload[i]), variant.payload[i]);
+            good &= item->kind != ExprKind::Error;
+            items.push_back(item);
+        }
+        if (!good) {
+            return errorExpr(range);
+        }
+        Expr* value = make(ExprKind::Variant, type, range);
+        value->index = static_cast<uint64_t>(index);
+        value->items = program.arena.copy(items);
+        return value;
+    }
+
+    /// The place of a variant in an enum, or -1 after reporting an error.
+    int findVariant(const EnumInfo& info, const Name& name) {
+        int found = -1;
+        for (size_t i = 0; i < info.variants.size(); ++i) {
+            if (info.variants[i].name != name.text) {
+                continue;
+            }
+            if (found >= 0) {
+                error(rangeOf(name), "'{}' is an error of more than one enum here", name.text);
+                return -1;
+            }
+            found = static_cast<int>(i);
+        }
+        if (found < 0) {
+            error(rangeOf(name), "'{}' has no value '{}'", info.name, name.text);
+        }
+        return found;
+    }
+
+    Expr* checkTry(const UnaryExpr& node, const Type* wanted) {
+        const SourceRange range = rangeOf(&node);
+        const bool isAllowed = canFail(range, "try");
+        Expr* value = checkValue(node.operand, wanted);
+        if (value->type->isError() || !isAllowed) {
+            return errorExpr(range);
+        }
+        if (!value->type->is(TypeKind::Result)) {
+            errorWithHint(range, "this cannot fail", "leave out 'try'");
+            return errorExpr(range);
+        }
+        if (!passError(value->type->failure, range)) {
+            return errorExpr(range);
+        }
+        return make(ExprKind::Try, value->type->element, range, value);
+    }
+
+    Expr* checkCatch(const CatchExpr& node, const Type* wanted) {
+        const SourceRange range = rangeOf(&node);
+        Expr* value = settle(checkValue(node.value, wanted));
+        const Type* type = value->type;
+        const bool isResult = type->is(TypeKind::Result);
+        if (!isResult && !type->isError()) {
+            error(value->range, "this cannot fail, so there is nothing to catch");
+        }
+        const Type* success = isResult ? type->element : types.error;
+        Expr* result = make(ExprKind::Catch, success, range, value);
+        const size_t scope = body.locals.size();
+        const Block* block = as<Block>(node.fallback);
+        checkBranches({}, [] {}, [&] {
+            result->local = declareLocal(node.error, isResult ? type->failure : types.error, false);
+            if (block == nullptr) {
+                result->b = checkValue(node.fallback, isResult ? success : nullptr);
+                return;
+            }
+            result->body = checkBlock(*block);
+            if (body.isReachable && isResult && !success->is(TypeKind::Void) && !success->isError()) {
+                errorWithHint(rangeOf(node.fallback), "this block must not reach its end, because a value is needed",
+                              "leave it with 'return', 'fail', 'break' or 'continue'");
+            }
+        });
+        body.locals.resize(scope);
+        if (!isResult || success->isError()) {
+            return errorExpr(range);
+        }
+        if (result->b != nullptr) {
+            const bool isNothing = success->is(TypeKind::Void) &&
+                                   (result->b->type->is(TypeKind::Void) || result->b->type->is(TypeKind::Never));
+            if (!isNothing) {
+                result->b = coerce(result->b, success);
+            }
+            if (result->b->kind == ExprKind::Error) {
+                return errorExpr(range);
+            }
+        }
+        return result;
+    }
+
+    // ------------------------------------------------------------ switch
+
+    /// Keeps track of the numbers that earlier cases match.
+    class Coverage {
+    public:
+        /// Returns false if all of them were matched before.
+        bool add(const APSInt& low, const APSInt& high) {
+            if (isCovered(low, high)) {
+                return false;
+            }
+            APSInt first = low;
+            APSInt last = high;
+            // Joins every range that overlaps or touches the new one.
+            std::erase_if(ranges, [&](const std::pair<APSInt, APSInt>& range) {
+                if (range.first > next(last) || first > next(range.second)) {
+                    return false;
+                }
+                first = std::min(first, range.first);
+                last = std::max(last, range.second);
+                return true;
+            });
+            ranges.emplace_back(first, last);
+            return true;
+        }
+        bool isCovered(const APSInt& low, const APSInt& high) const {
+            return std::ranges::any_of(ranges, [&](const auto& range) {
+                return range.first <= low && high <= range.second;
+            });
+        }
+
+    private:
+        std::vector<std::pair<APSInt, APSInt>> ranges;
+
+        static APSInt next(APSInt value) { return ++value; }
+    };
+
+    struct SwitchState {
+        const Type* type;    ///< Of the subject.
+        Coverage coverage;
+        std::vector<std::string_view> texts;
+        std::vector<bool> variants;
+        bool hasElse = false;
+    };
+
+    Expr* checkSwitch(const SwitchExpr& node, const Type* wanted, bool isStatement) {
+        const SourceRange range = rangeOf(&node);
+        const bool byAddress = std::ranges::any_of(node.arms, [](const SwitchArm& arm) {
+            return std::ranges::any_of(arm.patterns, [](const Pattern& pattern) {
+                return std::ranges::any_of(pattern.bindings, [](const Binding& binding) {
+                    return binding.kind != BindingKind::Value;
+                });
+            });
+        });
+        Expr* subject = settle(byAddress ? checkPlace(node.subject) : checkValue(node.subject, nullptr));
+        SwitchState state{subject->type, {}, {}, {}};
+        const Type* type = subject->type;
+        const bool isNumber = type->is(TypeKind::Integer) || type->is(TypeKind::Character) || type->is(TypeKind::Bool);
+        if (type->is(TypeKind::Enum)) {
+            resolveEnum(*type->enumeration);
+            state.variants.resize(type->enumeration->variants.size());
+        } else if (!isNumber && type != types.string && !type->isError()) {
+            errorWithHint(subject->range, std::format("a 'switch' does not work on {}", quoted(type)),
+                          type->is(TypeKind::Optional) ? "it can be null; check it first, or use '\?\?'" : "");
+            state.type = types.error;
+        }
+        if (type->is(TypeKind::Character) && type->bits == 32) {
+            state.coverage.add(literal(0xD800), literal(0xDFFF)); // No characters.
+        }
+        if (byAddress && !type->isError() && !isPlace(subject)) {
+            error(subject->range, "this is a temporary value, so a case cannot point into it");
+            state.type = types.error;
+        }
+
+        std::vector<SwitchBranch> branches;
+        const Facts before = body.present;
+        const bool reachable = body.isReachable;
+        bool anyReachable = false;
+        Facts after;
+        for (const SwitchArm& arm : node.arms) {
+            body.present = before;
+            body.isReachable = reachable;
+            branches.push_back(checkArm(arm, state, subject, wanted, isStatement));
+            if (body.isReachable) {
+                after = anyReachable ? common(after, body.present) : body.present;
+                anyReachable = true;
+            }
+        }
+        checkCoverage(state, range);
+        body.present = anyReachable ? after : before;
+        // The caller sees the type 'never' if no arm reaches its end.
+        body.isReachable = reachable;
+        const Type* result = anyReachable || !reachable ? types.voidType : types.never;
+        if (!isStatement) {
+            result = joinArms(branches, wanted, range);
+        }
+        const bool isBroken = std::ranges::any_of(branches, [](const SwitchBranch& branch) {
+            return branch.value != nullptr && branch.value->type->isError();
+        });
+        if (isBroken || state.type->isError() || result->isError()) {
+            body.isReachable = reachable && (anyReachable || branches.empty());
+            return errorExpr(range);
+        }
+        Expr* expr = make(ExprKind::Switch, result, range, subject);
+        expr->branches = program.arena.copy(branches);
+        expr->byAddress = byAddress;
+        return expr;
+    }
+
+    static APSInt literal(uint64_t value) { return APSInt(APInt(literalBits, value), false); }
+
+    SwitchBranch checkArm(const SwitchArm& arm, SwitchState& state, const Expr* subject, const Type* wanted,
+                          bool isStatement) {
+        SwitchBranch branch;
+        std::vector<SwitchCase> cases;
+        std::vector<SwitchBinding> bindings;
+        const size_t scope = body.locals.size();
+        const size_t lockCount = body.locked.size();
+        for (const Pattern& pattern : arm.patterns) {
+            if (state.hasElse) {
+                error(patternRange(pattern, arm), "this case can never match, because it comes after 'else'");
+            }
+            if (pattern.kind == Pattern::Kind::Else) {
+                state.hasElse = true;
+                continue;
+            }
+            if (!pattern.bindings.empty() && arm.patterns.size() > 1) {
+                error(rangeOf(pattern.variant), "a case with names for its data must be the only one of its arm");
+            }
+            checkPattern(pattern, arm, state, subject, cases, bindings);
+        }
+        branch.cases = program.arena.copy(cases);
+        branch.bindings = program.arena.copy(bindings);
+        if (const auto* block = as<Block>(arm.body)) {
+            branch.body = checkBlock(*block);
+            if (!isStatement && body.isReachable) {
+                errorWithHint(rangeOf(block), "this block must not reach its end, because a value is needed",
+                              "leave it with 'return', 'fail', 'break' or 'continue'");
+            }
+        } else {
+            branch.value = checkValue(arm.body, isStatement ? nullptr : wanted);
+            const Type* type = branch.value->type;
+            if (isStatement && !type->isError() && !type->is(TypeKind::Void) && !type->is(TypeKind::Never)) {
+                errorWithHint(rangeOf(arm.body),
+                              type->is(TypeKind::Result) ? "this can fail, and its error is not handled"
+                                                         : "this value is not used",
+                              type->is(TypeKind::Result) ? "write 'try' before it" : "");
+                branch.value = errorExpr(rangeOf(arm.body));
+            }
+        }
+        body.locals.resize(scope);
+        body.locked.resize(lockCount);
+        return branch;
+    }
+
+    SourceRange patternRange(const Pattern& pattern, const SwitchArm& arm) const {
+        return pattern.low != nullptr ? rangeOf(pattern.low)
+               : pattern.variant      ? rangeOf(pattern.variant)
+                                      : rangeOf(arm.body);
+    }
+
+    void checkPattern(const Pattern& pattern, const SwitchArm& arm, SwitchState& state, const Expr* subject,
+                      std::vector<SwitchCase>& cases, std::vector<SwitchBinding>& bindings) {
+        const Type* type = state.type;
+        const SourceRange range = patternRange(pattern, arm);
+        if (pattern.kind == Pattern::Kind::Variant) {
+            int index = -1;
+            if (type->is(TypeKind::Enum) && pattern.variant) {
+                index = findVariant(*type->enumeration, pattern.variant);
+            } else if (!type->isError() && pattern.variant) {
+                error(range, "'.{}' is a value of an enum, and this switches on {}", pattern.variant.text,
+                      withArticle(type));
+            }
+            if (index >= 0) {
+                addVariant(static_cast<size_t>(index), range, state, cases);
+            }
+            bindData(pattern, index, state, subject, bindings);
+            return;
+        }
+        const Type* wanted = type->isError() ? nullptr : type;
+        Expr* low = checkConstant(pattern.low, wanted, "a case");
+        Expr* high = pattern.high != nullptr ? checkConstant(pattern.high, wanted, "a case") : low;
+        if (type->isError() || low->kind == ExprKind::Error || high->kind == ExprKind::Error) {
+            return;
+        }
+        if (type == types.string) {
+            if (pattern.high != nullptr) {
+                error(range, "strings have no ranges");
+            } else if (std::ranges::contains(state.texts, low->text)) {
+                error(range, "this case can never match, because an earlier one does");
+            }
+            state.texts.push_back(low->text);
+            cases.push_back({nullptr, nullptr, low});
+            return;
+        }
+        if (low->kind == ExprKind::Variant) {
+            if (pattern.high != nullptr) {
+                error(range, "enums have no ranges");
+                return;
+            }
+            addVariant(static_cast<size_t>(low->index), range, state, cases);
+            return;
+        }
+        if (*low->integer > *high->integer) {
+            error(range, "this range is empty");
+            return;
+        }
+        if (!state.coverage.add(widened(*low->integer), widened(*high->integer))) {
+            error(range, "this case can never match, because earlier ones do");
+        }
+        cases.push_back({low->integer, high->integer, nullptr});
+    }
+
+    void addVariant(size_t index, SourceRange range, SwitchState& state, std::vector<SwitchCase>& cases) {
+        if (state.variants[index]) {
+            error(range, "this case can never match, because an earlier one does");
+        }
+        state.variants[index] = true;
+        const APSInt* value = state.type->enumeration->variants[index].value;
+        cases.push_back({value, value, nullptr});
+    }
+
+    /// Declares the names that a case gives to the data of a variant.
+    void bindData(const Pattern& pattern, int index, SwitchState& state, const Expr* subject,
+                  std::vector<SwitchBinding>& bindings) {
+        const List<const Type*> payload =
+            index >= 0 ? state.type->enumeration->variants[static_cast<size_t>(index)].payload : List<const Type*>();
+        if (index >= 0 && !pattern.bindings.empty() && pattern.bindings.size() != payload.size()) {
+            error(rangeOf(pattern.variant), "'{}' has {} value{} of data, and {} are named here",
+                  pattern.variant.text, payload.size(), payload.size() == 1 ? "" : "s", pattern.bindings.size());
+            index = -1;
+        }
+        for (size_t i = 0; i < pattern.bindings.size(); ++i) {
+            const Binding& binding = pattern.bindings[i];
+            const bool byPointer = binding.kind != BindingKind::Value;
+            const bool isMutable = binding.kind == BindingKind::MutablePointer;
+            const Type* type = index >= 0 ? payload[i] : types.error;
+            if (byPointer && index >= 0) {
+                if (isMutable && !requireMutable(subject, "point into")) {
+                    type = types.error;
+                }
+                type = types.pointer(type, isMutable);
+            }
+            Local* local = declareLocal(binding.name, type, false);
+            if (index >= 0 && binding.name.text != "_") {
+                bindings.push_back({local, static_cast<uint32_t>(index), static_cast<uint32_t>(i), byPointer});
+            }
+        }
+        const bool pointsIntoIt = std::ranges::any_of(
+            pattern.bindings, [](const Binding& binding) { return binding.kind != BindingKind::Value; });
+        const Expr* root = subject;
+        while (root->kind == ExprKind::Field || root->kind == ExprKind::Element) {
+            root = root->a;
+        }
+        if (pointsIntoIt && root->kind == ExprKind::Local) {
+            body.locked.push_back(root->local);
+        }
+    }
+
+    void checkCoverage(const SwitchState& state, SourceRange range) {
+        const Type* type = state.type;
+        if (type->isError()) {
+            return;
+        }
+        const SourceRange word{range.begin, range.begin + 6}; // `switch`
+        if (type->is(TypeKind::Enum)) {
+            std::string missing;
+            size_t count = 0;
+            for (size_t i = 0; i < state.variants.size(); ++i) {
+                if (!state.variants[i] && ++count <= 3) {
+                    missing += std::format("{}'.{}'", missing.empty() ? "" : ", ",
+                                           type->enumeration->variants[i].name);
+                }
+            }
+            if (count == 0 && state.hasElse && !state.variants.empty()) {
+                error(word, "the 'else' can never match, because every value has a case");
+            } else if (count > 0 && !state.hasElse) {
+                errorWithHint(word, std::format("this 'switch' has no case for {}{}", missing, count > 3 ? " and more" : ""),
+                              "add the cases, or 'else'");
+            }
+            return;
+        }
+        bool isComplete = false;
+        if (type != types.string) {
+            const unsigned bits = type->is(TypeKind::Bool) ? 1u : type->bits;
+            const bool isUnicode = type->is(TypeKind::Character) && bits == 32;
+            const APInt largest = isUnicode         ? APInt(literalBits, 0x10FFFF)
+                                  : type->isSigned ? APInt::getSignedMaxValue(bits).sext(literalBits)
+                                                    : APInt::getMaxValue(bits).zext(literalBits);
+            const APInt smallest = type->isSigned ? APInt::getSignedMinValue(bits).sext(literalBits)
+                                                  : APInt(literalBits, 0);
+            isComplete = state.coverage.isCovered(APSInt(smallest, false), APSInt(largest, false));
+        }
+        if (isComplete && state.hasElse) {
+            error(word, "the 'else' can never match, because every value has a case");
+        } else if (!isComplete && !state.hasElse) {
+            errorWithHint(word, std::format("this 'switch' does not cover every {}", toString(type)), "add 'else'");
+        }
+    }
+
+    /// Gives all arms that have a value one type.
+    const Type* joinArms(List<SwitchBranch> branches, const Type* wanted, SourceRange range) {
+        std::vector<Expr**> values;
+        for (SwitchBranch& branch : branches) {
+            if (branch.value == nullptr || branch.value->type->is(TypeKind::Never)) {
+                continue;
+            }
+            if (branch.value->type->isError()) {
+                return types.error;
+            }
+            if (branch.value->type->is(TypeKind::Void)) {
+                error(branch.value->range, "this gives no value, and one is needed");
+                return types.error;
+            }
+            values.push_back(&branch.value);
+        }
+        if (values.empty()) {
+            return types.never;
+        }
+        const auto canBecome = [&](Expr* value, const Type* type) {
+            const size_t before = diagnostics.all().size();
+            const Expr* result = value->isUntyped ? value : tryCoerce(value, type);
+            return result != nullptr && diagnostics.all().size() == before;
+        };
+        const Type* type = wanted;
+        const bool allFit = type != nullptr && std::ranges::all_of(values, [&](Expr** value) {
+            return (*value)->isUntyped || canBecome(*value, type);
+        });
+        if (!allFit) {
+            type = nullptr;
+            bool hasNull = false;
+            for (Expr** value : values) {
+                if ((*value)->kind == ExprKind::Null) {
+                    hasNull = true;
+                } else if (!(*value)->isUntyped && (type == nullptr || !canBecome(*value, type))) {
+                    type = (*value)->type;
+                }
+            }
+            for (Expr** value : values) {
+                if (type == nullptr && (*value)->isUntyped) {
+                    type = settle(*value)->type;
+                }
+            }
+            if (type == nullptr) {
+                error(range, "the type of 'null' is not known here");
+                return types.error;
+            }
+            if (hasNull && !type->is(TypeKind::Optional)) {
+                type = types.optional(type);
+            }
+        }
+        for (Expr** value : values) {
+            *value = coerce(*value, type);
+            if ((*value)->kind == ExprKind::Error) {
+                return types.error;
+            }
+        }
+        return type;
     }
 
     Expr* checkLiteral(const LiteralExpr& node) {
@@ -1842,6 +2707,15 @@ private:
 
     Expr* functionValue(Function& function, SourceRange range, bool isCalled) {
         resolveSignature(function);
+        if (function.type == nullptr && function.signature == State::Done) {
+            // Its errors are known only after its body.
+            if (function.check == State::Busy || bodyDepth > 200) {
+                errorWithHint(range, std::format("the errors of '{}' depend on this call", function.name),
+                              "name its error type, as in 'ParseError!int32'");
+                return errorExpr(range);
+            }
+            checkBody(function);
+        }
         if (function.type == nullptr) {
             error(range, "the parameters of '{}' depend on '{}' itself", function.name, function.name);
             return errorExpr(range);
@@ -1892,7 +2766,7 @@ private:
     Expr* followPointer(Expr* value) {
         if (value->type->is(TypeKind::Pointer)) {
             const Type* target = value->type->element;
-            if (target->is(TypeKind::Struct) || target->is(TypeKind::Array) || target->is(TypeKind::Slice)) {
+            if (target->is(TypeKind::Struct) || target->is(TypeKind::Enum) || target->is(TypeKind::Array) || target->is(TypeKind::Slice)) {
                 return make(ExprKind::Dereference, target, value->range, value);
             }
         }
@@ -1910,11 +2784,13 @@ private:
             if (type->isError()) {
                 return errorExpr(range);
             }
-            if (type->is(TypeKind::Struct)) {
-                resolveStruct(*type->structure);
-                const auto found = type->structure->methods.find(name);
-                if (found != type->structure->methods.end()) {
+            if (TypeInfo* info = infoOf(type)) {
+                const auto found = info->methods.find(name);
+                if (found != info->methods.end()) {
                     return functionValue(*found->second, range, calledNode == &node);
+                }
+                if (type->is(TypeKind::Enum)) {
+                    return checkVariant(node.name, type, nullptr, range);
                 }
             }
             error(rangeOf(node.name), "{} has no function '{}'", quoted(type), name);
@@ -1947,12 +2823,15 @@ private:
                     return field;
                 }
             }
-            if (type->structure->methods.contains(name)) {
-                error(rangeOf(node.name), "'{}' is a method and must be called", name);
-                return errorExpr(range);
-            }
+        }
+        if (const TypeInfo* info = infoOf(type); info != nullptr && info->methods.contains(name)) {
+            error(rangeOf(node.name), "'{}' is a method and must be called", name);
+            return errorExpr(range);
         }
         std::string hint;
+        if (type->is(TypeKind::Result)) {
+            hint = "it can be an error; write 'try' before it or 'catch' after it";
+        }
         if (type->is(TypeKind::Optional)) {
             hint = "it can be null; check it first, or use '\?\?'";
         }
@@ -1966,8 +2845,8 @@ private:
         if (name == nullptr || !name->arguments.empty() || findLocal(name->name.text) != nullptr) {
             return nullptr;
         }
-        if (name->name.text == "Self" && currentStruct != nullptr) {
-            return currentStruct->type;
+        if (name->name.text == "Self" && currentType != nullptr) {
+            return currentType->type;
         }
         if (const Type* builtin = types.find(name->name.text)) {
             return builtin;
@@ -2074,8 +2953,17 @@ private:
         return std::ranges::contains(names, name);
     }
 
-    Expr* checkCall(const CallExpr& node) {
+    Expr* checkCall(const CallExpr& node, const Type* wanted) {
         const SourceRange range = rangeOf(&node);
+        if (const auto* variant = as<VariantExpr>(node.callee)) {
+            return checkVariant(variant->name, wanted, &node, range);
+        }
+        if (const auto* member = as<MemberExpr>(node.callee)) {
+            const Type* type = asTypeName(member->base);
+            if (type != nullptr && type->is(TypeKind::Enum) && !infoOf(type)->methods.contains(member->name.text)) {
+                return checkVariant(member->name, type, &node, range);
+            }
+        }
         if (const auto* name = as<NameExpr>(node.callee);
             name != nullptr && isBuiltinFunction(name->name.text) && findLocal(name->name.text) == nullptr) {
             return checkBuiltinCall(node, *name);
@@ -2086,10 +2974,9 @@ private:
             member != nullptr && asTypeName(member->base) == nullptr) {
             Expr* base = settle(checkValue(member->base, nullptr));
             const Type* owner = base->type->is(TypeKind::Pointer) ? base->type->element : base->type;
-            if (owner->is(TypeKind::Struct)) {
-                resolveStruct(*owner->structure);
-                const auto found = owner->structure->methods.find(member->name.text);
-                if (found != owner->structure->methods.end()) {
+            if (TypeInfo* info = infoOf(owner)) {
+                const auto found = info->methods.find(member->name.text);
+                if (found != info->methods.end()) {
                     Function& method = *found->second;
                     resolveSignature(method);
                     if (!member->arguments.empty()) {
@@ -2305,6 +3192,22 @@ private:
             error(range, "there is no conversion from {} to {}", quoted(from), quoted(type));
             return errorExpr(range);
         }
+        if (value->kind == ExprKind::Variant) {
+            // The number of a known value is known too.
+            value = integerExpr(*from->enumeration->variants[value->index].value, from->enumeration->tag, range);
+        }
+        if (value->kind == ExprKind::Integer && type->is(TypeKind::Enum)) {
+            const List<Variant> variants = type->enumeration->variants;
+            for (size_t i = 0; i < variants.size(); ++i) {
+                if (widened(*variants[i].value) == widened(*value->integer)) {
+                    Expr* variant = make(ExprKind::Variant, type, range);
+                    variant->index = i;
+                    return variant;
+                }
+            }
+            error(range, "no value of {} has this number", quoted(type));
+            return errorExpr(range);
+        }
         if (value->kind == ExprKind::Integer && !type->is(TypeKind::Float)) {
             const APSInt number = widened(*value->integer);
             if (!fits(number, type)) {
@@ -2360,15 +3263,15 @@ private:
         uint64_t size;
         uint64_t alignment;
     };
+    static uint64_t padded(uint64_t size, uint64_t alignment) {
+        return (size + alignment - 1) / alignment * alignment;
+    }
     static constexpr uint64_t hugeSize = uint64_t{1} << 60;
     /// Set when a layout was asked for before all fields were known.
     bool sawUnfinished = false;
-    /// Size and alignment on 64-bit targets. The code generator checks that LLVM
-    /// agrees.
+    /// Size and alignment on 64-bit targets. The test program
+    /// layout.cru checks that LLVM agrees.
     Layout layoutOf(const Type* type) {
-        const auto padded = [](uint64_t size, uint64_t alignment) {
-            return (size + alignment - 1) / alignment * alignment;
-        };
         switch (type->kind) {
         case TypeKind::Bool: return {1, 1};
         case TypeKind::Integer:
@@ -2388,20 +3291,51 @@ private:
             const Layout value = layoutOf(type->element);
             return {std::min(padded(value.size + 1, value.alignment), hugeSize), value.alignment};
         }
+        case TypeKind::Enum: {
+            EnumInfo& info = *type->enumeration;
+            resolveEnum(info);
+            sawUnfinished |= info.state != State::Done;
+            if (info.state != State::Done) {
+                return {1, 1};
+            }
+            const uint64_t tag = info.tag->bits / 8u;
+            if (!info.hasPayload) {
+                return {tag, tag};
+            }
+            Layout data{0, tag};
+            for (const Variant& variant : info.variants) {
+                const Layout layout = layoutOf(variant.payload);
+                data.size = std::max(data.size, layout.size);
+                data.alignment = std::max(data.alignment, layout.alignment);
+            }
+            const uint64_t size = padded(padded(tag, data.alignment) + data.size, data.alignment);
+            return {std::min(size, hugeSize), data.alignment};
+        }
+        case TypeKind::Result: return layoutOf(std::vector{type->element, type->failure, types.boolean});
+        case TypeKind::Void:
+        case TypeKind::Never: return {0, 1};
         case TypeKind::Struct: {
             resolveStruct(*type->structure);
-            sawUnfinished |= type->structure->state != StructInfo::State::Done;
-            Layout result{0, 1};
+            sawUnfinished |= type->structure->state != State::Done;
+            std::vector<const Type*> fields;
             for (const Field& field : type->structure->fields) {
-                const Layout layout = layoutOf(field.type);
-                result.size = std::min(padded(result.size, layout.alignment) + layout.size, hugeSize);
-                result.alignment = std::max(result.alignment, layout.alignment);
+                fields.push_back(field.type);
             }
-            result.size = padded(result.size, result.alignment);
-            return result;
+            return layoutOf(fields);
         }
         default: return {8, 8};
         }
+    }
+    /// The layout of a struct with these fields.
+    Layout layoutOf(std::span<const Type* const> fields) {
+        Layout result{0, 1};
+        for (const Type* field : fields) {
+            const Layout layout = layoutOf(field);
+            result.size = std::min(padded(result.size, layout.alignment) + layout.size, hugeSize);
+            result.alignment = std::max(result.alignment, layout.alignment);
+        }
+        result.size = padded(result.size, result.alignment);
+        return result;
     }
 
     // ------------------------------------------------------------ operators
@@ -2423,7 +3357,7 @@ private:
     Expr* checkUnary(const UnaryExpr& node, const Type* wanted) {
         const SourceRange range = rangeOf(&node);
         switch (node.op) {
-        case UnaryOperator::Try: unsupported(&node, "'try' is"); return errorExpr(range);
+        case UnaryOperator::Try: return checkTry(node, wanted);
         case UnaryOperator::Comptime: unsupported(&node, "'comptime' is"); return errorExpr(range);
         case UnaryOperator::Unsafe: {
             const bool outer = std::exchange(body.inUnsafe, true);
@@ -2524,6 +3458,12 @@ private:
         return make(ExprKind::Address, types.pointer(value->type, isMutable), range, value);
     }
 
+    /// Whether an expression is `.Name` or `.Name(...)`.
+    static bool needsType(const Node* node) {
+        const auto* call = as<CallExpr>(node);
+        return as<VariantExpr>(call != nullptr ? call->callee : node) != nullptr;
+    }
+
     Expr* checkBinary(const BinaryExpr& node, const Type* wanted) {
         const SourceRange range = rangeOf(&node);
         switch (node.op) {
@@ -2548,8 +3488,13 @@ private:
         default: break;
         }
         const Type* operand = isComparison(node.op) ? nullptr : wanted;
+        if (isComparison(node.op) && needsType(node.left) && !needsType(node.right)) {
+            Expr* right = checkValue(node.right, nullptr);
+            return binaryOperation(node.op, checkValue(node.left, right->type), right, range);
+        }
         Expr* left = checkValue(node.left, operand);
-        Expr* right = checkValue(node.right, isShift(node.op) ? nullptr : operand);
+        const Type* other = isShift(node.op) ? nullptr : needsType(node.right) ? left->type : operand;
+        Expr* right = checkValue(node.right, other);
         return binaryOperation(node.op, left, right, range);
     }
 
@@ -2779,6 +3724,14 @@ private:
                    std::ranges::all_of(type->structure->fields, [&](const Field& field) {
                        return isComparable(field.type, visited);
                    });
+        case TypeKind::Enum:
+            resolveEnum(*type->enumeration);
+            return !visited.insert(type).second ||
+                   std::ranges::all_of(type->enumeration->variants, [&](const Variant& variant) {
+                       return std::ranges::all_of(variant.payload, [&](const Type* data) {
+                           return isComparable(data, visited);
+                       });
+                   });
         default: return false;
         }
     }
@@ -2954,7 +3907,7 @@ private:
             return errorExpr(range);
         }
         resolveStruct(*type->structure);
-        if (type->structure->state != StructInfo::State::Done) {
+        if (type->structure->state != State::Done) {
             error(range, "the fields of '{}' depend on this value", type->name);
             return errorExpr(range);
         }
@@ -2985,7 +3938,7 @@ private:
             if (given[i] == nullptr) {
                 given[i] = fields[i].defaultValue;
                 if (given[i] == nullptr && good) {
-                    const bool isBusy = type->structure->defaults == StructInfo::State::Busy;
+                    const bool isBusy = type->structure->defaults == State::Busy;
                     errorWithHint(range, std::format("the field '{}' needs a value", fields[i].name),
                                   isBusy ? "the defaults of this struct are not known yet here" : "");
                     good = false;

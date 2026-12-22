@@ -13,6 +13,7 @@
 namespace crucio {
 
 struct StructInfo;
+struct EnumInfo;
 
 enum class TypeKind : uint8_t {
     Error,     ///< Stands for code that was already reported. Goes with anything.
@@ -28,6 +29,8 @@ enum class TypeKind : uint8_t {
     Optional,
     Function,
     Struct,
+    Enum,
+    Result,    ///< A value or an error.
 };
 
 /// Types are unique: two types are the same exactly when their pointers are.
@@ -37,11 +40,13 @@ struct Type {
     bool isSigned = false;        ///< Integer.
     bool isPointerSized = false;  ///< usize and isize.
     bool isMutable = false;       ///< Pointer and Slice: whether it can be written through.
-    const Type* element = nullptr; ///< Pointer, Slice, Array and Optional; result of Function.
+    const Type* element = nullptr; ///< Pointer, Slice, Array, Optional and Result; result of Function.
     uint64_t length = 0;          ///< Array.
     std::span<const Type* const> parameters{}; ///< Function.
     StructInfo* structure = nullptr;         ///< Struct.
-    std::string_view name{};      ///< Built-in types and structs.
+    EnumInfo* enumeration = nullptr;         ///< Enum.
+    const Type* failure = nullptr;           ///< Result: the enum of its errors.
+    std::string_view name{};      ///< Built-in types, structs and enums.
 
     bool is(TypeKind wanted) const { return kind == wanted; }
     bool isError() const { return kind == TypeKind::Error; }
@@ -81,8 +86,10 @@ public:
     const Type* array(const Type* element, uint64_t length);
     const Type* optional(const Type* value);
     const Type* function(const Type* result, const std::vector<const Type*>& parameters);
-    /// Every call makes a new type, because structs are told apart by name.
+    const Type* result(const Type* value, const Type* failure);
+    /// Every call makes a new type, because these are told apart by name.
     const Type* structure(std::string_view name, StructInfo* info);
+    const Type* enumeration(std::string_view name, EnumInfo* info);
 
 private:
     Arena arena;
@@ -90,6 +97,7 @@ private:
     using Key = std::tuple<TypeKind, bool, const Type*, uint64_t>;
     std::map<Key, const Type*> compound;
     std::map<std::pair<const Type*, std::vector<const Type*>>, const Type*> functions;
+    std::map<std::pair<const Type*, const Type*>, const Type*> results;
 
     const Type* builtin(std::string_view name, Type type);
     const Type* unique(TypeKind kind, bool isMutable, const Type* element, uint64_t length);

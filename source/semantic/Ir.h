@@ -39,14 +39,59 @@ struct Field {
     Expr* defaultValue = nullptr; ///< May be null.
 };
 
-struct StructInfo {
+enum class State : uint8_t { New, Busy, Done };
+
+/// What structs and enums have in common.
+struct TypeInfo {
     std::string_view name;
-    const StructDecl* declaration = nullptr;
     const Type* type = nullptr;
-    List<Field> fields;
     std::map<std::string_view, Function*> methods;
-    enum class State : uint8_t { New, Busy, Done } state = State::New;
+    State state = State::New;
+};
+
+struct StructInfo : TypeInfo {
+    const StructDecl* declaration = nullptr;
+    List<Field> fields;
     State defaults = State::New; ///< Whether `defaultValue` of the fields is ready.
+};
+
+struct Variant {
+    std::string_view name;
+    List<const Type*> payload;
+    const llvm::APSInt* value = nullptr; ///< What is stored, in the width of the tag.
+    /// The enum that declared it and its place there. Differs from this enum
+    /// only in a set of errors.
+    const Type* origin = nullptr;
+    uint32_t originIndex = 0;
+};
+
+/// An enum of the program, or a set of errors: all variants of several enums,
+/// which the compiler makes for functions that return `!T`.
+struct EnumInfo : TypeInfo {
+    const EnumDecl* declaration = nullptr; ///< Null for a set.
+    List<Variant> variants;
+    const Type* tag = nullptr; ///< The integer type that tells the variants apart.
+    bool hasPayload = false;   ///< Whether any variant has data.
+    List<const Type*> members; ///< The enums in a set.
+};
+
+/// Data of the matched variant that an arm of a `switch` gives a name to.
+struct SwitchBinding {
+    Local* local = nullptr;
+    uint32_t variant = 0;
+    uint32_t index = 0;
+    bool byPointer = false;
+};
+struct SwitchCase {
+    const llvm::APSInt* low = nullptr; ///< For enums, the value of the tag.
+    const llvm::APSInt* high = nullptr;
+    Expr* text = nullptr; ///< Instead of numbers, when strings are compared.
+};
+struct SwitchBranch {
+    List<SwitchCase> cases; ///< Empty for `else`.
+    List<SwitchBinding> bindings;
+    Expr* value = nullptr; ///< Null when `body` is set.
+    Stmt* body = nullptr;
 };
 
 enum class ExprKind : uint8_t {
@@ -83,6 +128,10 @@ enum class ExprKind : uint8_t {
     If,       ///< if (a) b else c
     Jump,     ///< `jump`, which never finishes
     Never,    ///< a, which never finishes, where a value of another type is wanted
+    Variant,  ///< The variant `index` of an enum, with items as its data
+    Switch,   ///< Picks one of `branches` by the value of a
+    Try,      ///< The value of result a, or leaves the function with its error
+    Catch,    ///< The value of result a; or with its error in `local`, b or `body`
     Offset,   ///< Pointer a, moved by b elements
     MakeSlice, ///< Pointer a and length b
 };
@@ -92,6 +141,7 @@ enum class Conversion : uint8_t {
     Cast,      ///< Checked conversion between numbers and characters.
     Truncate,  ///< Keeps the low bits.
     Wrap,      ///< T to ?T.
+    Succeed,   ///< T to !T.
     Unwrap,    ///< ?T to T where the checker has proved that it is not null.
     Reinterpret, ///< The same bits as another scalar of the same size.
     Relax,     ///< The same bits: *var T to *T, or []var T to []T.
@@ -114,6 +164,9 @@ struct Expr {
         Stmt* jump;
         uint64_t index;
     };
+    List<SwitchBranch> branches; ///< Switch
+    bool byAddress = false;      ///< Switch: a is a place that bindings point into.
+    Stmt* body = nullptr;        ///< Catch
     std::string_view text;
     UnaryOperator unary = UnaryOperator::Negate;
     BinaryOperator binary = BinaryOperator::Add;
@@ -133,9 +186,10 @@ enum class StmtKind : uint8_t {
     ForRange, ///< for (local in value..end) body
     ForEach,  ///< for (index, local in value) body, where value is a slice
     Return,   ///< return value
+    Fail,     ///< Leaves the function with the error `value`.
     Break,    ///< Leaves `loop`
     Continue, ///< Goes on with `loop`
-    Defer,    ///< Runs body when the block ends
+    Defer,    ///< Runs body when the block ends, or only after an error
 };
 
 struct Stmt {
@@ -153,6 +207,7 @@ struct Stmt {
     BinaryOperator binary = BinaryOperator::Add;
     bool isCompound = false;
     bool isInclusive = false; ///< ForRange.
+    bool onErrorOnly = false; ///< Defer.
     bool byPointer = false;   ///< ForEach: `local` is a pointer to the element.
 };
 
@@ -160,8 +215,15 @@ struct Function {
     std::string_view name;
     std::string linkName;
     const FunctionDecl* declaration = nullptr;
-    StructInfo* owner = nullptr;
+    TypeInfo* owner = nullptr;
+    /// Null while the errors of a function that returns `!T` are not known.
     const Type* result = nullptr;
+    const Type* success = nullptr; ///< `result` without its errors.
+    bool isFallible = false;
+    bool infersErrors = false;
+    std::vector<const Type*> errors; ///< Enums found so far, if they are inferred.
+    State signature = State::New;
+    State check = State::New;        ///< Of the body.
     std::vector<Local*> parameters;
     std::vector<Expr*> defaults; ///< One for each parameter. May be null.
     const Type* type = nullptr;
@@ -187,6 +249,7 @@ struct Program {
     std::deque<Function> functions;
     std::deque<Global> globals;
     std::deque<StructInfo> structs;
+    std::deque<EnumInfo> enums;
     Function* main = nullptr; ///< May be null.
 };
 

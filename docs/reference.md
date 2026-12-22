@@ -256,9 +256,11 @@ switch (code) {
 ```
 
 - Every possible value must be covered, or there must be an `else`. A case that can never match is an error.
+- It works on enums, integers, characters, `bool` and strings.
 - Cases do not fall through.
+- `.Custom` without parentheses matches whatever the data is, and `_` skips one part of it. A case that names data is the only one of its arm.
 - An arm is an expression followed by `,`, or a block. When the `switch` gives a value, a block arm must not reach its end.
-- `.Custom(*x)` and `.Custom(*var x)` give a pointer to the data instead of a copy. Assigning to the switched variable while that pointer is in use is an error.
+- `.Custom(*x)` and `.Custom(*var x)` give a pointer to the data instead of a copy. Assigning to the switched variable inside that arm is an error.
 
 ## 6. Functions
 
@@ -424,7 +426,9 @@ ParseError!int32 parseNumber(string text) {
 - Any enum can be an error type. `fail` leaves the function with an error, and `return` with a value.
 - `try x` gives the value of `x`, or leaves the function with its error.
 - `x catch (e) y` gives `y` on an error, and `e` is the error. `y` may be a block that leaves the function or loop.
-- `!T` collects the errors the function can produce. A function type, interface method or recursive function must name its error type.
+- An error must be handled: a call that can fail is not a statement of its own. `_ = f();` ignores its error on purpose.
+- `!T` collects the errors the function can produce. If they come from several enums, `e` has the values of all of them, so one `switch` handles them all. A name that two of the enums share needs `else`.
+- A function type, interface method or recursive function must name its error type.
 - Errors are ordinary return values. There are no exceptions.
 
 The result of `c - '0'` for two characters of the same type is the integer of the same width.
@@ -669,7 +673,7 @@ test "add works" {
 
 ## 17. Programs and projects
 
-A program starts at `main`, which takes no parameters and returns `void`, `int32` or `!void`. If `main` ends with an error, it is printed and the exit code is 1.
+A program starts at `main`, which takes no parameters and returns `void`, `int32` or `!void`. If `main` ends with an error, its name is printed and the exit code is 1.
 
 ```crucio
 import std.io;

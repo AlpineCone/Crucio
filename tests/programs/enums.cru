@@ -1,0 +1,114 @@
+// Enums with and without data, and every form of switch.
+extern "C" int32 printf(*char8 format, ...);
+void number(int64 n) { _ = unsafe printf("%lld\n", n); }
+void show(string text) { _ = unsafe printf("%.*s\n", cast<int32>(text.length), text.pointer); }
+
+enum Color : uint8 { Red = 1, Green, Blue = 200 }
+enum Signed { Low = -300, High }
+enum Shape {
+    Circle(float64 radius),
+    Rect(float64 width, float64 height),
+    Named(string name, Color color),
+    Empty,
+
+    float64 area(*self) {
+        return switch (*self) {
+            .Circle(r) => 3 * r * r,
+            .Rect(w, h) => w * h,
+            .Named, .Empty => 0,
+        };
+    }
+    Shape square(float64 side) { return .Rect(side, side); }
+    void grow(*var self) {
+        switch (*self) {
+            .Circle(*var r) => { *r += 1; }
+            .Rect(*var w, _) => { *w *= 2; }
+            else => {}
+        }
+    }
+}
+struct Item { Shape shape; ?Shape other = null; Color color = .Blue; }
+enum Tree { Leaf(int32 value), Node(*Tree left, *Tree right) }
+enum Wide { Small(uint8 x), Large(int128 y, uint8 z) }
+
+Shape unit = .Circle(1);
+[3]Shape shapes = [.Empty, .Rect(2, 3), .Named("n", .Green)];
+Item item = Item { shape = .Rect(4, 5), other = Shape.Circle(2) };
+[2]?Wide wides = [null, Wide.Large(5, 6)];
+Color best = .Green;
+
+int32 sum(*Tree tree) {
+    return switch (*tree) {
+        .Leaf(v) => v,
+        .Node(l, r) => sum(l) + sum(r),
+    };
+}
+string size(int32 n) {
+    return switch (n) {
+        0 => "zero",
+        -5..=-1, 1..=9 => "small",
+        10 => "ten",
+        else => if (n < 0) "negative" else "large",
+    };
+}
+int32 word(string s) {
+    switch (s) {
+        "one" => return 1,
+        "two", "deux" => return 2,
+        else => {}
+    }
+    return 0;
+}
+int32 every(uint8 b) { return switch (b) { 0..=99 => 1, 100..=254 => 2, 255 => 3, }; }
+Color next(Color c) { return switch (c) { .Red => .Green, .Green => .Blue, .Blue => .Red, }; }
+int32 find(?Color c) {
+    val known = c ?? return -1;
+    val result = switch (known) { .Red => { return 50; } .Green => 2, .Blue => 3, };
+    return result * 10;
+}
+
+int32 main() {
+    number(cast<int64>(Color.Green)); number(cast<int32>(best)); // output: 2 2
+    number(cast<int32>(cast<Color>(200)));       // output: 200
+    var low = Signed.Low;
+    number(cast<int32>(low)); number(cast<int64>(sizeOf<Signed>())); // output: -300 2
+    low = .High;
+    show(if (low == .High) "high" else "low");   // output: high
+    show(if (.Red == next(.Blue)) "red" else "other"); // output: red
+    number(cast<int64>(unit.area())); number(cast<int64>(shapes[1].area())); // output: 3 6
+    var total = 0.0;
+    for (s in shapes) { total += s.area(); }
+    for (*s in &shapes) { total += s.area(); }
+    number(cast<int64>(total));                  // output: 12
+    number(cast<int64>((item.other ?? .Empty).area())); // output: 12
+    show(switch (shapes[2]) { .Named(name, color) => if (color == .Green) name else "?", else => "", }); // output: n
+    var shape = Shape.square(3);
+    shape.grow();
+    number(cast<int64>(shape.area()));           // output: 18
+    show(if (shape == .Rect(6, 3)) "same" else "differs"); // output: same
+    show(if (shape == .Rect(6, 4)) "same" else "differs"); // output: differs
+    show(if (shape == shapes[0]) "same" else "differs"); // output: differs
+    show(if (shapes[2] == .Named("n", .Green)) "same" else "differs"); // output: same
+    val a = Tree.Leaf(4); val b = Tree.Leaf(5);
+    val c = Tree.Node(&a, &b); val d = Tree.Node(&c, &a);
+    number(sum(&d));                             // output: 13
+    show(size(0)); show(size(-3)); show(size(9)); show(size(10)); show(size(11)); show(size(-6)); // output: zero small small ten large negative
+    number(word("two") + word("one") * 10 + word("deux") * 100 + word("")); // output: 212
+    number(every(99) + every(100) * 10 + every(255) * 100); // output: 321
+    number(find(.Red)); number(find(.Blue)); number(find(null)); // output: 50 30 -1
+    val wide = wides[1] ?? return 9;
+    number(switch (wide) { .Small => -1, .Large(y, z) => cast<int64>(y) * 10 + z, }); // output: 56
+    number(cast<int64>(sizeOf<Wide>()));         // output: 48
+    show(if (wides[0] == null) "none" else "some"); // output: none
+    var count = 0;
+    for (ch in "a1b22") {
+        switch (ch) { '0'..='9' => { count += 1; } else => { continue; } }
+        count += 10;
+    }
+    number(count);                               // output: 33
+    var bool flag = true;
+    number(switch (flag) { true => 1, false => 2, }); // output: 1
+    switch (shape) { .Rect(w, h) => { shape = .Circle(w + h); } else => {} }
+    number(cast<int64>(shape.area()));           // output: 243
+    return 0;
+}

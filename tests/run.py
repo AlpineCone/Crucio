@@ -27,6 +27,7 @@ def crucio(*arguments):
 
 def program(path, mode):
     """`// output: a b` stands for the lines a and b, `// exit: 3` for the exit code,
+    `// stderr: a b` for a line of the error output,
     and `// not on: Darwin` for a system that cannot run it."""
     text = path.read_text()
     output = [word for line in re.findall(r"// output: (.*)", text) for word in line.split(" ")]
@@ -40,8 +41,8 @@ def program(path, mode):
         problems.append(f"value {first + 1}: expected {output[first:first + 1]}, printed {printed[first:first + 1]}")
     if result.returncode != code:
         problems.append(f"exit code {result.returncode} instead of {code}")
-    if result.stderr:
-        problems.append(result.stderr.strip())
+    if result.stderr.strip() != "\n".join(re.findall(r"// stderr: (.*)", text)):
+        problems.append(result.stderr.strip() or "no error output")
     return problems
 
 
@@ -65,7 +66,7 @@ def errors(path):
     return problems
 
 
-TRAP_START = """struct Pair { int32 a; int32 b; }
+TRAP_START = """struct Pair { int32 a; int32 b; } enum Color { Red = 1, Green, Blue = 200 }
 extern "C" int32 puts(*char8 text);
 void use(int64 x) {}
 int32 main() {

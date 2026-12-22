@@ -1,0 +1,12 @@
+// A main function that ends with an error prints it.
+// exit: 1
+// stderr: error: Problem.Second
+extern "C" int32 puts(*char8 text);
+enum Problem { First, Second(string why) }
+enum Other { First, Second }
+!void main() {
+    // output: start
+    errdefer { _ = unsafe puts("left"); }        // output: left
+    if (unsafe puts("start") < 0) { fail Other.First; }
+    fail Problem.Second("reason");
+}

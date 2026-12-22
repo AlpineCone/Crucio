@@ -49,3 +49,7 @@ var float32 y = 2147483648.0; val x = cast<int32>(y); => value does not fit in i
 var y = 0.0; val x = cast<int32>(y / y); => value does not fit in int32
 var y = 0.0; val x = cast<uint128>(1 / y); => value does not fit in uint128
 var float16 y = 1.0; val x = cast<int8>(y * 200); => value does not fit in int8
+val x = cast<Color>(cast<uint8>(one + 4)); => no value of Color has this number
+val x = cast<Color>(-one); => no value of Color has this number
+var int128 y = 18446744073709551617; val x = cast<Color>(y); => no value of Color has this number
+val x = cast<int8>(cast<Color>(200 * one)); => value does not fit in int8

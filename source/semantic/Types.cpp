@@ -94,6 +94,21 @@ const Type* TypeTable::function(const Type* result, const std::vector<const Type
     return type;
 }
 
+const Type* TypeTable::result(const Type* value, const Type* failure) {
+    if (value->isError() || failure->isError()) {
+        return error;
+    }
+    const Type*& type = results[{value, failure}];
+    if (type == nullptr) {
+        type = arena.create<Type>(Type{.kind = TypeKind::Result, .element = value, .failure = failure});
+    }
+    return type;
+}
+
+const Type* TypeTable::enumeration(std::string_view name, EnumInfo* info) {
+    return arena.create<Type>(Type{.kind = TypeKind::Enum, .enumeration = info, .name = name});
+}
+
 const Type* TypeTable::structure(std::string_view name, StructInfo* info) {
     return arena.create<Type>(Type{.kind = TypeKind::Struct, .structure = info, .name = name});
 }
@@ -114,6 +129,7 @@ std::string toString(const Type* type) {
         return (type->isMutable ? "[]var " : "[]") + inner();
     case TypeKind::Array: return std::format("[{}]{}", type->length, inner());
     case TypeKind::Optional: return "?" + inner();
+    case TypeKind::Result: return std::format("{}!{}", type->failure->name, inner());
     case TypeKind::Function: {
         std::string text = toString(type->element) + "(";
         for (size_t i = 0; i < type->parameters.size(); ++i) {

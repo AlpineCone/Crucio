@@ -1,0 +1,96 @@
+// Errors as values: named and inferred error types, try, catch, fail, errdefer.
+extern "C" int32 printf(*char8 format, ...);
+void number(int64 n) { _ = unsafe printf("%lld\n", n); }
+void show(string text) { _ = unsafe printf("%.*s\n", cast<int32>(text.length), text.pointer); }
+
+enum ParseError { Empty, BadDigit(usize position) }
+enum FileError { Missing = 7, Denied = 3 }
+enum DeepError { Deep(int128 value) }
+struct Pair { int64 a; int64 b; }
+
+ParseError!int32 parse(string text) {
+    if (text.length == 0) { fail .Empty; }
+    var int32 value = 0;
+    for (i, c in text) {
+        if (c < '0' || c > '9') { fail .BadDigit(i); }
+        value = value * 10 + cast<int32>(c - '0');
+    }
+    return value;
+}
+!int32 sum(string a, string b) { return try parse(a) + try parse(b); }
+FileError!void open(int32 n) {
+    if (n == 0) { fail .Missing; }
+    if (n == 1) { fail FileError.Denied; }
+}
+!Pair both(string a, int32 n) {
+    try open(n);
+    val x = try sum(a, "1");
+    if (x == 100) { fail DeepError.Deep(99999999999999999999); }
+    return Pair { a = x, b = n };
+}
+!void nothing() {}
+!int32 always() { try nothing(); return 5; }
+
+string describe(string a, int32 n) {
+    val pair = both(a, n) catch (e) { return switch (e) {
+        .Empty => "empty",
+        .BadDigit(position) => if (position == 2) "digit 2" else "digit",
+        .Missing => "missing",
+        .Denied => "denied",
+        .Deep(value) => if (value == 99999999999999999999) "deep" else "?",
+    }; };
+    return if (pair.a == 13 && pair.b == n) "good" else "bad";
+}
+
+var int32 trace = 0;
+void mark(int32 digit) { trace = trace * 10 + digit; }
+!int32 steps(int32 n) {
+    defer mark(1);
+    errdefer mark(2);
+    if (n == 0) { return 0; }
+    {
+        errdefer mark(3);
+        defer mark(4);
+        try open(n - 1);
+    }
+    defer mark(5);
+    try open(n - 2);
+    return n;
+}
+int32 traced(int32 n) {
+    trace = 0;
+    _ = steps(n);
+    return trace;
+}
+int32 fallback(string text) { return parse(text) catch (e) -1; }
+int32 loop() {
+    var total = 0;
+    for (n in 0..4) {
+        open(n) catch (e) { total += 100; continue; };
+        total += n;
+    }
+    return total;
+}
+ParseError!Pair pairs(int32 n) {
+    if (n == 0) { fail .BadDigit(8); }
+    return Pair { a = n, b = 2 };
+}
+?int32 maybe(string text) { return parse(text) catch (e) { return null; }; }
+
+!void main() {
+    number(sum("12", "30") catch (e) 0);         // output: 42
+    number(fallback("9")); number(fallback("x")); // output: 9 -1
+    show(describe("12", 5)); show(describe("", 5)); show(describe("12x", 5)); // output: good empty digit 2
+    show(describe("1", 0)); show(describe("1", 1)); show(describe("99", 2)); // output: missing denied deep
+    number(traced(0)); number(traced(1)); number(traced(3)); number(traced(9)); // output: 1 4321 4521 451
+    number(loop());                              // output: 205
+    number((pairs(0) catch (e) Pair { a = 7, b = 7 }).a); number((try pairs(4)).a); // output: 7 4
+    number(maybe("5") ?? -5); number(maybe("") ?? -5); // output: 5 -5
+    number(try always());                         // output: 5
+    val kept = parse("77");
+    number(kept catch (e) 0);                    // output: 77
+    var ParseError!int32 later = 5;
+    later = parse("");
+    number(later catch (e) if (e == .Empty) 1 else 2); // output: 1
+    try nothing();
+}

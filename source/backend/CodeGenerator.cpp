@@ -31,13 +31,22 @@ using llvm::APInt;
 using llvm::BasicBlock;
 using llvm::Value;
 
-/// Structs, arrays, and optionals of them live in memory, and code passes their
-/// address around. All other types are LLVM values.
+/// Structs, arrays, enums with data, and optionals and results of them live in
+/// memory, and code passes their address around. All other types are LLVM values.
 bool isAggregate(const Type* type) {
-    while (type->is(TypeKind::Optional)) {
+    while (type->is(TypeKind::Optional) || type->is(TypeKind::Result)) {
+        if (type->is(TypeKind::Result) && type->failure->enumeration->hasPayload) {
+            return true;
+        }
         type = type->element;
     }
-    return type->is(TypeKind::Struct) || type->is(TypeKind::Array);
+    return type->is(TypeKind::Struct) || type->is(TypeKind::Array) ||
+           (type->is(TypeKind::Enum) && type->enumeration->hasPayload);
+}
+
+/// The integer type that holds an enum without data; other types as they are.
+const Type* withoutEnum(const Type* type) {
+    return type->is(TypeKind::Enum) && !type->enumeration->hasPayload ? type->enumeration->tag : type;
 }
 
 bool hasValue(const Type* type) { return !type->is(TypeKind::Void) && !type->is(TypeKind::Never); }
@@ -63,12 +72,12 @@ public:
             functions[&function] = declare(function);
         }
         for (const Global& global : program.globals) {
-            globals[&global] = new llvm::GlobalVariable(*module, lower(global.type), !global.isMutable,
-                                                        llvm::GlobalValue::InternalLinkage, nullptr,
+            // A constant refers to functions and texts, but never to a global.
+            llvm::Constant* value = constant(global.value);
+            globals[&global] = new llvm::GlobalVariable(*module, value->getType(), !global.isMutable,
+                                                        llvm::GlobalValue::InternalLinkage, value,
                                                         "crucio." + std::string(global.name));
-        }
-        for (const Global& global : program.globals) {
-            globals[&global]->setInitializer(constant(global.value));
+            globals[&global]->setAlignment(alignment(global.type));
         }
         for (const Function& function : program.functions) {
             if (function.body != nullptr) {
@@ -155,6 +164,11 @@ private:
             return type->isNullable()
                        ? static_cast<llvm::Type*>(pointerType)
                        : llvm::StructType::get(context, {lower(type->element), builder.getInt1Ty()});
+        case TypeKind::Enum: return makeEnumType(*type->enumeration);
+        case TypeKind::Result:
+            return llvm::StructType::get(context, {hasValue(type->element) ? lower(type->element)
+                                                                          : llvm::StructType::get(context),
+                                                   lower(type->failure), builder.getInt1Ty()});
         case TypeKind::Struct: {
             std::vector<llvm::Type*> fields;
             for (const Field& field : type->structure->fields) {
@@ -164,6 +178,46 @@ private:
         }
         }
         return nullptr;
+    }
+
+    /// An enum with data is the tag, and then room for the data of any variant.
+    llvm::Type* makeEnumType(const EnumInfo& info) {
+        llvm::Type* tag = lower(info.tag);
+        if (!info.hasPayload) {
+            return tag;
+        }
+        uint64_t align = layout.getABITypeAlign(tag).value();
+        uint64_t bytes = 0;
+        for (const Variant& variant : info.variants) {
+            llvm::Type* data = payloadType(variant);
+            align = std::max(align, layout.getABITypeAlign(data).value());
+            bytes = std::max<uint64_t>(bytes, layout.getTypeAllocSize(data));
+        }
+        // Units as large as the alignment give the room that alignment.
+        llvm::Type* unit = builder.getIntNTy(static_cast<unsigned>(align * 8));
+        return llvm::StructType::get(context, {tag, llvm::ArrayType::get(unit, (bytes + align - 1) / align)});
+    }
+
+    llvm::StructType* payloadType(const Variant& variant) {
+        std::vector<llvm::Type*> fields;
+        for (const Type* type : variant.payload) {
+            fields.push_back(lower(type));
+        }
+        return llvm::StructType::get(context, fields);
+    }
+
+    /// The address of one part of the data of an enum value.
+    Value* payloadPart(const Type* type, Value* base, const Variant& variant, unsigned index) {
+        return builder.CreateStructGEP(payloadType(variant), member(type, base, 1), index);
+    }
+
+    llvm::ConstantInt* tagOf(const Variant& variant) { return llvm::ConstantInt::get(context, *variant.value); }
+
+    /// The number that tells the variants apart, of an enum value or the
+    /// address of one with data.
+    Value* loadTag(const Type* type, Value* value) {
+        const EnumInfo& info = *type->enumeration;
+        return info.hasPayload ? builder.CreateLoad(lower(info.tag), value) : value;
     }
 
     static const llvm::fltSemantics& semantics(const Type* type) {
@@ -201,6 +255,7 @@ private:
 
     /// C expects that small numbers are widened to an int.
     static std::optional<llvm::Attribute::AttrKind> extension(const Type* type) {
+        type = withoutEnum(type);
         if (type->is(TypeKind::Bool) ||
             ((type->is(TypeKind::Integer) || type->is(TypeKind::Character)) && type->bits < 32)) {
             return type->isSigned ? llvm::Attribute::SExt : llvm::Attribute::ZExt;
@@ -278,8 +333,8 @@ private:
             locals[parameter] = value;
         }
         statement(function.body);
-        if (function.result->is(TypeKind::Void)) {
-            builder.CreateRetVoid();
+        if (function.success->is(TypeKind::Void)) {
+            succeed(nullptr);
         } else {
             builder.CreateUnreachable();
         }
@@ -313,14 +368,61 @@ private:
         prepare(*start);
         begin(*start);
         llvm::Function* main = functions[program.main];
-        Value* result = builder.CreateCall(main);
+        Value* result = program.main->isFallible ? nullptr : builder.CreateCall(main);
         const Type* type = program.main->result;
-        if (type->is(TypeKind::Never)) {
+        if (type->is(TypeKind::Result)) {
+            startFallible(type, main);
+        } else if (type->is(TypeKind::Never)) {
             builder.CreateUnreachable();
         } else {
             builder.CreateRet(type->is(TypeKind::Void) ? builder.getInt32(0) : result);
         }
         finish();
+    }
+
+    /// Runs a main function that returns `!void`, and prints its error.
+    void startFallible(const Type* type, llvm::Function* main) {
+        Value* result = nullptr;
+        if (isAggregate(type)) {
+            result = allocate(type);
+            builder.CreateCall(main, {result});
+        } else {
+            result = builder.CreateCall(main);
+        }
+        BasicBlock* failed = block("failed");
+        BasicBlock* ended = block("ended");
+        builder.CreateCondBr(hasFailed(type, result), failed, ended);
+        builder.SetInsertPoint(failed);
+        const Type* failure = type->failure;
+        Value* tag = loadTag(failure, errorOf(type, result));
+        for (const Variant& variant : failure->enumeration->variants) {
+            BasicBlock* match = block("match");
+            BasicBlock* next = block("next");
+            builder.CreateCondBr(builder.CreateICmpEQ(tag, tagOf(variant)), match, next);
+            builder.SetInsertPoint(match);
+            print(std::format("error: {}.{}\n", variant.origin->name, variant.name));
+            builder.CreateBr(next);
+            builder.SetInsertPoint(next);
+        }
+        builder.CreateRet(builder.getInt32(1));
+        builder.SetInsertPoint(ended);
+        builder.CreateRet(builder.getInt32(0));
+    }
+
+    /// Writes a text to the error output.
+    void print(std::string_view message) {
+        const bool isWindows = module->getTargetTriple().isOSWindows();
+        llvm::Type* countType = isWindows ? builder.getInt32Ty() : builder.getInt64Ty();
+        builder.CreateCall(writeFunction(), {builder.getInt32(2), text(message),
+                                             llvm::ConstantInt::get(countType, message.size())});
+    }
+
+    llvm::FunctionCallee writeFunction() {
+        const bool isWindows = module->getTargetTriple().isOSWindows();
+        llvm::Type* countType = isWindows ? builder.getInt32Ty() : builder.getInt64Ty();
+        return module->getOrInsertFunction(
+            isWindows ? "_write" : "write",
+            llvm::FunctionType::get(countType, {builder.getInt32Ty(), pointerType, countType}, false));
     }
 
     // ------------------------------------------------------------ debug information
@@ -410,6 +512,42 @@ private:
         return global;
     }
 
+    struct Part {
+        uint64_t offset;
+        llvm::Constant* value;
+    };
+    /// Constants at given places in `size` bytes. Unlike a value in memory, a
+    /// constant of LLVM cannot hold data whose type depends on a tag, so the
+    /// constants of such types get a type of their own with the same layout.
+    llvm::Constant* compose(const std::vector<Part>& parts, uint64_t size) {
+        std::vector<llvm::Constant*> pieces;
+        uint64_t end = 0;
+        const auto pad = [&](uint64_t to) {
+            if (to > end) {
+                pieces.push_back(llvm::Constant::getNullValue(llvm::ArrayType::get(builder.getInt8Ty(), to - end)));
+                end = to;
+            }
+        };
+        for (const Part& part : parts) {
+            pad(part.offset);
+            pieces.push_back(part.value);
+            end += layout.getTypeAllocSize(part.value->getType());
+        }
+        pad(size);
+        return llvm::ConstantStruct::getAnon(context, pieces, true);
+    }
+
+    llvm::Constant* structConstant(llvm::StructType* type, const std::vector<llvm::Constant*>& fields) {
+        const auto* offsets = layout.getStructLayout(type);
+        bool isExact = true;
+        std::vector<Part> parts;
+        for (unsigned i = 0; i < fields.size(); ++i) {
+            isExact &= fields[i]->getType() == type->getElementType(i);
+            parts.push_back({offsets->getElementOffset(i), fields[i]});
+        }
+        return isExact ? llvm::ConstantStruct::get(type, fields) : compose(parts, layout.getTypeAllocSize(type));
+    }
+
     llvm::Constant* constant(const Expr* expr) {
         llvm::Type* type = lower(expr->type);
         switch (expr->kind) {
@@ -423,34 +561,56 @@ private:
                        : data;
         }
         case ExprKind::Function: return functions.at(expr->function);
+        case ExprKind::Variant: {
+            const Variant& variant = expr->type->enumeration->variants[expr->index];
+            if (!expr->type->enumeration->hasPayload) {
+                return tagOf(variant);
+            }
+            const auto* data = layout.getStructLayout(payloadType(variant));
+            const uint64_t start = layout.getStructLayout(llvm::cast<llvm::StructType>(type))->getElementOffset(1);
+            std::vector<Part> parts = {{0, tagOf(variant)}};
+            for (unsigned i = 0; i < expr->items.size(); ++i) {
+                parts.push_back({start + data->getElementOffset(i), constant(expr->items[i])});
+            }
+            return compose(parts, layout.getTypeAllocSize(type));
+        }
         case ExprKind::Struct: {
             std::vector<llvm::Constant*> fields;
             for (const Expr* item : expr->items) {
                 fields.push_back(constant(item));
             }
-            return llvm::ConstantStruct::get(llvm::cast<llvm::StructType>(type), fields);
+            return structConstant(llvm::cast<llvm::StructType>(type), fields);
         }
         case ExprKind::Array: {
             std::vector<llvm::Constant*> elements;
+            bool isUniform = true;
             for (const Expr* item : expr->items) {
                 elements.push_back(constant(item));
+                isUniform &= elements.back()->getType() == elements[0]->getType();
             }
-            return llvm::ConstantArray::get(llvm::cast<llvm::ArrayType>(type), elements);
+            if (isUniform) {
+                llvm::Type* item = elements.empty() ? lower(expr->type->element) : elements[0]->getType();
+                return llvm::ConstantArray::get(llvm::ArrayType::get(item, elements.size()), elements);
+            }
+            std::vector<Part> parts;
+            for (size_t i = 0; i < elements.size(); ++i) {
+                parts.push_back({i * sizeOf(expr->type->element), elements[i]});
+            }
+            return compose(parts, sizeOf(expr->type));
         }
         case ExprKind::Fill: {
             llvm::Constant* value = constant(expr->a);
+            llvm::ArrayType* array = llvm::ArrayType::get(value->getType(), expr->type->length);
             if (value->isNullValue()) {
-                return llvm::Constant::getNullValue(type);
+                return llvm::Constant::getNullValue(array);
             }
             return llvm::ConstantArray::get(
-                llvm::cast<llvm::ArrayType>(type),
-                std::vector<llvm::Constant*>(static_cast<size_t>(expr->type->length), value));
+                array, std::vector<llvm::Constant*>(static_cast<size_t>(expr->type->length), value));
         }
         case ExprKind::Convert: {
             llvm::Constant* value = constant(expr->a);
             if (expr->conversion == Conversion::Wrap && !expr->type->isNullable()) {
-                return llvm::ConstantStruct::get(llvm::cast<llvm::StructType>(type),
-                                                 {value, builder.getTrue()});
+                return structConstant(llvm::cast<llvm::StructType>(type), {value, builder.getTrue()});
             }
             return value;
         }
@@ -499,13 +659,9 @@ private:
         llvm::IRBuilder<> body(BasicBlock::Create(context, "entry", trapFunction));
         const bool isWindows = module->getTargetTriple().isOSWindows();
         llvm::Type* countType = isWindows ? body.getInt32Ty() : body.getInt64Ty();
-        llvm::FunctionCallee write = module->getOrInsertFunction(
-            isWindows ? "_write" : "write",
-            llvm::FunctionType::get(isWindows ? body.getInt32Ty() : body.getInt64Ty(),
-                                    {body.getInt32Ty(), pointerType, countType}, false));
         llvm::FunctionCallee abort =
             module->getOrInsertFunction("abort", llvm::FunctionType::get(body.getVoidTy(), false));
-        body.CreateCall(write, {body.getInt32(2), trapFunction->getArg(0),
+        body.CreateCall(writeFunction(), {body.getInt32(2), trapFunction->getArg(0),
                                 body.CreateZExtOrTrunc(trapFunction->getArg(1), countType)});
         body.CreateCall(abort)->setDoesNotReturn();
         body.CreateUnreachable();
@@ -619,6 +775,9 @@ private:
             if (expr->conversion == Conversion::Wrap) {
                 into(expr->a, member(type, to, 0));
                 builder.CreateStore(builder.getTrue(), member(type, to, 1));
+            } else if (expr->conversion == Conversion::Succeed) {
+                into(expr->a, member(type, to, 0));
+                builder.CreateStore(builder.getFalse(), member(type, to, 2));
             } else {
                 copy(to, address(expr), type);
             }
@@ -640,6 +799,32 @@ private:
             }
             return;
         case ExprKind::Fill: fill(expr, to); return;
+        case ExprKind::Variant: {
+            const Variant& variant = type->enumeration->variants[expr->index];
+            builder.CreateStore(tagOf(variant), to);
+            for (unsigned i = 0; i < expr->items.size(); ++i) {
+                into(expr->items[i], payloadPart(type, to, variant, i));
+            }
+            return;
+        }
+        case ExprKind::Switch: {
+            BasicBlock* end = block("switch.end");
+            pick(expr, [&](const SwitchBranch& branch) {
+                branch.value != nullptr ? into(branch.value, to) : statement(branch.body);
+                builder.CreateBr(end);
+            });
+            builder.SetInsertPoint(end);
+            return;
+        }
+        case ExprKind::Try: copy(to, member(expr->a->type, attempt(expr), 0), type); return;
+        case ExprKind::Catch: {
+            const Type* result = expr->a->type;
+            Value* attempted = operand(expr->a);
+            select(
+                hasFailed(result, attempted), [&] { recover(expr, attempted, to); },
+                [&] { copy(to, member(result, attempted, 0), type); });
+            return;
+        }
         case ExprKind::Call: call(expr, to); return;
         case ExprKind::If:
             branch(expr->a, [&] { into(expr->b, to); }, [&] { into(expr->c, to); });
@@ -803,6 +988,18 @@ private:
         case ExprKind::Jump:
             statement(expr->jump);
             return nullptr;
+        case ExprKind::Variant: return tagOf(type->enumeration->variants[expr->index]);
+        case ExprKind::Switch: return switchValue(expr);
+        case ExprKind::Try: {
+            Value* result = attempt(expr);
+            return hasValue(type) ? part(expr->a->type, result, 0) : nullptr;
+        }
+        case ExprKind::Catch: {
+            Value* result = operand(expr->a);
+            return choose(
+                hasFailed(expr->a->type, result), type, [&] { return recover(expr, result, nullptr); },
+                [&] { return hasValue(type) ? part(expr->a->type, result, 0) : nullptr; });
+        }
         case ExprKind::Never:
             // Its code already ended in a block that nothing reaches.
             value(expr->a);
@@ -813,6 +1010,254 @@ private:
         case ExprKind::Error: break;
         }
         return nullptr;
+    }
+
+    // ------------------------------------------------------------ results
+
+    /// One member of an optional or result that is a value or an address. Gives
+    /// an address only for an aggregate.
+    Value* part(const Type* type, Value* whole, unsigned index) {
+        if (!isAggregate(type)) {
+            return builder.CreateExtractValue(whole, index);
+        }
+        const Type* partType = index == 0 ? type->element : type->failure;
+        Value* place = member(type, whole, index);
+        return isAggregate(partType) ? place : load(partType, place);
+    }
+    Value* hasFailed(const Type* type, Value* result) {
+        return isAggregate(type) ? builder.CreateLoad(builder.getInt1Ty(), member(type, result, 2))
+                                 : builder.CreateExtractValue(result, 2);
+    }
+    Value* errorOf(const Type* type, Value* result) { return part(type, result, 1); }
+
+    /// Computes the operand of `try`, and leaves the function if it failed.
+    Value* attempt(const Expr* expr) {
+        const Type* type = expr->a->type;
+        Value* result = operand(expr->a);
+        setLocation(expr->range);
+        BasicBlock* failed = block("failed");
+        BasicBlock* next = block("worked");
+        builder.CreateCondBr(hasFailed(type, result), failed, next,
+                             llvm::MDBuilder(context).createUnlikelyBranchWeights());
+        builder.SetInsertPoint(failed);
+        leaveWithError(type->failure, errorOf(type, result));
+        builder.SetInsertPoint(next);
+        return result;
+    }
+
+    /// Runs the code after `catch`. Writes an aggregate to `to`.
+    Value* recover(const Expr* expr, Value* result, Value* to) {
+        const Type* failure = expr->a->type->failure;
+        Value* error = errorOf(expr->a->type, result);
+        Value* slot = allocate(failure, expr->local->name);
+        isAggregate(failure) ? copy(slot, error, failure) : store(error, slot, failure);
+        locals[expr->local] = slot;
+        if (expr->body != nullptr) {
+            statement(expr->body);
+        } else if (to != nullptr) {
+            into(expr->b, to);
+            return nullptr;
+        } else {
+            return value(expr->b);
+        }
+        // A block reaches its end only if no value is needed.
+        return hasValue(expr->type) && !isAggregate(expr->type) ? llvm::PoisonValue::get(lower(expr->type))
+                                                                : nullptr;
+    }
+
+    /// Ends the function with a value. Null for void, or if an aggregate is in
+    /// its place already.
+    void succeed(Value* result) {
+        const Type* type = current->result;
+        if (!type->is(TypeKind::Result)) {
+            result != nullptr ? builder.CreateRet(result) : builder.CreateRetVoid();
+            return;
+        }
+        if (isAggregate(type)) {
+            if (result != nullptr) {
+                store(result, member(type, resultSlot, 0), type->element);
+            }
+            builder.CreateStore(builder.getFalse(), member(type, resultSlot, 2));
+            builder.CreateRetVoid();
+            return;
+        }
+        Value* whole = llvm::PoisonValue::get(lower(type));
+        if (result != nullptr) {
+            whole = builder.CreateInsertValue(whole, result, 0);
+        }
+        builder.CreateRet(builder.CreateInsertValue(whole, builder.getFalse(), 2));
+    }
+
+    /// Ends the function with an error: a value, or the address of an aggregate.
+    void leaveWithError(const Type* from, Value* error) {
+        const Type* type = current->result;
+        const Type* to = type->failure;
+        if (isAggregate(type)) {
+            Value* place = member(type, resultSlot, 1);
+            if (isAggregate(to)) {
+                joinError(from, error, to, place);
+            } else {
+                store(joinTag(from, error, to), place, to);
+            }
+            builder.CreateStore(builder.getTrue(), member(type, resultSlot, 2));
+            runDefers(0, true);
+            builder.CreateRetVoid();
+            return;
+        }
+        Value* whole = builder.CreateInsertValue(llvm::PoisonValue::get(lower(type)), joinTag(from, error, to), 1);
+        whole = builder.CreateInsertValue(whole, builder.getTrue(), 2);
+        runDefers(0, true);
+        builder.CreateRet(whole);
+    }
+
+    /// The variant of a set of errors that stands for one of another type.
+    static const Variant& findInSet(const Type* set, const Variant& wanted) {
+        return *std::ranges::find_if(set->enumeration->variants, [&](const Variant& variant) {
+            return variant.origin == wanted.origin && variant.originIndex == wanted.originIndex;
+        });
+    }
+
+    /// The tag in the set `to` for an error of the type `from`.
+    Value* joinTag(const Type* from, Value* error, const Type* to) {
+        Value* tag = loadTag(from, error);
+        if (from == to) {
+            return tag;
+        }
+        Value* result = nullptr;
+        for (const Variant& variant : from->enumeration->variants) {
+            Value* other = tagOf(findInSet(to, variant));
+            result = result == nullptr
+                         ? other
+                         : builder.CreateSelect(builder.CreateICmpEQ(tag, tagOf(variant)), other, result);
+        }
+        // Without variants there is never an error.
+        return result != nullptr ? result : llvm::PoisonValue::get(lower(to->enumeration->tag));
+    }
+
+    void joinError(const Type* from, Value* error, const Type* to, Value* place) {
+        if (from == to) {
+            copy(place, error, to);
+            return;
+        }
+        builder.CreateStore(joinTag(from, error, to), place);
+        if (!from->enumeration->hasPayload) {
+            return;
+        }
+        // The data has the same layout, but it may start at another offset.
+        uint64_t bytes = 0;
+        for (const Variant& variant : from->enumeration->variants) {
+            bytes = std::max<uint64_t>(bytes, layout.getTypeAllocSize(payloadType(variant)));
+        }
+        const llvm::Align least = layout.getABITypeAlign(lower(from->enumeration->tag));
+        builder.CreateMemCpy(member(to, place, 1), least, member(from, error, 1), least, bytes);
+    }
+
+    // ------------------------------------------------------------ switch
+
+    /// Finds the branch for the value of a switch, and calls `run` with the
+    /// insert point in each. `run` must end that block. A branch with a block is
+    /// done here, and goes on after the switch if it reaches its end.
+    template <typename Run>
+    void pick(const Expr* expr, Run run) {
+        const Type* type = expr->a->type;
+        Value* subject = expr->byAddress ? address(expr->a) : operand(expr->a);
+        const bool isEnum = type->is(TypeKind::Enum);
+        Value* number = !isEnum ? subject
+                        : isAggregate(type) || !expr->byAddress ? loadTag(type, subject)
+                                                                : load(type, subject);
+        if (!isEnum && expr->byAddress) {
+            number = load(type, subject);
+        }
+        for (size_t i = 0; i < expr->branches.size(); ++i) {
+            const SwitchBranch& branch = expr->branches[i];
+            BasicBlock* match = block("case");
+            BasicBlock* next = nullptr;
+            // The checker has made sure that every value has a branch, so the
+            // last one needs no test.
+            if (i + 1 == expr->branches.size()) {
+                builder.CreateBr(match);
+            } else {
+                next = block("next");
+                Value* matches = builder.getFalse();
+                for (const SwitchCase& item : branch.cases) {
+                    matches = builder.CreateOr(matches, matchesCase(type, number, item));
+                }
+                builder.CreateCondBr(branch.cases.empty() ? builder.getTrue() : matches, match, next);
+            }
+            builder.SetInsertPoint(match);
+            for (const SwitchBinding& binding : branch.bindings) {
+                bind(binding, type, subject);
+            }
+            run(branch);
+            if (next != nullptr) {
+                builder.SetInsertPoint(next);
+            }
+        }
+    }
+
+    Value* matchesCase(const Type* type, Value* number, const SwitchCase& item) {
+        if (item.text != nullptr) {
+            return equal(type, number, constant(item.text));
+        }
+        const bool isSigned = withoutEnum(type)->isSigned;
+        Value* low = llvm::ConstantInt::get(context, *item.low);
+        if (*item.low == *item.high) {
+            return builder.CreateICmpEQ(number, low);
+        }
+        Value* high = llvm::ConstantInt::get(context, *item.high);
+        return builder.CreateAnd(isSigned ? builder.CreateICmpSGE(number, low) : builder.CreateICmpUGE(number, low),
+                                 isSigned ? builder.CreateICmpSLE(number, high)
+                                          : builder.CreateICmpULE(number, high));
+    }
+
+    void bind(const SwitchBinding& binding, const Type* type, Value* subject) {
+        const Variant& variant = type->enumeration->variants[binding.variant];
+        Value* place = payloadPart(type, subject, variant, binding.index);
+        const Type* data = binding.local->type;
+        Value* slot = allocate(data, binding.local->name);
+        if (binding.byPointer) {
+            builder.CreateStore(place, slot);
+        } else if (isAggregate(data)) {
+            copy(slot, place, data);
+        } else {
+            store(load(data, place), slot, data);
+        }
+        locals[binding.local] = slot;
+    }
+
+    Value* switchValue(const Expr* expr) {
+        const Type* type = expr->type;
+        BasicBlock* end = block("switch.end");
+        std::vector<std::pair<Value*, BasicBlock*>> results;
+        pick(expr, [&](const SwitchBranch& branch) {
+            if (branch.value == nullptr) {
+                statement(branch.body);
+            } else if (isAggregate(branch.value->type)) {
+                address(branch.value);
+            } else {
+                Value* result = value(branch.value);
+                if (hasValue(type) && result != nullptr) {
+                    results.emplace_back(result, builder.GetInsertBlock());
+                    builder.CreateBr(end);
+                    return;
+                }
+            }
+            // The end is reached only if no value is needed.
+            if (hasValue(type)) {
+                builder.CreateUnreachable();
+            } else {
+                builder.CreateBr(end);
+            }
+        });
+        builder.SetInsertPoint(end);
+        if (!hasValue(type)) {
+            return nullptr;
+        }
+        llvm::PHINode* result = builder.CreatePHI(lower(type), static_cast<unsigned>(results.size()));
+        for (const auto& [value, from] : results) {
+            result->addIncoming(value, from);
+        }
+        return result;
     }
 
     Value* makeSlice(Value* pointer, Value* length) {
@@ -1011,6 +1456,11 @@ private:
         case TypeKind::Character:
         case TypeKind::Function:
         case TypeKind::Pointer: return builder.CreateICmpEQ(left, right);
+        case TypeKind::Enum:
+            if (!isAggregate(type)) {
+                return builder.CreateICmpEQ(left, right);
+            }
+            break;
         case TypeKind::Float: return builder.CreateFCmpOEQ(left, right);
         case TypeKind::Optional:
             if (type->isNullable()) {
@@ -1047,6 +1497,7 @@ private:
 
     /// Whether two values are equal exactly when their bytes are.
     static bool comparesAsBytes(const Type* type) {
+        type = withoutEnum(type);
         return type->is(TypeKind::Integer) || type->is(TypeKind::Character) || type->is(TypeKind::Pointer) ||
                type->is(TypeKind::Bool);
     }
@@ -1061,7 +1512,7 @@ private:
             builder.CreateCondBr(good, next, different);
             builder.SetInsertPoint(next);
         };
-        const auto part = [&](const Type* partType, Value* a, Value* b) {
+        const auto compare = [&](const Type* partType, Value* a, Value* b) {
             const bool inMemory = isAggregate(partType);
             Value* first = inMemory ? a : load(partType, a);
             Value* second = inMemory ? b : load(partType, b);
@@ -1069,21 +1520,21 @@ private:
         };
         const auto elements = [&](const Type* elementType, Value* a, Value* b, Value* count) {
             if (comparesAsBytes(elementType)) {
-                llvm::FunctionCallee compare = module->getOrInsertFunction(
+                llvm::FunctionCallee compareBytes = module->getOrInsertFunction(
                     "memcmp", llvm::FunctionType::get(builder.getInt32Ty(), {pointerType, pointerType, sizeType},
                                                       false));
                 Value* bytes = builder.CreateMul(count, size(sizeOf(elementType)));
-                check(builder.CreateIsNull(builder.CreateCall(compare, {a, b, bytes})));
+                check(builder.CreateIsNull(builder.CreateCall(compareBytes, {a, b, bytes})));
                 return;
             }
             repeat(count, [&](Value* index) {
-                part(elementType, element(elementType, a, index), element(elementType, b, index));
+                compare(elementType, element(elementType, a, index), element(elementType, b, index));
             });
         };
         switch (type->kind) {
         case TypeKind::Struct:
             for (unsigned i = 0; i < type->structure->fields.size(); ++i) {
-                part(type->structure->fields[i].type, member(type, left, i), member(type, right, i));
+                compare(type->structure->fields[i].type, member(type, left, i), member(type, right, i));
             }
             break;
         case TypeKind::Array: elements(type->element, left, right, size(type->length)); break;
@@ -1109,10 +1560,30 @@ private:
             builder.CreateRet(builder.getTrue());
             builder.SetInsertPoint(present);
             if (inMemory) {
-                part(type->element, member(type, left, 0), member(type, right, 0));
+                compare(type->element, member(type, left, 0), member(type, right, 0));
             } else {
                 check(equal(type->element, builder.CreateExtractValue(left, 0),
                             builder.CreateExtractValue(right, 0)));
+            }
+            break;
+        }
+        case TypeKind::Enum: {
+            Value* tag = loadTag(type, left);
+            check(builder.CreateICmpEQ(tag, loadTag(type, right)));
+            for (const Variant& variant : type->enumeration->variants) {
+                if (variant.payload.empty()) {
+                    continue;
+                }
+                BasicBlock* match = block("match");
+                BasicBlock* next = block("next");
+                builder.CreateCondBr(builder.CreateICmpEQ(tag, tagOf(variant)), match, next);
+                builder.SetInsertPoint(match);
+                for (unsigned i = 0; i < variant.payload.size(); ++i) {
+                    compare(variant.payload[i], payloadPart(type, left, variant, i),
+                            payloadPart(type, right, variant, i));
+                }
+                builder.CreateRet(builder.getTrue());
+                builder.SetInsertPoint(next);
             }
             break;
         }
@@ -1127,8 +1598,8 @@ private:
     // ------------------------------------------------------------ conversions
 
     Value* convert(const Expr* expr) {
-        const Type* from = expr->a->type;
-        const Type* to = expr->type;
+        const Type* from = withoutEnum(expr->a->type);
+        const Type* to = withoutEnum(expr->type);
         if (expr->conversion == Conversion::Unwrap && isAggregate(from)) {
             return load(to, address(expr));
         }
@@ -1150,7 +1621,14 @@ private:
             Value* optional = builder.CreateInsertValue(llvm::PoisonValue::get(type), value, 0);
             return builder.CreateInsertValue(optional, builder.getTrue(), 1);
         }
+        case Conversion::Succeed: {
+            Value* result = builder.CreateInsertValue(llvm::PoisonValue::get(type), value, 0);
+            return builder.CreateInsertValue(result, builder.getFalse(), 2);
+        }
         case Conversion::Cast: break;
+        }
+        if (expr->type->is(TypeKind::Enum)) {
+            return integerToEnum(value, from, expr);
         }
         if (from->is(TypeKind::Float)) {
             return to->is(TypeKind::Float) ? builder.CreateFPCast(value, type) : realToInteger(value, from, expr);
@@ -1164,12 +1642,27 @@ private:
         return builder.CreateIntCast(value, type, from->isSigned);
     }
 
+    Value* integerToEnum(Value* value, const Type* from, const Expr* expr) {
+        const EnumInfo& info = *expr->type->enumeration;
+        const unsigned width = std::max(from->bits, info.tag->bits) + 1u;
+        Value* wide = builder.CreateIntCast(value, builder.getIntNTy(width), from->isSigned);
+        Value* isKnown = builder.getFalse();
+        for (const Variant& variant : info.variants) {
+            Value* number = llvm::ConstantInt::get(context, variant.value->extend(width));
+            isKnown = builder.CreateOr(isKnown, builder.CreateICmpEQ(wide, number));
+        }
+        require(isKnown, expr->range, std::format("no value of {} has this number", info.name));
+        return builder.CreateTrunc(wide, lower(info.tag));
+    }
+
     static std::string castMessage(const Type* to) {
         return std::format("value does not fit in {}", toString(to));
     }
 
     /// Checks that an integer or character fits in the type of a cast.
     void checkRange(Value* value, const Type* from, const Expr* expr) {
+        // Every variant of a known enum may fit, but this is checked as for the
+        // integer that holds it.
         const Type* to = expr->type;
         // One more bit than either type has, to compare all numbers as signed.
         const unsigned width = std::max(from->bits, to->bits) + 1u;
@@ -1289,6 +1782,12 @@ private:
         case StmtKind::ForRange: forRange(stmt); break;
         case StmtKind::ForEach: forEach(stmt); break;
         case StmtKind::Return: giveBack(stmt); break;
+        case StmtKind::Fail: {
+            const Type* failure = stmt->value->type;
+            leaveWithError(failure, operand(stmt->value));
+            startDeadCode();
+            break;
+        }
         case StmtKind::Break:
         case StmtKind::Continue: {
             const Loop loop = loops.at(stmt->loop);
@@ -1303,12 +1802,14 @@ private:
 
     /// Runs what was deferred in all scopes from `first` on, latest first. The
     /// scopes stay open, because this may be only one of several ways out.
-    void runDefers(size_t first) {
+    void runDefers(size_t first, bool isError = false) {
         for (size_t scope = scopes.size(); scope-- > first;) {
             // A copy, because a deferred block opens scopes of its own.
             const std::vector<const Stmt*> defers = scopes[scope];
             for (size_t i = defers.size(); i-- > 0;) {
-                statement(defers[i]->body);
+                if (isError || !defers[i]->onErrorOnly) {
+                    statement(defers[i]->body);
+                }
             }
         }
     }
@@ -1334,21 +1835,15 @@ private:
     }
 
     void giveBack(const Stmt* stmt) {
-        if (stmt->value == nullptr || !hasValue(current->result)) {
-            if (stmt->value != nullptr) {
-                value(stmt->value);
-            }
-            runDefers(0);
-            builder.CreateRetVoid();
-        } else if (isAggregate(current->result)) {
-            into(stmt->value, resultSlot);
-            runDefers(0);
-            builder.CreateRetVoid();
-        } else {
-            Value* result = value(stmt->value);
-            runDefers(0);
-            builder.CreateRet(result);
+        const Type* type = current->success;
+        Value* result = nullptr;
+        if (stmt->value != nullptr && isAggregate(type)) {
+            into(stmt->value, current->isFallible ? member(current->result, resultSlot, 0) : resultSlot);
+        } else if (stmt->value != nullptr) {
+            result = value(stmt->value);
         }
+        runDefers(0);
+        succeed(hasValue(type) ? result : nullptr);
         startDeadCode();
     }
 

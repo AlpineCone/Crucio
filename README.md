@@ -9,14 +9,15 @@ A small, modern systems language between C and C++, with its compiler, language 
 
 The compiler builds and runs programs of one file. What works so far:
 
-- Functions, globals, structs with methods, and calls to and from C
+- Functions, globals, structs and enums with methods, and calls to and from C
 - All numbers, characters, `bool`, strings, pointers, arrays, slices and optionals
-- `if`, `while`, `for`, labels, `defer` and `unsafe`
+- `if`, `switch`, `while`, `for`, labels, `defer`, `errdefer` and `unsafe`
+- Errors with `try`, `catch` and `fail`
 - The `debug`, `release-safe` and `release-fast` modes, with checks for overflow, bounds, division, shifts and casts
 - `float128` on Linux only, because other systems lack the functions it needs
 - Executables for the system it runs on, and object files for Linux, macOS and Windows on x86-64 and ARM64
 
-Everything else in the reference gives an error that says it is not supported yet: enums and `switch`, error results, generics, interfaces, imports, inline functions, vectors, compile-time code, text formatting and the standard library.
+Everything else in the reference gives an error that says it is not supported yet: generics, interfaces, imports, inline functions, vectors, compile-time code, text formatting and the standard library.
 
 One safety rule is still missing. The compiler does not yet stop a pointer or slice from outliving the variable it points to.
 
