@@ -37,7 +37,9 @@ cmake --build build
 build/crucio run tests/programs/basics.cru
 ```
 
-Without the package the result can only check syntax. Linking a program needs the C library of the system: on Linux the `libc6-dev` and `gcc` packages, on macOS the Xcode command line tools.
+Without the package the result can only check syntax. Linking a program needs the C library of the system: on Linux the `libc6-dev` and `gcc` packages, on macOS the Xcode command line tools, and on Windows the C++ build tools of Visual Studio.
+
+On Windows, give the first command the folder with forward slashes, build with `cmake --build build --config Release`, and find the compiler at `build/Release/crucio.exe`.
 
 ## Testing
 
