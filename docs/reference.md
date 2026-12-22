@@ -730,8 +730,9 @@ Names in the standard library are whole words that say what something does.
 
 ```crucio
 import std.collections;
+import std.console;
 
-int32 countWords([]string words) {
+int32 countWords(@escapes []string words) {
     var counts = collections.Map<string, int32>.create();
     defer counts.release();
     for (word in words) {
@@ -743,6 +744,8 @@ int32 countWords([]string words) {
     return cast<int32>(counts.count());
 }
 ```
+
+`words` has `@escapes` because the map keeps the words as keys.
 
 `List<T>`, `Map<K, V>` and `Set<T>` are resources, so the compiler makes sure that each is released. They work while compiling too.
 
