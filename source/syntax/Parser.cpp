@@ -13,7 +13,7 @@ constexpr uint32_t none = UINT32_MAX;
 class Parser {
 public:
     Parser(const SourceFile& file, Diagnostics& diagnostics, SyntaxTree& tree, uint32_t first = 0)
-        : file(file), diagnostics(diagnostics), arena(tree.arena), tokens(tree.source.tokens), start(first),
+        : file(file), diagnostics(diagnostics), arena(tree.arena), tokens(tree.source.tokens), firstIndex(first),
           position(first) {
         matchBrackets();
     }
@@ -52,9 +52,9 @@ private:
     Arena& arena;
     const std::vector<Token>& tokens;
     /// For every opening bracket, the index of the one that closes it, or none.
-    /// It has no entries for the tokens before `start`.
+    /// It has no entries for the tokens before `firstIndex`.
     std::vector<uint32_t> closing;
-    const uint32_t start;
+    const uint32_t firstIndex;
     uint32_t position;
     uint32_t depth = 0;
     /// Set by an error and cleared once parsing is back on solid ground. While
@@ -165,9 +165,9 @@ private:
     }
 
     void matchBrackets() {
-        closing.assign(tokens.size() - start, none);
+        closing.assign(tokens.size() - firstIndex, none);
         std::vector<uint32_t> open;
-        for (uint32_t i = start; i < tokens.size(); ++i) {
+        for (uint32_t i = firstIndex; i < tokens.size(); ++i) {
             switch (tokens[i].kind) {
             case TokenKind::LeftParen:
             case TokenKind::LeftBracket:
@@ -189,12 +189,12 @@ private:
             open.pop_back();
         }
         if (!open.empty()) {
-            closing[open.back() - start] = index;
+            closing[open.back() - firstIndex] = index;
             open.pop_back();
         }
     }
 
-    uint32_t closingOf(uint32_t index) const { return closing[index - start]; }
+    uint32_t closingOf(uint32_t index) const { return closing[index - firstIndex]; }
 
     /// After an error, skips to the end of the statement or declaration that
     /// began at `start`. Always moves forward.

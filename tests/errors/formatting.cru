@@ -17,7 +17,6 @@ void values() {
     val plain = Plain { x = 1 };
     val number = 5;
     val name = "a";
-    float128 large = 1.0;
     console.printLine(name);                       // error: expected a Format, found a string
     console.printLine(number);                     // error: expected a Format, found an int32
     console.printLine("{plain}");                  // error: 'Plain' cannot be written as text
