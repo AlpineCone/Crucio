@@ -27,12 +27,13 @@ def crucio(*arguments):
 
 def program(path, mode):
     """`// output: a b` stands for the lines a and b, `// exit: 3` for the exit code,
-    `// stderr: a b` for a line of the error output,
+    `// stderr: a b` for a line of the error output, `sources: a.c` for C files,
     and `// not on: Darwin` for a system that cannot run it."""
     text = path.read_text()
     output = [word for line in re.findall(r"// output: (.*)", text) for word in line.split(" ")]
     code = int((re.findall(r"// exit: (\d+)", text) or ["0"])[0])
-    result = crucio("run", "--mode", mode, str(path))
+    sources = [str(path.parent / name) for line in re.findall(r"sources: (.*)", text) for name in line.split()]
+    result = crucio("run", "--mode", mode, *sources, str(path))
     # Lines with several values are compared word by word as well.
     printed = result.stdout.split()
     problems = []

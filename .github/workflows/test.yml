@@ -53,6 +53,9 @@ jobs:
       - name: Integer arithmetic
         if: matrix.package && !cancelled() && steps.build.outcome == 'success'
         run: python3 tests/arithmetic.py build/crucio 150
+      - name: Structs between C and Crucio
+        if: matrix.package && !cancelled() && steps.build.outcome == 'success'
+        run: python3 tests/interop.py build/crucio 240
       - name: Damaged programs
         if: matrix.package && !cancelled() && steps.build.outcome == 'success'
         run: python3 tests/fuzz.py build/crucio 60

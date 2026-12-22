@@ -1,0 +1,25 @@
+// Together with C and C++ files. sources: native/count.c native/table.cpp
+import c "native/table.h" as native;
+import c "stdio.h" as stdio;
+
+void number(int64 n) { _ = unsafe stdio.printf("%lld\n", n); }
+pub extern "C" int32 crucioTwice(int32 x) { return x * 2; }
+
+int32 main() {
+    val table = unsafe native.tableCreate();
+    unsafe native.tableAdd(table, "a", 1);
+    unsafe native.tableAdd(table, "b", 2);
+    unsafe native.tableAdd(table, "a", 3);
+    number(unsafe native.tableSum(table));       // output: 1006
+    unsafe native.tableDestroy(table);
+
+    number(native.counter);                      // output: 5
+    native.counter = 9;
+    number(native.countUp());                    // output: 10
+    number(native.counter);                      // output: 10
+    number(native.steps[2]);                     // output: 3
+    val v = native.scale(native.Vector { x = 1.5, y = -2 }, 2);
+    number(cast<int64>(v.x - v.y));              // output: 7
+    number(native.callBack(20));                 // output: 41
+    return 0;
+}

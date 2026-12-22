@@ -19,8 +19,8 @@ constexpr std::string_view usage =
     "usage: crucio <command> [options] <files>\n"
     "\n"
 #ifdef CRUCIO_HAS_BACKEND
-    "  build <file>     build a program\n"
-    "  run <file> ...   build a program and run it with the arguments after it\n"
+    "  build <files>    build a program from one Crucio file, C and C++ files and libraries\n"
+    "  run <files> ...  build a program and run it with the arguments after the Crucio file\n"
     "  check <files>    report errors without building\n"
 #else
     "  check <files>    report syntax errors\n"
@@ -31,15 +31,15 @@ constexpr std::string_view usage =
 #ifdef CRUCIO_HAS_BACKEND
     "options for build and run:\n"
     "  --mode <mode>    debug (the default), release-safe or release-fast\n"
+    "  -l<name>         link with a C library\n"
+    "  -I<folder>       look for C headers here too\n"
+    "  -D<name>=<value> define a macro for C\n"
+    "  --target <name>  system to build for, such as aarch64-linux-gnu\n"
+    "  --sysroot <dir>  where the C library of that system is\n"
     "\n"
     "options for build:\n"
     "  -o <path>        where to write the output\n"
     "  --kind <kind>    executable (the default) or object\n"
-    "  --target <name>  system to build for, such as aarch64-linux-gnu\n"
-    "  --sysroot <dir>  where the C library of that system is\n"
-    "  -l<name>         link with a C library\n"
-    "  -I<folder>       look for C headers here too\n"
-    "  -D<name>=<value> define a macro for C headers\n"
     "  --emit-llvm      write LLVM code instead\n"
     "\n"
 #endif

@@ -50,6 +50,7 @@ if(LLVMClangStatic_FOUND)
     source/backend/CodeGenerator.cpp
     source/backend/Linker.cpp
     source/c/Clang.cpp
+    source/c/Compile.cpp
     source/c/Headers.cpp
     source/driver/Build.cpp
     source/semantic/Checker.cpp

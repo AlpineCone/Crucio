@@ -13,6 +13,7 @@ struct LinkOptions {
     std::string output;
     std::string sysroot; ///< May be empty.
     bool keepsDebugInfo = false;
+    bool usesCpp = false; ///< Whether the C++ library is needed.
 };
 
 /// Links an executable inside this process. The C library of the target system

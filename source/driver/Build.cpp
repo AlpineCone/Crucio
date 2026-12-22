@@ -2,6 +2,7 @@
 
 #include "backend/CodeGenerator.h"
 #include "backend/Linker.h"
+#include "c/Compile.h"
 #include "driver/Files.h"
 #include "semantic/Checker.h"
 
@@ -23,6 +24,8 @@ enum class Output : uint8_t { Executable, Object, Llvm, Nothing };
 
 struct Options {
     std::string source;
+    std::vector<std::string> cSources;
+    std::vector<std::string> objects; ///< Object files and libraries that exist already.
     std::string output;
     std::string sysroot;
     std::vector<std::string> libraries;
@@ -42,6 +45,16 @@ bool parseOptions(const std::vector<std::string>& arguments, bool runs, Options&
     for (size_t i = 0; i < arguments.size(); ++i) {
         const std::string& argument = arguments[i];
         if (!argument.starts_with("-") || argument == "-") {
+            if (isCSource(argument)) {
+                options.cSources.push_back(argument);
+                continue;
+            }
+            const llvm::StringRef ending = llvm::sys::path::extension(argument);
+            if (ending == ".o" || ending == ".a" || ending == ".so" || ending == ".dylib" || ending == ".obj" ||
+                ending == ".lib") {
+                options.objects.push_back(argument);
+                continue;
+            }
             if (options.source.empty()) {
                 options.source = argument;
                 if (runs) {
@@ -51,7 +64,7 @@ bool parseOptions(const std::vector<std::string>& arguments, bool runs, Options&
                 }
                 continue;
             }
-            return fail("only one file can be built at a time for now");
+            return fail("a program starts with one Crucio file, which imports the others");
         }
         if (argument == "--emit-llvm" && !runs) {
             options.kind = Output::Llvm;
@@ -70,7 +83,7 @@ bool parseOptions(const std::vector<std::string>& arguments, bool runs, Options&
         const std::string name = argument.substr(0, equals);
         const bool isKnown = name == "-o" || name == "--mode" || name == "--kind" || name == "--target" ||
                              name == "--sysroot";
-        if (!isKnown || (runs && name != "--mode")) {
+        if (!isKnown || (runs && (name == "-o" || name == "--kind"))) {
             return fail("unknown option '" + argument + "'");
         }
         if (equals == std::string::npos && i + 1 == arguments.size()) {
@@ -99,12 +112,22 @@ bool parseOptions(const std::vector<std::string>& arguments, bool runs, Options&
             return fail("the kind is executable or object for now, not '" + value + "'");
         }
     }
-    return !options.source.empty() || fail("no file given");
+    if (options.source.empty()) {
+        return fail("no Crucio file given");
+    }
+    if (options.kind != Output::Executable && !(options.cSources.empty() && options.objects.empty())) {
+        return fail("C files and libraries can only be part of an executable for now");
+    }
+    return true;
 }
 
 std::string tripleOf(const Options& options) {
     return options.target.triple.empty() ? llvm::sys::getDefaultTargetTriple()
                                          : llvm::Triple::normalize(options.target.triple);
+}
+
+COptions cOptions(const Options& options) {
+    return {tripleOf(options), options.sysroot, options.includePaths, options.defines};
 }
 
 /// Everything that is known about a program before code is made for it.
@@ -121,8 +144,7 @@ bool analyze(const Options& options, Analysis& analysis) {
     }
     const llvm::Triple triple(tripleOf(options));
     analysis.program.hasFloat128 = !triple.isOSDarwin() && !triple.isOSWindows();
-    analysis.headers = std::make_unique<Headers>(
-        COptions{triple.str(), options.sysroot, options.includePaths, options.defines}, analysis.program);
+    analysis.headers = std::make_unique<Headers>(cOptions(options), analysis.program);
     // Broken syntax would only lead to more errors about the same places.
     if (!analysis.set.hasSyntaxErrors()) {
         analysis.headers->read(analysis.set);
@@ -173,16 +195,34 @@ bool compile(const Options& options) {
         return writeObject(*module, *target, options.output, problem) || fail(problem);
     }
 
-    llvm::SmallString<128> object;
-    if (const std::error_code failure = llvm::sys::fs::createTemporaryFile("crucio", "o", object)) {
-        return fail("cannot make a temporary file: " + failure.message());
+    LinkOptions linking;
+    const llvm::scope_exit cleanup([&] {
+        for (size_t i = 0; i <= options.cSources.size() && i < linking.objects.size(); ++i) {
+            llvm::sys::fs::remove(linking.objects[i]);
+        }
+    });
+    // The first one is for the Crucio code, and each C file gets one too.
+    for (size_t i = 0; i <= options.cSources.size(); ++i) {
+        llvm::SmallString<128> object;
+        if (const std::error_code failure = llvm::sys::fs::createTemporaryFile("crucio", "o", object)) {
+            return fail("cannot make a temporary file: " + failure.message());
+        }
+        linking.objects.emplace_back(object);
     }
-    const llvm::scope_exit cleanup([&] { llvm::sys::fs::remove(object); });
-    if (!writeObject(*module, *target, std::string(object), problem)) {
+    if (!writeObject(*module, *target, linking.objects[0], problem)) {
         return fail(problem);
     }
-    LinkOptions linking;
-    linking.objects = {std::string(object)};
+    for (size_t i = 0; i < options.cSources.size(); ++i) {
+        const std::string& source = options.cSources[i];
+        std::string messages;
+        const bool isGood = compileC(source, cOptions(options), options.target.mode, linking.objects[i + 1], messages);
+        std::cerr << messages;
+        if (!isGood) {
+            return fail("'" + source + "' could not be compiled");
+        }
+        linking.usesCpp |= isCppSource(source);
+    }
+    linking.objects.insert(linking.objects.end(), options.objects.begin(), options.objects.end());
     linking.libraries = options.libraries;
     if (!target->getTargetTriple().isOSWindows()) {
         linking.libraries.push_back("m");

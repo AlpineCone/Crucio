@@ -1,0 +1,19 @@
+#pragma once
+
+#include "backend/CodeGenerator.h"
+#include "c/Clang.h"
+
+#include <string>
+
+namespace crucio {
+
+/// Whether a path names a C or C++ file, by its ending.
+bool isCSource(const std::string& path);
+bool isCppSource(const std::string& path);
+
+/// Compiles a C or C++ file to an object file inside this process. Returns false
+/// if that fails. `messages` gets errors and warnings.
+bool compileC(const std::string& source, const COptions& options, BuildMode mode, const std::string& output,
+              std::string& messages);
+
+} // namespace crucio

@@ -643,6 +643,11 @@ pub extern "C" int32 crucioAdd(int32 a, int32 b) {
 ```
 
 - `import c` reads a header with the built-in Clang. Functions, variables, structs, unions, enums, typedefs and macros with a constant value become available under the given name, with their comments.
+- The header is looked for next to the file that imports it, then in the folders given with `-I`, then where the system has its headers. All headers of a program are read together, so a type that two of them mention is the same type.
+- A constant from C fits itself to the code around it, as a literal does.
+- A struct literal may leave out any field of a C struct, which is then zero. Only a field marked non-null must be given.
+- Reading a field of a C union is `unsafe`. Setting one is not.
+- A struct that a header only declares, such as many handles, can be used only behind a pointer.
 - `extern "C"` without a body declares a C function, and with a body makes a Crucio function callable from C.
 - Function-like macros, bit-field addresses and inline assembly are not imported. Using such a name gives an error that says why.
 - C++ headers are not read in the first version, except for what they declare as `extern "C"`. `.c` and `.cpp` files can be compiled into the same program.

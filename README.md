@@ -10,6 +10,7 @@ A small, modern systems language between C and C++, with its compiler, language 
 The compiler builds and runs programs. What works so far:
 
 - Modules with `import` and `pub`
+- `import c` for C headers, read by the built-in Clang, and C and C++ files in the same program: `crucio run table.cpp main.cru`
 - Functions, globals, structs and enums with methods, and calls to and from C
 - All numbers, characters, `bool`, strings, pointers, arrays, slices and optionals
 - `if`, `switch`, `while`, `for`, labels, `defer`, `errdefer` and `unsafe`
@@ -18,7 +19,9 @@ The compiler builds and runs programs. What works so far:
 - `float128` on Linux only, because other systems lack the functions it needs
 - Executables for the system it runs on, and object files for Linux, macOS and Windows on x86-64 and ARM64
 
-Everything else in the reference gives an error that says it is not supported yet: generics, interfaces, C headers, inline functions, vectors, compile-time code, text formatting and the standard library.
+Everything else in the reference gives an error that says it is not supported yet: generics, interfaces, inline functions, vectors, compile-time code, text formatting and the standard library.
+
+From C headers, bit-fields, vector types, `long double` on x86-64 and function pointers that take structs cannot be used yet.
 
 One safety rule is still missing. The compiler does not yet stop a pointer or slice from outliving the variable it points to.
 
@@ -40,6 +43,7 @@ Without the package the result can only check syntax. Linking a program needs th
 ctest --test-dir build                       # the parser
 python tests/run.py build/crucio             # programs, traps and error messages
 python tests/arithmetic.py build/crucio      # integer arithmetic against exact results
+python tests/interop.py build/crucio         # random structs between C and Crucio
 python tests/fuzz.py build/crucio 60         # damaged programs, for 60 seconds
 ```
 

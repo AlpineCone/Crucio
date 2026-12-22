@@ -37,6 +37,9 @@ bool link(const LinkOptions& options, const llvm::Triple& triple, std::string& p
     const std::string self = llvm::sys::fs::getMainExecutable("crucio", &anchor);
 
     std::vector<std::string> arguments = {"clang", "-fuse-ld=lld", "--ld-path=" + self, "-o", options.output};
+    if (options.usesCpp) {
+        arguments.push_back("--driver-mode=g++");
+    }
     if (!options.sysroot.empty()) {
         arguments.push_back("--sysroot=" + options.sysroot);
     } else if (triple.isOSDarwin()) {
