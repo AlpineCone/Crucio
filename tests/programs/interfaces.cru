@@ -60,7 +60,7 @@ void growTwice(*var Shape shape) { shape.grow(2.0); shape.grow(2.0); }
 float64 areaOf<T : Shape>(*T shape) { return shape.area(); }
 string nameOf<T : Named>(*T it) { return it.name(); }
 R run<M : Maker<R>, R : Copyable>(*M maker, R value) { return maker.make(value); }
-int32 fresh<M : Maker<int32>>() { val made = M.origin(); return made.make(10); }
+int32 fresh<M : Maker<int32> + Copyable>() { val made = M.origin(); return made.make(10); }
 T larger<T : Ordered>(T a, T b) { return if (a.lessThan(&b)) b else a; }
 string dynamicName(*Named it) { return it.name(); }
 *Shape widest(*Shape a, *Shape b) { return if (a.area() > b.area()) a else b; }

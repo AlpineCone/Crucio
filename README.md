@@ -13,6 +13,7 @@ The compiler builds and runs programs. What works so far:
 - Generic functions and types, and interfaces, both in generic code and through pointers such as `*Writer`
 - Code that runs while compiling: `comptime` values, `comptime if` and `comptime for`, `typeInfo`, and any function in a constant
 - Pointers and slices that cannot outlive the variable they point to, with `@escapes` for those that are kept
+- Resources such as files, which must be released exactly once on every path
 - `import c` for C headers, read by the built-in Clang, and C and C++ files in the same program: `crucio run table.cpp main.cru`
 - Functions, globals, structs and enums with methods, and calls to and from C
 - All numbers, characters, `bool`, strings, pointers, arrays, slices and optionals
@@ -22,7 +23,7 @@ The compiler builds and runs programs. What works so far:
 - `float128` on Linux only, because other systems lack the functions it needs
 - Executables for the system it runs on, and object files for Linux, macOS and Windows on x86-64 and ARM64
 
-Everything else in the reference gives an error that says it is not supported yet: resources, inline functions, vectors, functions that build types, text formatting and the standard library.
+Everything else in the reference gives an error that says it is not supported yet: inline functions, vectors, functions that build types, text formatting and the standard library.
 
 From C headers, bit-fields, vector types, `long double` on x86-64 and function pointers that take structs cannot be used yet.
 
@@ -48,6 +49,7 @@ python tests/run.py build/crucio             # programs, traps and error message
 python tests/arithmetic.py build/crucio      # integer arithmetic against exact results
 python tests/interop.py build/crucio         # random structs between C and Crucio
 python tests/scopes.py build/crucio          # that no pointer outlives its variable, in random programs
+python tests/moves.py build/crucio           # that no resource is lost or used twice, in random programs
 python tests/fuzz.py build/crucio 60         # damaged programs, for 60 seconds
 ```
 

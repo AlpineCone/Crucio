@@ -4,13 +4,13 @@ struct Twin<T, usize n> { [n]T items; }
 interface Named { string name(*self); }
 
 T twice<T>(T value) {
-    _ = value;
-    return value;                                 // error: 'T' may be a type that cannot be copied
+    _ = value;                                    // error: this resource is not used up
+    return value;                                 // error: 'value' has already been used up
 }
 bool same<T>(*T a, *T b) { return *a == *b; }     // error: '==' does not work on 'T'
 T plus<T : Copyable>(T a, T b) { return a + b; }  // error: '+' does not work on 'T'
 string call<T : Copyable>(T a) { return a.name(); } // error: a T has no 'name'
-T first<T : Named>(T a) { return a; }             // error: 'T' may be a type that cannot be copied
+T first<T : Named>(T a, T b) { return a; }        // error: the resource 'b' is not used up
 T good<T : Copyable>(T a) { return a; }
 T make<T>() { while (true) {} }
 T bound<T : Plain>(*T a) { while (true) {} }      // error: 'Plain' is not an interface

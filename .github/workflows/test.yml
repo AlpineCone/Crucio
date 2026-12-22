@@ -67,6 +67,9 @@ jobs:
       - name: Pointers in random programs
         if: "!cancelled() && steps.build.outcome == 'success'"
         run: $PYTHON tests/scopes.py $CRUCIO 60
+      - name: Resources in random programs
+        if: "!cancelled() && steps.build.outcome == 'success'"
+        run: $PYTHON tests/moves.py $CRUCIO 200
       - name: Damaged programs
         if: "!cancelled() && steps.build.outcome == 'success'"
         run: $PYTHON tests/fuzz.py $CRUCIO 60

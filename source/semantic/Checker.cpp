@@ -2,6 +2,7 @@
 
 #include "comptime/Interpreter.h"
 #include "semantic/Core.h"
+#include "semantic/Moves.h"
 #include "semantic/Scopes.h"
 
 #include <llvm/ADT/SmallString.h>
@@ -15,6 +16,7 @@
 #include <format>
 #include <optional>
 #include <set>
+#include <unordered_map>
 #include <utility>
 
 namespace crucio {
@@ -410,20 +412,12 @@ private:
         case NodeKind::StructDecl: {
             const auto& declaration = *as<StructDecl>(item);
             checkModifiers(declaration.modifiers);
-            if (declaration.isResource) {
-                unsupported(item, "resources are");
-                break;
-            }
             declareType(item, declaration);
             break;
         }
         case NodeKind::EnumDecl: {
             const auto& declaration = *as<EnumDecl>(item);
             checkModifiers(declaration.modifiers);
-            if (declaration.isResource) {
-                unsupported(item, "resources are");
-                break;
-            }
             declareType(item, declaration);
             break;
         }
@@ -924,8 +918,10 @@ private:
     Function* templateOf(const Node* callee) {
         Function* function = nullptr;
         if (const auto* name = as<NameExpr>(callee)) {
-            const auto found = symbols().find(name->name.text);
-            if (found != symbols().end() && findLocal(name->name.text) == nullptr) {
+            const std::string_view wanted = name->name.text;
+            Symbols& all = symbols().contains(wanted) ? symbols() : symbolsOf[&set.core];
+            const auto found = all.find(wanted);
+            if (found != all.end() && findLocal(wanted) == nullptr) {
                 function = found->second.function;
             }
         } else if (const auto* member = as<MemberExpr>(callee)) {
@@ -1259,14 +1255,20 @@ private:
         case TypeKind::Optional: return isCopyable(type->element, visited);
         case TypeKind::Result: return isCopyable(type->element, visited) && isCopyable(type->failure, visited);
         case TypeKind::Struct:
-            if (!type->structure->isAbstract || !visited.insert(type).second) {
+            if (isMarked(type->structure->declaration)) {
+                return false;
+            }
+            if (type->structure->isForeign || !visited.insert(type).second) {
                 return true;
             }
             resolveStruct(*type->structure);
             return std::ranges::all_of(type->structure->fields,
                                        [&](const Field& field) { return isCopyable(field.type, visited); });
         case TypeKind::Enum:
-            if (!type->enumeration->isAbstract || !visited.insert(type).second) {
+            if (isMarked(type->enumeration->declaration)) {
+                return false;
+            }
+            if (!visited.insert(type).second) {
                 return true;
             }
             resolveEnum(*type->enumeration);
@@ -1276,15 +1278,27 @@ private:
         }
     }
 
-    void checkCopyable(const Type* type, SourceRange range) {
-        if (isAbstract(type) && !isCopyable(type)) {
-            errorWithHint(range, std::format("{} may be a type that cannot be copied", quoted(type)),
-                          "ask for it with ': Copyable' after the generic parameter, or use a pointer");
+    /// The same, and remembers the answer. The type must be complete.
+    bool isUnlimited(const Type* type) {
+        const auto [known, isNew] = copyable.try_emplace(type, true);
+        if (isNew) {
+            known->second = isCopyable(type);
         }
+        return known->second;
     }
-    void checkCopy(const Expr* value) {
-        if (isPlace(value) || (value->kind == ExprKind::Convert && value->conversion == Conversion::Unwrap)) {
-            checkCopyable(value->type, value->range);
+
+    template <typename Declaration>
+    static bool isMarked(const Declaration* declaration) {
+        return declaration != nullptr && declaration->isResource;
+    }
+
+    /// A type that holds a resource must say so. A generic one is a resource
+    /// when its arguments make it one.
+    void checkResource(const TypeInfo& info, const Type* part, SourceRange range) {
+        if (info.arguments.empty() && !isMarked(as<StructDecl>(info.origin)) && !isMarked(as<EnumDecl>(info.origin)) &&
+            !isCopyable(part)) {
+            errorWithHint(range, std::format("'{}' holds a resource, so it is one too", info.name),
+                          std::format("write 'resource' before the declaration of '{}'", info.name));
         }
     }
 
@@ -2032,6 +2046,7 @@ private:
             }
             const Type* type = resolveValueType(parameter.type, "data is");
             payload.push_back(isFinite(type, parameter.type) ? type : types.error);
+            checkResource(info, payload.back(), rangeOf(declaration.name));
         }
         info.hasPayload |= !declaration.payload.empty();
         variant.payload = program.arena.copy(payload);
@@ -2155,6 +2170,7 @@ private:
             if (!isFinite(field.type, declaration->type)) {
                 field.type = types.error;
             }
+            checkResource(info, field.type, rangeOf(declaration->name));
             fields.push_back(field);
         }
         for (const Field& field : fields) {
@@ -2257,6 +2273,7 @@ private:
             }
             Local* local = program.arena.create<Local>();
             local->name = parameter.name.text;
+            local->range = rangeOf(parameter.name);
             for (const Name& attribute : parameter.attributes) {
                 if (attribute.text == "@escapes") {
                     local->isEscaping = true;
@@ -2658,6 +2675,7 @@ private:
     Local* declareLocal(const Name& name, const Type* type, bool isMutable) {
         Local* local = program.arena.create<Local>();
         local->name = name.text;
+        local->range = name ? rangeOf(name) : SourceRange{};
         local->type = type;
         local->isMutable = isMutable;
         if (!name || name.text == "_") {
@@ -2719,6 +2737,9 @@ private:
         }
         if (errorsFound == errorCount && !set.hasSyntaxErrors()) {
             for (ScopeProblem& problem : checkScopes(function, [this](const Type* type) { infoOf(type); })) {
+                errorWithHint(problem.range, std::move(problem.message), std::move(problem.hint));
+            }
+            for (ScopeProblem& problem : checkMoves(function, [this](const Type* type) { return isUnlimited(type); })) {
                 errorWithHint(problem.range, std::move(problem.message), std::move(problem.hint));
             }
         }
@@ -2945,6 +2966,7 @@ private:
 
     std::vector<const Type*> reflected; ///< The structs that a FieldInfo can belong to.
     std::map<const Type*, Global*> infos;
+    std::unordered_map<const Type*, bool> copyable;
 
     const Type* coreType(std::string_view name) { return symbolsOf[&set.core].at(name).type; }
 
@@ -3115,7 +3137,6 @@ private:
             value = coerce(value, wanted);
         } else {
             value = settle(value);
-            checkCopy(value);
             if (value->kind == ExprKind::Null) {
                 errorWithHint(value->range, "the type of 'null' is not known here",
                               "write the type, as in '?int32 name = null;'");
@@ -3356,7 +3377,11 @@ private:
         }
         stmt.value = sequence;
         if (node.item.kind == BindingKind::Value) {
-            checkCopyable(element, rangeOf(node.item.name));
+            if (!isCopyable(element)) {
+                errorWithHint(rangeOf(node.item.name), std::format("{} may be a resource, which cannot be copied", quoted(element)),
+                              isAbstract(element) ? "loop with a pointer, as in '*item in &list', or ask for ': Copyable'"
+                                                  : "loop with a pointer, as in '*item in &list'");
+            }
             return element;
         }
         stmt.byPointer = true;
@@ -3736,7 +3761,6 @@ private:
     }
 
     Expr* coerce(Expr* value, const Type* type) {
-        checkCopy(value);
         if (Expr* result = tryCoerce(value, type)) {
             return result;
         }
@@ -4386,9 +4410,6 @@ private:
             const bool byPointer = binding.kind != BindingKind::Value;
             const bool isMutable = binding.kind == BindingKind::MutablePointer;
             const Type* type = index >= 0 ? payload[i] : types.error;
-            if (!byPointer && binding.name.text != "_") {
-                checkCopyable(type, rangeOf(binding.name));
-            }
             if (byPointer && index >= 0) {
                 if (isMutable && !requireMutable(subject, "point into")) {
                     type = types.error;
@@ -5103,7 +5124,6 @@ private:
         }
         const bool isPointer = base->type->is(TypeKind::Pointer);
         if (parameters[0].kind == Parameter::Kind::Self) {
-            checkCopyable(method.owner->type, base->range);
             return isPointer ? make(ExprKind::Dereference, method.owner->type, base->range, base) : base;
         }
         const bool wantsMutable = parameters[0].kind == Parameter::Kind::SelfMutablePointer;

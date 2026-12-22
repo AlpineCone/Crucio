@@ -68,6 +68,7 @@ if(LLVMClangStatic_FOUND)
     source/driver/Build.cpp
     source/semantic/Checker.cpp
     source/semantic/Module.cpp
+    source/semantic/Moves.cpp
     source/semantic/Scopes.cpp
     source/semantic/Types.cpp)
   foreach(library IN ITEMS crucioClang crucioBackend)

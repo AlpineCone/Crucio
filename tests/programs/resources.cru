@@ -1,0 +1,110 @@
+// Resources, which are released exactly once.
+extern "C" int32 printf(*char8 format, ...);
+void number(int64 n) { _ = unsafe printf("%lld\n", n); }
+var int32 opened = 0;
+
+resource struct File {
+    int32 id;
+    void close(self) { opened -= 1; number(-self.id); }
+    int32 size(*self) { return self.id * 100; }
+    void rename(*var self, int32 id) { self.id = id; }
+}
+enum Problem { Missing, Full }
+!File open(int32 id) {
+    if (id == 0) { fail Problem.Missing; }
+    opened += 1;
+    return File { id = id };
+}
+resource struct Pair {
+    File first;
+    File second;
+    void close(self) { self.second.close(); self.first.close(); }
+}
+!Pair openBoth(int32 a, int32 b) {
+    val first = try open(a);
+    errdefer first.close();
+    val second = try open(b);
+    return Pair { first = first, second = second };
+}
+resource enum Source {
+    Disk(File file), Text(string text),
+    int32 size(*self) { return switch (*self) { .Disk(*f) => f.size(), .Text(t) => cast<int32>(t.length), }; }
+    void close(self) { switch (self) { .Disk(f) => { f.close(); } .Text(_) => {} } }
+}
+/// A generic type is a resource when its argument is.
+struct Box<T> { T item; T open(self) { return self.item; } }
+T same<T>(T value) { return value; }
+
+File choose(bool first, File a, File b) {
+    if (first) { b.close(); return a; }
+    a.close();
+    return b;
+}
+int32 total(int32 count) {
+    var int32 sum = 0;
+    for (i in 1..=count) {
+        val file = open(i) catch (_) { continue; };
+        defer file.close();
+        if (i == 2) { continue; }
+        if (i == 4) { break; }
+        sum += file.size();
+    }
+    return sum;
+}
+void maybe(?File file) {
+    if (file == null) { number(0); return; }
+    val f = file ?? return;
+    f.close();
+}
+bool fails(int32 a, int32 b) {
+    val pair = openBoth(a, b) catch (_) { return true; };
+    pair.close();
+    return false;
+}
+int32 main() {
+    val file = open(1) catch (_) { return 1; };
+    number(file.size());                                 // output: 100
+    file.close();                                        // output: -1
+
+    var other = open(2) catch (_) { return 1; };
+    other.rename(3);
+    other.close();                                       // output: -3
+    other = open(4) catch (_) { return 1; };
+    {
+        defer other.close();
+        number(other.size());                            // output: 400 -4
+    }
+    val pair = openBoth(5, 6) catch (_) { return 1; };
+    pair.close();                                        // output: -6 -5
+    number(if (fails(7, 0)) 1 else 0);                   // output: -7 1
+    val eight = open(8) catch (_) { return 1; };
+    val nine = open(9) catch (_) { eight.close(); return 1; };
+    choose(true, eight, nine).close();                   // output: -9 -8
+    number(total(5));                                    // output: -1 -2 -3 -4 400
+    maybe(null);                                         // output: 0
+    maybe(open(10) catch (_) { return 1; });                 // output: -10
+    val source = Source.Disk(open(11) catch (_) { return 1; });
+    number(source.size());                               // output: 1100
+    source.close();                                      // output: -11
+    val text = Source.Text("abc");
+    number(text.size());                                 // output: 3
+    text.close();
+    val box = Box<File> { item = same(open(12) catch (_) { return 1; }) };
+    box.open().close();                                  // output: -12
+    val Box2 = Box<int32> { item = 5 };
+    number(Box2.item + Box2.item);                       // output: 10
+    var ?File late = null;
+    late = open(13) catch (_) { return 1; };
+    val now = late;
+    if (now != null) { now.close(); }                    // output: -13
+    late = null;
+    var both = openBoth(14, 15) catch (_) { return 1; };
+    val sixteen = open(16) catch (_) { both.close(); return 1; };
+    replace(&var both.first, sixteen).close();           // output: -14
+    both.close();                                        // output: -15 -16
+    var [2]?File files = [open(17) catch (_) { return 1; }, null];
+    maybe(replace(&var files[0], null));                 // output: -17
+    unsafe { _ = files; }
+    number(opened);                                      // output: 0
+    return 0;
+}

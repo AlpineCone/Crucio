@@ -1,0 +1,127 @@
+resource struct File {
+    int32 id;
+    void close(self) { _ = self.id; }
+    int32 size(*self) { return self.id; }
+}
+enum Problem { Bad }
+!File open(int32 id) { if (id == 0) { fail Problem.Bad; } return File { id = id }; }
+!void check(int32 id) { if (id == 0) { fail Problem.Bad; } }
+File make() { return File { id = 1 }; }
+void take(File a, File b) { a.close(); b.close(); }
+var File shared = File { id = 1 };
+
+void forgotten() { val a = make(); }                       // error: 'a' is a resource and is not used up
+void onlyRead() { val a = make(); _ = a.size(); }          // error: 'a' is a resource and is not used up
+void parameter(File a) { }                                 // error: 'a' is a resource and is not used up
+void unnamed(File _) { }                                   // error: is a resource and is not used up
+void ignored() { _ = make(); }                             // error: this resource is not used up
+int32 temporary() { return make().id; }                    // error: this resource is not used up
+void twice() { val a = make(); a.close(); a.close(); }     // error: 'a' has already been used up
+void after() { val a = make(); a.close(); _ = a.size(); }  // error: 'a' has already been used up
+void afterField() { val a = make(); a.close(); _ = a.id; } // error: 'a' has already been used up
+void same() { val a = make(); take(a, a); }                // error: 'a' has already been used up
+void moved() { val a = make(); val b = a; a.close(); b.close(); }      // error: 'a' has already been used up
+void deferred() { val a = make(); defer a.close(); a.close(); }        // error: 'a' has already been used up
+!void onlyErrors() { val a = make(); errdefer a.close(); try check(1); }   // error: 'a' is a resource and is not used up
+void sometimes(bool b) { val a = make(); if (b) { a.close(); } }       // error: 'a' is a resource and is not used up on every path
+void maybeTwice(bool b) {
+    val a = make();
+    if (b) { a.close(); }
+    a.close();                                             // error: 'a' may already have been used up
+}
+void early(bool b) {
+    val a = make();
+    if (b) { return; }                                     // error: the resource 'a' is not used up when this leaves
+    a.close();
+}
+!void trying() {
+    val a = make();
+    try check(1);                                          // error: the resource 'a' is not used up when this leaves
+    a.close();
+}
+!void failing(bool b) {
+    val a = make();
+    if (b) { fail Problem.Bad; }                           // error: the resource 'a' is not used up when this leaves
+    a.close();
+}
+!void between() { take(make(), try open(2)); }             // error: another part of the same expression holds a resource
+void inLoop() {
+    val a = make();
+    for (_ in 0..3) { a.close(); }                         // error: 'a' may already have been used up
+}
+void withContinue() {
+    val a = make();
+    for (i in 0..3) {
+        if (i == 1) { a.close(); continue; }               // error: 'a' may already have been used up
+    }
+}
+void withBreak() {
+    val a = make();
+    for (i in 0..3) {
+        if (i == 1) { a.close(); break; }
+    }
+    a.close();                                             // error: 'a' may already have been used up
+}
+void maybeNull(bool b) {
+    var ?File a = null;                                    // error: 'a' is a resource and is not used up
+    if (b) { a = make(); }
+}
+void leaving() {
+    for (i in 0..3) {
+        val a = make();
+        if (i == 1) { break; }                             // error: the resource 'a' is not used up when this leaves
+        if (i == 2) { a.close(); continue; }
+        a.close();
+    }
+}
+void again() {
+    var a = make();
+    a = make();                                            // error: 'a' still holds a resource, which would be lost
+    a.close();
+    a = make();
+    a.close();
+}
+void global() { shared.close(); }                          // error: a resource cannot be moved out of a global
+void pointer(*File a) { a.close(); }                       // error: a resource cannot be moved out of a pointer
+void store(*var File a) { *a = make(); }                   // error: the resource that was here would be lost
+struct Holder { File file; }                               // error: 'Holder' holds a resource, so it is one too
+enum Choice { One(File file), None }                       // error: 'Choice' holds a resource, so it is one too
+resource struct Two {
+    File a;
+    File b;
+    void close(self) { self.a.close(); }                   // error: 'self.b' is a resource and is not used up
+    void closeTwice(self) { self.a.close(); self.b.close(); self.a.close(); }      // error: 'self.a' has already been used up
+    void closeNone(self) { }                               // error: 'self.a' is a resource // error: 'self.b' is a resource
+    Self give(self) { return self; }
+    Self late(self) { self.a.close(); return self; }       // error: 'self.a' has already been used up
+    File first(*self) { return self.a; }                   // error: a resource cannot be moved out of a field
+}
+void outside(Two two) { two.a.close(); two.close(); }      // error: a resource cannot be moved out of a field
+resource struct Plain { int32 x; void close(self) { } }    // error: 'self' is a resource and is not used up
+resource enum Source { Disk(File file), Text(string text) }
+Source anySource() { return Source.Text("a"); }
+void picks() {
+    switch (anySource()) {                                         // error: this 'switch' loses the resource in '.Disk'
+        .Disk(_) => {}
+        .Text(_) => {}
+    }
+}
+void looks(Source s) {                                     // error: 's' is a resource and is not used up
+    switch (s) { .Disk(*f) => { _ = f.size(); } .Text(_) => {} }
+}
+void good(Source s) { switch (s) { .Disk(f) => { f.close(); } .Text(_) => {} } }
+void array() {
+    val files = [make(), make()];                          // error: 'files' is a resource and is not used up
+}
+void overArray([]File files) {
+    for (file in files) { }                                // error: may be a resource, which cannot be copied
+}
+void repeated() { [2]File files = [make(); 2]; }           // error: a resource cannot be repeated // error: 'files' is a resource
+void nullable(?File a) {
+    if (a == null) { return; }
+    a.close();
+}
+void both(?File a) { if (a != null && a.id == 3) { a.close(); } }          // error: 'a' is a resource and is not used up on every path
+T twin<T>(T a) { _ = a; return a; }                        // error: this resource is not used up // error: 'a' has already been used up
+T largest<T>(T a, T b) { return a; }                       // error: the resource 'b' is not used up when this leaves
+int32 main() { return 0; }

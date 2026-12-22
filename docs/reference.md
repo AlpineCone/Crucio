@@ -481,7 +481,15 @@ A `resource` value is moved and never copied. On every path it must be used up e
 - `return`
 - passing it by value to a function, or storing it in another resource
 
-Forgetting it, using it after it is gone, or using it up twice is an error. A struct, enum or array that contains a resource must be a resource itself. Inside a method that takes `self`, reading the plain fields uses the value up.
+Forgetting it, using it after it is gone, or using it up twice is an error. That holds for every way through a function, so also for `return`, `break`, `try` and errors. A struct or enum that contains a resource must be a resource itself, and a generic one is a resource when its arguments make it one. Inside a method that takes `self`, reading the plain fields uses the value up, and each field that is a resource must be used up on its own.
+
+A resource cannot be moved out of a field, an array or a pointer, because that would leave a hole. `replace(&var place, value)` puts another value there and returns the old one:
+
+```crucio-statements
+replace(&var server.log, newLog).close();
+```
+
+A `switch` that gives the data of a variant a name moves it out of the enum. In `unsafe`, resources can be moved from anywhere, and `_ = value` forgets one.
 
 `errdefer` releases a resource only on the error paths, so the value must still be used up on the others.
 

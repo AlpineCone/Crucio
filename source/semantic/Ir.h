@@ -24,6 +24,7 @@ struct Stmt;
 struct Local {
     std::string_view name;
     const Type* type = nullptr;
+    SourceRange range; ///< The name in the declaration.
     bool isMutable = false;
     bool isEscaping = false;           ///< A parameter with `@escapes`: may be kept after the call.
     struct Global* constant = nullptr; ///< After `comptime val`, what holds the value.

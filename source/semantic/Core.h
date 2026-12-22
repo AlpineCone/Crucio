@@ -15,6 +15,16 @@ pub interface Ordered : Copyable {
     bool lessThan(*self, *Self other);
 }
 
+/// Puts another value in a place, and returns the one that was there. This is
+/// how a resource gets out of a field or an array.
+pub T replace<T>(*var T place, @escapes T value) {
+    unsafe {
+        val old = *place;
+        *place = value;
+        return old;
+    }
+}
+
 pub enum Os { Linux, MacOs, Windows }
 pub enum Arch { X64, Arm64 }
 pub enum BuildMode { Debug, ReleaseSafe, ReleaseFast }
