@@ -1,0 +1,682 @@
+# Crucio language reference
+
+Draft 1, for review. No compiler exists yet, so this describes what will be built.
+
+[grammar.lark](grammar.lark) is the formal grammar. It decides what parses, and this document decides what a program that parses means. `tools/check_grammar.py` checks that every sample here parses in exactly one way.
+
+Three words have a fixed meaning in this document:
+
+- **Error**: the compiler rejects the program.
+- **Trap**: the program stops with a message and a source location. Traps exist in `debug` and `release-safe`. In `release-fast` the same mistake is undefined behavior.
+- **Unsafe**: allowed only inside `unsafe`.
+
+## 1. Source files
+
+- Files are UTF-8 and end in `.cru`. One file is one module.
+- Comments are `// line` and `/* block */`. Block comments do not nest. `///` before a declaration documents it.
+- Names use letters, digits and `_`, and do not start with a digit. `_` alone discards a value.
+- White space has no meaning except to separate tokens and to tell `@align(16)` from `@escapes (T)`.
+
+Style is fixed and `crucio format` applies it: PascalCase for types and enum values, camelCase for functions, parameters, locals and fields. A name that breaks the style is a warning.
+
+### Keywords
+
+`as` `break` `catch` `comptime` `continue` `defer` `else` `enum` `errdefer` `extern` `fail` `false` `for` `if` `import` `in` `interface` `null` `pub` `resource` `return` `self` `struct` `switch` `test` `true` `try` `type` `union` `unsafe` `val` `var` `while`
+
+The names of the built-in types, and `Self` inside a type, cannot be redefined.
+
+### Literals
+
+| Kind | Examples | Type |
+| --- | --- | --- |
+| Integer | `42`, `1_000_000`, `0xFF`, `0b1010`, `0o755` | Taken from context, else `int32`, else `int64` if too large |
+| Float | `1.5`, `2.0e-3` | Taken from context, else `float64` |
+| Character | `'a'`, `'\n'`, `'\u{1F600}'` | Taken from context, else `char8` for ASCII and `char32` otherwise |
+| String | `"text\n"` | `string` |
+| Raw string | `"""no \escapes"""` | `string` |
+
+A literal that does not fit its type is an error. A leading zero is an error, so `012` is never octal. The bytes of a string literal are followed by a zero byte that is not counted in its length, so a literal can be passed to C as `*char8`.
+
+## 2. Types
+
+### 2.1 Built-in types
+
+| Types | Notes |
+| --- | --- |
+| `int8` `int16` `int32` `int64` `int128` | Signed, two's complement |
+| `uint8` `uint16` `uint32` `uint64` `uint128` | Unsigned |
+| `float16` `float32` `float64` `float128` | IEEE 754 |
+| `char8` `char16` `char32` | Text units. `char8` and `char16` hold any unit; `char32` holds one Unicode code point |
+| `bool` | `true` or `false`. No other type converts to it |
+| `void` | No value |
+| `never` | The type of code that does not finish |
+| `string` | Alias of `[]char8` |
+| `vector<T, n>` | `n` numbers of type `T`, mapped to SIMD |
+
+There is no pointer-sized integer. Crucio targets 64-bit systems, and lengths and indexes are `uint64`.
+
+### 2.2 Compound types
+
+Types are read from left to right.
+
+| Written | Meaning |
+| --- | --- |
+| `*T` | Pointer to one `T`; cannot write through it |
+| `*var T` | Pointer to one `T`; can write through it |
+| `[]T`, `[]var T` | Slice: a pointer and a `uint64` length |
+| `[n]T` | Array of `n` values, copied as a whole. `n` is known at compile time |
+| `?T` | A `T` or `null` |
+| `!T` | A `T` or an error; the compiler works out which errors |
+| `E!T` | A `T` or an error of enum `E` |
+| `R(A, B)` | Function that takes `A` and `B` and returns `R` |
+| `*void`, `*var void` | Untyped pointer, for C |
+
+A function type is a declaration with its names removed. `*Node(int32)` therefore returns a `*Node`. An optional function needs parentheses:
+
+```crucio-statements
+?(void(int32)) onResize = null;
+```
+
+`?*T` and an optional function have the size of a plain pointer. Pointers and slices are never null.
+
+`*T` promises only that you cannot write through it. Somebody else may hold a `*var T` to the same value.
+
+### 2.3 Conversions
+
+These happen without being written:
+
+- An integer to a wider integer that holds every value of the first, such as `uint8` to `int16`. The same rule applies between floats.
+- `*var T` to `*T`, and `[]var T` to `[]T`.
+- `T` to `?T`, `!T` or `E!T`, and `null` to `?T`.
+- `never` to any type.
+- `*T` to `*I` when `T` declares interface `I`, and the same for `*var`.
+
+Everything else is written:
+
+| Function | Effect |
+| --- | --- |
+| `cast<T>(x)` | Converts numbers, characters, and enums to or from integers. Traps if the value does not fit. A float is rounded toward zero |
+| `truncate<T>(x)` | Keeps the low bits of an integer |
+| `bitCast<T>(x)` | Reinterprets the bytes. Unsafe |
+
+## 3. Variables
+
+```crucio-statements
+int32 count = 5;
+var int32 total = 0;
+val ratio = 0.5;
+var index = 0;
+```
+
+- A variable is immutable unless it is declared with `var`. Immutability covers the whole value: fields and array elements of an immutable variable cannot change either.
+- `val` and `var` without a type take the type of the value.
+- Every variable has an initial value. Each statement declares one variable.
+- Declaring a name that is already visible in the function is an error. A local may not hide a global of the same module either.
+- `unsafe uninitialized<T>()` gives memory without a value, for large buffers.
+
+Globals follow the same rules, and their values are computed at compile time. There is no start-up code and no order problem. `@threadLocal` gives each thread its own copy.
+
+```crucio
+pub uint32 maxUsers = 1000;
+var uint64 nextId = 1;
+@threadLocal var int32 lastError = 0;
+```
+
+## 4. Expressions
+
+### 4.1 Operators
+
+From tightest to loosest:
+
+| Level | Operators |
+| --- | --- |
+| 1 | `x.y` `f(x)` `a[i]` `a[i..j]` |
+| 2 | `-x` `!x` `~x` `*p` `&x` `&var x` `try x` `comptime x` `unsafe x` |
+| 3 | `*` `/` `%` `*%` |
+| 4 | `+` `-` `+%` `-%` |
+| 5 | `<<` `>>` |
+| 6 | `&` |
+| 7 | `^` |
+| 8 | <code>&#124;</code> |
+| 9 | `==` `!=` `<` `<=` `>` `>=` |
+| 10 | `&&` |
+| 11 | <code>&#124;&#124;</code> |
+| 12 | `??` |
+| 13 | `catch`, `if else` |
+
+- Bit operators bind tighter than comparisons, unlike in C, so `flags & mask == 0` means `(flags & mask) == 0`.
+- Comparisons do not chain: `a < b < c` is an error.
+- Assignment is a statement and not an expression. The forms are `=`, `+=`, `-=`, `*=`, `/=`, `%=`, `&=`, `|=`, `^=`, `<<=`, `>>=`, `+%=`, `-%=` and `*%=`. There is no `++`.
+- Operands, arguments and field values are evaluated from left to right.
+- `&&`, `||` and `??` evaluate the right side only when it is needed.
+
+### 4.2 Arithmetic
+
+- Both sides must have the same type after the implicit conversions of 2.3. Mixing signed and unsigned values of the same width is an error.
+- `+`, `-`, `*`, unary `-` and `/` trap when the result does not fit. `/` and `%` trap when dividing by zero.
+- `+%`, `-%` and `*%` wrap around in every build mode.
+- Integer division rounds toward zero.
+- A shift by the width of the type or more traps. `>>` keeps the sign of a signed value.
+- Float arithmetic follows IEEE 754 and does not trap.
+
+### 4.3 Equality
+
+`==` and `!=` work on all types except functions, unions and types that contain them. Structs, arrays and enums compare part by part. Slices compare their lengths and contents, so `name == "Ada"` works. Pointers compare addresses.
+
+### 4.4 Arrays, slices and pointers
+
+```crucio-statements
+[4]int32 primes = [2, 3, 5, 7];
+var [256]uint8 buffer = [0; 256];
+val middle = primes[1..3];
+val rest = primes[1..];
+[]var uint8 writable = &var buffer[..];
+writable[0] = 1;
+*var uint8 first = &var buffer[0];
+*first = 2;
+```
+
+- `a[i..j]` includes `i` and excludes `j`. Either end may be left out.
+- An index or range outside the array traps, or is an error when the compiler can see it.
+- `a[i..j]` is read-only. `&var a[i..j]` is writable and needs a mutable `a`.
+- `x.y` works on a struct and on a pointer to one.
+- Pointer arithmetic is unsafe. It uses `offset(p, n)`, and `sliceFrom(p, n)` builds a slice from a pointer.
+
+### 4.5 Null
+
+```crucio-statements
+val node = findNode(key);
+if (node != null) {
+    use(node);
+}
+val size = config.size ?? 64;
+val user = currentUser() ?? return;
+```
+
+After a check against `null`, an immutable local has its non-null type. This works through `&&`, `||`, `!`, and an early exit such as `if (node == null) { return; }`. It does not apply to `var` variables or fields, because they could change after the check. Copy them to a `val` first.
+
+The right side of `??` may be a value, `return`, `break`, `continue` or `fail`.
+
+### 4.6 Conditional values
+
+```crucio-statements
+val larger = if (a > b) a else b;
+```
+
+There is no `? :` operator.
+
+## 5. Statements
+
+Bodies always have braces, except after `else if`. An expression alone is not a statement, only a call is. A call whose result is not `void` or `never` must be used, or discarded with `_ = f();`.
+
+```crucio-statements
+for (item in items) { process(item); }
+for (i in 0..10) { io.print("{i}"); }
+for (letter in 'a'..='z') { io.print("{letter}"); }
+for (i, item in items) { io.print("{i}: {item}"); }
+for (*var item in &var items) { item.reset(); }
+
+rows: for (row in grid) {
+    for (cell in row) {
+        if (cell == 0) { continue rows; }
+    }
+}
+
+while (queue.length() > 0) { step(); }
+```
+
+- `0..10` stops at 9, and `0..=10` includes 10.
+- `for (i, item in items)` also gives the index.
+- `for` works on ranges, arrays, slices and types that declare `Iterable`.
+- `break` and `continue` may name a labeled loop.
+
+### 5.1 switch
+
+```crucio-statements
+val price = switch (seat) {
+    .Standard => 10,
+    .Premium, .Box => 25,
+    .Custom(amount) => amount,
+};
+
+switch (code) {
+    0 => io.print("ok"),
+    1..=9 => {
+        log(code);
+        retry();
+    }
+    else => return,
+}
+```
+
+- Every possible value must be covered, or there must be an `else`. A case that can never match is an error.
+- Cases do not fall through.
+- An arm is an expression followed by `,`, or a block. When the `switch` gives a value, a block arm must not reach its end.
+- `.Custom(*x)` and `.Custom(*var x)` give a pointer to the data instead of a copy. Assigning to the switched variable while that pointer is in use is an error.
+
+## 6. Functions
+
+```crucio
+int32 add(int32 a, int32 b) {
+    return a + b;
+}
+
+void greet(string name, string greeting = "Hello") {
+    io.print("{greeting}, {name}");
+}
+
+never crash(string message) {
+    io.printError("{message}");
+    os.exit(1);
+}
+```
+
+- Functions may be used before they are declared.
+- Parameters are immutable, and each call gets its own copy. The compiler skips the copy only where it can prove that nobody could tell, because a hidden reference would let a `*var` elsewhere change a parameter during the call.
+- Parameters with a default value come last.
+- Two functions in one scope cannot have the same name. There is no overloading.
+- A function that returns a value must not reach its end.
+- **A `never` function is an error if any path returns or reaches the end.** Code after a call to one is an error, because it cannot run.
+- Functions cannot be declared inside functions. Use an inline function.
+
+### 6.1 Inline functions
+
+```crucio-statements
+val limit = 30;
+val found = people.find(bool(*Person person) { return person.age > limit; });
+```
+
+An inline function is a declaration without a name. It never allocates.
+
+- It may use immutable and mutable locals around it. Those are captured by reference.
+- One that captures follows the rules for scoped pointers in 9.2: it can be passed down, but not stored, returned or given to C.
+- One that captures nothing is an ordinary function value.
+
+## 7. Types you define
+
+### 7.1 Structs
+
+```crucio
+pub struct Point {
+    pub float32 x;
+    pub float32 y = 0;
+
+    pub float32 length(*self) {
+        return math.sqrt(self.x * self.x + self.y * self.y);
+    }
+
+    pub void scale(*var self, float32 factor) {
+        self.x *= factor;
+        self.y *= factor;
+    }
+
+    pub Point zero() {
+        return Point { x = 0 };
+    }
+}
+```
+
+- A literal names its fields. A field may be left out only if it has a default.
+- Fields are laid out in order, as in C. `@packed` removes padding and `@align(16)` raises alignment.
+- A method takes `*self` to read, `*var self` to change, and `self` to take the value. `p.scale(2)` passes the address of `p`, and it is an error if `p` is immutable.
+- A function without `self` is called on the type: `Point.zero()`.
+- `Self` names the type being declared.
+- A struct cannot contain itself except through a pointer or slice. There is no inheritance.
+
+### 7.2 Enums
+
+```crucio
+pub enum Color : uint8 { Red = 1, Green, Blue }
+
+pub enum Shape {
+    Circle(float32 radius),
+    Rect(float32 width, float32 height),
+    Empty,
+
+    pub float32 area(*self) {
+        return switch (*self) {
+            .Circle(r) => math.pi * r * r,
+            .Rect(w, h) => w * h,
+            .Empty => 0,
+        };
+    }
+}
+```
+
+`.Red` is enough where the type is known; otherwise write `Color.Red`. An integer type after `:` fixes the size, and only enums without data may have one.
+
+### 7.3 Unions
+
+```crucio
+union Bits {
+    uint32 whole;
+    [4]uint8 bytes;
+}
+```
+
+A `union` stores its fields in the same memory, as in C. Reading a field is unsafe. Use an enum with data for everything else.
+
+### 7.4 Interfaces
+
+```crucio
+pub interface Writer {
+    !uint64 write(*var self, []uint8 bytes);
+}
+
+struct Counter : Writer {
+    uint64 total;
+
+    !uint64 write(*var self, []uint8 bytes) {
+        self.total += bytes.length;
+        return bytes.length;
+    }
+}
+
+void saveTo(*var Writer writer, []uint8 data) {
+    _ = writer.write(data) catch (_) 0;
+}
+```
+
+- A type lists its interfaces after `:` and must have every method with the same signature.
+- `*Writer` and `*var Writer` accept any type that declares `Writer`. The method is chosen while the program runs, and the pointer is two words wide. An interface cannot be used as a value without a pointer.
+- Built-in types declare the standard interfaces that fit them, such as `Ordered`, `Hashable` and `Formattable`.
+
+### 7.5 Aliases
+
+```crucio
+type Vec3 = vector<float32, 3>;
+type Handler = void(*Event);
+```
+
+An alias is another name for the same type.
+
+## 8. Errors and cleanup
+
+### 8.1 Errors
+
+```crucio
+enum ParseError {
+    Empty,
+    BadDigit(uint64 position),
+}
+
+ParseError!int32 parseNumber(string text) {
+    if (text.length == 0) { fail .Empty; }
+    var int32 value = 0;
+    for (i, c in text) {
+        if (c < '0' || c > '9') { fail .BadDigit(i); }
+        value = value * 10 + cast<int32>(c - '0');
+    }
+    return value;
+}
+
+!int32 sum(string a, string b) {
+    return try parseNumber(a) + try parseNumber(b);
+}
+```
+
+- Any enum can be an error type. `fail` leaves the function with an error, and `return` with a value.
+- `try x` gives the value of `x`, or leaves the function with its error.
+- `x catch (e) y` gives `y` on an error, and `e` is the error. `y` may be a block that leaves the function or loop.
+- `!T` collects the errors the function can produce. A function type, interface method or recursive function must name its error type.
+- Errors are ordinary return values. There are no exceptions.
+
+The result of `c - '0'` for two characters of the same type is the integer of the same width.
+
+### 8.2 defer and errdefer
+
+```crucio
+!Image loadImage(string path) {
+    val file = try fs.open(path);
+    defer file.close();
+
+    var image = try Image.create(file.size());
+    errdefer image.release();
+
+    try file.readInto(image.bytes());
+    return image;
+}
+```
+
+`defer` runs its call or block when the scope ends for any reason. `errdefer` runs only when the scope is left by `fail` or `try`. They run in reverse order. Neither may contain `return`, `fail`, `try`, or a `break` out of it. A trap does not run them.
+
+### 8.3 Resources
+
+```crucio
+pub resource struct File {
+    int32 handle;
+
+    pub void close(self) {
+        os.closeHandle(self.handle);
+    }
+}
+```
+
+A `resource` value is moved and never copied. On every path it must be used up exactly once, in one of these ways:
+
+- a method that takes `self`, such as `close`, directly or through `defer`
+- `return`
+- passing it by value to a function, or storing it in another resource
+
+Forgetting it, using it after it is gone, or using it up twice is an error. A struct, enum or array that contains a resource must be a resource itself. Inside a method that takes `self`, reading the plain fields uses the value up.
+
+`errdefer` releases a resource only on the error paths, so the value must still be used up on the others.
+
+## 9. Memory safety
+
+### 9.1 What is guaranteed
+
+| Mistake | Outcome |
+| --- | --- |
+| Null dereference, uninitialized read | Error |
+| Ignored error, missed `switch` case | Error |
+| Pointer to a local that outlives it | Error |
+| Resource leaked, released twice, or used after release | Error |
+| Index out of range, overflow, bad cast, division by zero | Trap |
+| Use after free through another pointer or slice | **Not prevented.** The debug allocator catches most cases |
+| Enum given another value through a second pointer, while a `switch` arm holds a pointer into it | **Not prevented** |
+| Data race | **Not prevented.** Thread sanitizer builds find them |
+| Leaked memory held through a plain pointer | **Not prevented.** The debug allocator reports it |
+
+### 9.2 Scoped pointers
+
+A pointer, slice or capturing function is *scoped* when it is derived from the address of a local, or from a parameter. These rules apply:
+
+1. A scoped value cannot be stored in a global, on the heap, or in a variable that lives longer than its source.
+2. A scoped value from a local cannot be returned.
+3. A value returned from a call is scoped to the shortest-lived of the scoped arguments, if its type can hold a pointer.
+4. A struct that holds a scoped value is scoped too.
+5. Storing through a parameter counts as storing somewhere longer-lived.
+6. A pointer that is read through a scoped pointer is scoped too, because the caller may have put the address of a local there.
+
+A function that must keep a pointer it is given marks the parameter `@escapes`. Callers can then pass only values that are not scoped.
+
+```crucio
+void register(@escapes *Listener listener) {
+    listeners.add(listener);
+}
+```
+
+The check looks at one function at a time and never needs lifetime names. It is conservative, so it rejects some programs that would be correct.
+
+### 9.3 unsafe
+
+```crucio-statements
+val raw = unsafe offset(start, 3);
+unsafe {
+    memory.copy(target, source, count);
+}
+```
+
+`unsafe` allows pointer arithmetic, `bitCast`, `uninitialized`, reading unions, casting away read-only access, dereferencing `*void` after a cast, and calling functions marked `unsafe`. C functions that take or return pointers are `unsafe` to call, whether imported or declared by hand. All other checks stay active inside.
+
+### 9.4 Build modes
+
+| Mode | Optimized | Traps | Extra |
+| --- | --- | --- | --- |
+| `debug` | No | Yes | Debug allocator, uninitialized memory filled with a pattern |
+| `release-safe` | Yes | Yes | None |
+| `release-fast` | Yes | No | None |
+
+Errors are the same in every mode.
+
+## 10. Generics
+
+```crucio
+T max<T : Ordered>(T a, T b) {
+    return if (a.lessThan(&b)) b else a;
+}
+
+struct Buffer<T, uint64 size> {
+    [size]T items;
+    uint64 count = 0;
+}
+```
+
+```crucio-statements
+val largest = max(3, 7);
+Buffer<int32, 64> buffer = createBuffer();
+```
+
+- A generic parameter is a type, or a value known at compile time.
+- Type arguments are worked out from the call where possible.
+- `T : A + B` requires both interfaces. The body may use only what those interfaces promise, plus moving and taking addresses, so it is checked once and callers see errors at their own call.
+- Without `Copyable`, a value of type `T` is treated as a resource. All types except resources declare `Copyable`.
+- Each set of arguments is compiled separately.
+- A value argument is a literal or the name of a compile-time value.
+
+`f(a < b, c > (d))` could be two comparisons or a call to `a<b, c>`. It is read as the generic call. If `a` is not generic, the error suggests parentheses around the comparisons.
+
+## 11. Compile time
+
+```crucio-statements
+comptime val table = buildTable();
+val mask = comptime computeMask(12);
+
+comptime if (target.os == .Windows) {
+    useConsoleApi();
+}
+
+comptime for (field in typeInfo<T>().fields) {
+    io.print("{field.name}");
+}
+```
+
+- `comptime` forces evaluation while compiling. Globals, array sizes, enum values and generic arguments are always evaluated this way.
+- Any function can run at compile time if it does not call C, use `unsafe`, or touch the outside world. Loops, recursion, pointers and heap memory all work. Memory allocated at compile time may stay in the program as constant data.
+- A trap at compile time is an error with the call trace.
+- `comptime if` drops the branch that is not taken. It must parse, and its names are not checked.
+- `comptime for` repeats its body for each element, and the element may have a different type each time.
+- The sizes, layouts and arithmetic are those of the target, so building for another system gives the same result.
+- There is no access to the network, clock, environment or files, except `embed("path")` for files inside the project. A step limit stops endless loops, and `@stepLimit(n)` raises it.
+
+| Function | Gives |
+| --- | --- |
+| `sizeOf<T>()`, `alignOf<T>()` | Size and alignment in bytes |
+| `typeInfo<T>()` | Fields, methods, variants and attributes |
+| `typeName<T>()` | The name as a `string` |
+| `embed("path")` | A file's bytes |
+| `compileError("text")` | Stops compilation with a message |
+
+A compile-time function can also build a type. Its return type is `Type`, which exists only at compile time.
+
+```crucio
+Type pairOf<A, B>() {
+    return struct { A first; B second; };
+}
+
+type IntAndFlag = comptime pairOf<int32, bool>();
+```
+
+There are no text macros.
+
+## 12. Text formatting
+
+```crucio-statements
+io.print("{name} is {age} years old");
+io.print("Total: {price * count:.2}");
+io.print("A literal brace: {{");
+```
+
+A string literal passed where the parameter has type `Format` is read as a format. Expressions in braces are checked like any other code. Everywhere else, braces are ordinary characters. A `Format` is a scoped value that writes to its destination without allocating. A type can be formatted if it declares `Formattable`.
+
+After `:` come, in order and all optional: `<`, `^` or `>` for alignment, a width, `.` and a precision, and `x`, `b` or `e` for the notation.
+
+## 13. Modules
+
+```crucio
+import std.io;
+import std.collections as collections;
+import app.model.user;
+
+pub import app.shared.colors;
+```
+
+- `import app.model.user;` loads `app/model/user.cru` and makes `user` available. `as` changes the name.
+- Everything is private to its module unless marked `pub`. This includes fields and methods.
+- `pub import` also passes the module on to importers.
+- Modules may import each other. Unused imports are a warning.
+
+## 14. C and C++
+
+```crucio
+import c "SDL3/SDL.h" as sdl;
+
+extern "C" int32 puts(*char8 text);
+extern "C" int32 printf(*char8 format, ...);
+
+pub extern "C" int32 crucioAdd(int32 a, int32 b) {
+    return a + b;
+}
+```
+
+- `import c` reads a header with the built-in Clang. Functions, variables, structs, unions, enums, typedefs and macros with a constant value become available under the given name, with their comments.
+- `extern "C"` without a body declares a C function, and with a body makes a Crucio function callable from C.
+- Function-like macros, bit-field addresses and inline assembly are not imported. Using such a name gives an error that says why.
+- C++ headers are not read in the first version, except for what they declare as `extern "C"`. `.c` and `.cpp` files can be compiled into the same program.
+
+| C | Crucio |
+| --- | --- |
+| `int`, `long`, `size_t` | The integer type of that size on the target |
+| `char` | `char8` |
+| `const T*` | `?*T`, or `*T` when marked non-null |
+| `T*` | `?*var T`, or `*var T` when marked non-null |
+| `void*` | `?*var void` |
+| `R (*)(A)` | `?(R(A))` |
+| `enum E` | An integer alias, with its values as constants, because C allows any value |
+
+## 15. Threads
+
+Threads, locks, atomics and a task pool are library types in `std.thread`. A function started on a thread marks its data `@escapes`, so locals cannot be shared by accident. The memory model is that of C++20. Access to the same non-atomic data from two threads is undefined behavior if one of them writes.
+
+## 16. Tests
+
+```crucio
+test "add works" {
+    expect(add(2, 3) == 5);
+}
+```
+
+`crucio test` runs every `test` block. Other builds leave them out.
+
+## 17. Programs and projects
+
+A program starts at `main`, which takes no parameters and returns `void`, `int32` or `!void`. If `main` ends with an error, it is printed and the exit code is 1.
+
+```crucio
+import std.io;
+
+void main() {
+    io.print("Hello, world");
+}
+```
+
+`crucio build` reads `project.cru`, which holds one `Project` value. Conditions on `target` are allowed. Loops, calls and file access are not, so opening a project never runs its code.
+
+## 18. Open points
+
+These need an answer before the parts that depend on them are built:
+
+1. How a list of resources is emptied. The likely answer is a `clear` that takes a function for each item.
+2. Whether data shared between threads should need a marker interface, which would let the compiler catch some data races.
+3. Which limits `release-fast` should keep. Removing overflow traps alone may be enough for most code, and that needs measuring.

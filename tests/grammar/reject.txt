@@ -1,0 +1,22 @@
+// One statement per line. None may parse.
+a * b;
+a == b;
+x;
+i++;
+if (a) b();
+while (a) b();
+if (a = b) { }
+val x = a < b < c;
+val x = a == b == c;
+int32 x;
+int32* p = q;
+int32 x = 5, y = 6;
+fn main() { }
+goto end;
+val x = a ? b : c;
+val if = 3;
+val x = 012abc;
+for (int32 i = 0; i < 10; i += 1) { }
+switch (x) { }  else
+val x = (int32)y;
+val x = 012;

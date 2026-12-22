@@ -1,0 +1,204 @@
+// Formal grammar of Crucio.
+//
+// This file is the authority on what parses. Whether a program that parses is
+// also valid is decided by the rules in reference.md.
+// tools/check_grammar.py parses every sample in reference.md and every case in
+// tests/grammar with this file, and fails if any of them has two readings.
+
+start: item*
+statements: stmt*
+
+// ---------------------------------------------------------------- items
+
+?item: import_decl | pub_item | test_decl | extern_block | comptime_block
+pub_item: ATTR* attr_call* [PUB] (function | struct_decl | enum_decl | union_decl
+        | interface_decl | alias | global)
+
+import_decl: [PUB] _IMPORT path [_AS NAME] ";"
+           | [PUB] _IMPORT _C_HEADER STRING _AS NAME ";"                    -> import_c
+path: NAME ("." NAME)*
+test_decl: _TEST STRING block
+extern_block: _EXTERN STRING "{" pub_item* "}"
+comptime_block: _COMPTIME block
+
+function: [_EXTERN STRING] [UNSAFE] type NAME [generic_params] "(" [params] ")" (block | ";")
+params: param ("," param)* ["," VARARGS]
+param: ATTR* type NAME ["=" expr] | self_param
+self_param: SELF | "*" SELF | "*" VAR SELF
+generic_params: "<" generic_param ("," generic_param)* ">"
+generic_param: NAME [":" named ("+" named)*]                            -> type_param
+             | type NAME                                                -> value_param
+
+struct_decl: [RESOURCE] _STRUCT NAME [generic_params] [bases] struct_body
+bases: ":" named ("," named)*
+struct_body: "{" member* "}"
+?member: field | method
+field: ATTR* attr_call* [PUB] type NAME ["=" expr] ";"
+method: ATTR* attr_call* [PUB] [UNSAFE] type NAME [generic_params] "(" [params] ")" block
+enum_decl: [RESOURCE] _ENUM NAME [generic_params] [bases] "{" enum_body "}"
+enum_body: [variant ("," variant)* [","]] | (variant ",")+ method+
+variant: NAME ["(" params ")"] ["=" expr]
+union_decl: _UNION NAME [generic_params] "{" field* "}"
+interface_decl: _INTERFACE NAME [generic_params] [bases] "{" signature* "}"
+signature: type NAME "(" [params] ")" ";"
+
+alias: _TYPE NAME [generic_params] "=" (type | _COMPTIME postfix) ";"
+global: [VAR] type NAME "=" expr ";" | (_VAL | VAR) NAME "=" expr ";"  -> global_inferred
+
+attr_call: ATTR_OPEN expr ("," expr)* ")"
+
+// ---------------------------------------------------------------- types
+
+// A function type is a declaration with its names removed, so the prefixes
+// belong to the result: *Node(int32) returns *Node. Parentheses change that.
+?type: prefix_type | function_type
+function_type: type "(" [type ("," type)*] ")"
+?prefix_type: "*" prefix_type                -> pointer
+            | "*" VAR prefix_type            -> var_pointer
+            | "[" "]" prefix_type            -> slice
+            | "[" "]" VAR prefix_type        -> var_slice
+            | "[" expr "]" prefix_type       -> array
+            | "?" prefix_type                -> optional
+            | "!" prefix_type                -> result
+            | named "!" prefix_type          -> result
+            | named
+            | "(" type ")"
+named: path [generic_args]
+generic_args: "<" generic_arg ("," generic_arg)* ">"
+?generic_arg: type | INT | CHAR | TRUE | FALSE
+
+// ---------------------------------------------------------------- statements
+
+block: "{" stmt* "}"
+
+?stmt: local ";" | simple ";" | jump ";" | block | if_stmt | switch
+     | [NAME ":"] loop                              -> loop_stmt
+     | _DEFER (simple ";" | block)                 -> defer
+     | _ERRDEFER (simple ";" | block)              -> errdefer
+     | _UNSAFE block                               -> unsafe_block
+     | _COMPTIME (block | if_stmt | loop)          -> comptime_stmt
+     | _COMPTIME local ";"                         -> comptime_local
+
+local: [VAR] type NAME "=" expr | (_VAL | VAR) NAME "=" expr -> local_inferred
+?simple: assign | call_stmt
+assign: place ASSIGN_OP expr | place "=" expr
+?place: postfix | "*" unary                         -> deref
+call_stmt: [TRY] call | [TRY] call _CATCH "(" NAME ")" block | _UNSAFE call
+if_stmt: _IF "(" expr ")" block [_ELSE (block | if_stmt)]
+?loop: _WHILE "(" expr ")" block                   -> while
+     | _FOR "(" [NAME ","] binding _IN (expr | range) ")" block -> for
+binding: NAME | "*" NAME | "*" VAR NAME
+range: or_expr (RANGE | RANGE_INCLUSIVE) or_expr
+?jump: _RETURN [expr]                              -> return
+     | _FAIL expr                                  -> fail
+     | _BREAK [NAME]                               -> break
+     | _CONTINUE [NAME]                            -> continue
+
+switch: _SWITCH "(" expr ")" "{" arms "}"
+arms: (value_arm "," | block_arm [","])* [value_arm]
+value_arm: patterns "=>" (expr | jump)
+block_arm: patterns "=>" block
+patterns: pattern ("," pattern)* | _ELSE
+?pattern: "." NAME ["(" binding ("," binding)* ")"] -> variant_pattern
+        | constant
+        | constant RANGE_INCLUSIVE constant         -> range_pattern
+constant: ["-"] INT | CHAR | STRING | TRUE | FALSE | NULL | path
+
+// ---------------------------------------------------------------- expressions
+
+?expr: coalesce
+     | coalesce _CATCH "(" NAME ")" (block | expr) -> catch
+     | _IF "(" expr ")" expr _ELSE expr           -> if_expr
+?coalesce: or_expr | or_expr "??" (coalesce | jump)
+?or_expr: and_expr | or_expr "||" and_expr
+?and_expr: compare | and_expr "&&" compare
+?compare: bit_or | bit_or COMPARE bit_or | bit_or "<" bit_or -> less | bit_or ">" bit_or -> greater
+?bit_or: bit_xor | bit_or "|" bit_xor
+?bit_xor: bit_and | bit_xor "^" bit_and
+?bit_and: shift | bit_and AMP shift
+?shift: sum | shift SHIFT sum
+?sum: product | sum SUM product
+?product: unary | product PRODUCT unary | product "*" unary
+?unary: postfix
+      | "-" unary -> negate | "!" unary -> not | "~" unary -> complement
+      | "*" unary -> deref | AMP unary -> address | AMP VAR unary -> var_address
+      | _TRY unary -> try | _COMPTIME unary -> comptime_expr | _UNSAFE unary -> unsafe_expr
+?postfix: primary | call
+        | postfix "." NAME -> member
+        | postfix "[" expr "]" -> index
+        | postfix "[" [or_expr] RANGE [or_expr] "]" -> slice_of
+        | postfix "." NAME generic_args -> member_generic
+call: postfix "(" [expr ("," expr)*] ")"
+?primary: NAME | SELF | INT | FLOAT | CHAR | STRING | RAW_STRING | TRUE | FALSE | NULL
+        | NAME generic_args -> name_generic
+        | "(" expr ")"
+        | "." NAME -> variant_name
+        | "[" [expr ("," expr)* [","]] "]" -> array_literal
+        | "[" expr ";" expr "]" -> array_fill
+        | named "{" [field_init ("," field_init)* [","]] "}" -> struct_literal
+        | type "(" [params] ")" block -> inline_function
+        | _STRUCT struct_body -> struct_expr
+        | switch
+field_init: NAME "=" expr
+
+// ---------------------------------------------------------------- tokens
+
+// Keywords match whole words only.
+_AS: /\bas\b/
+_BREAK: /\bbreak\b/
+_C_HEADER: /\bc\b/
+_CATCH: /\bcatch\b/
+_COMPTIME: /\bcomptime\b/
+_CONTINUE: /\bcontinue\b/
+_DEFER: /\bdefer\b/
+_ELSE: /\belse\b/
+_ENUM: /\benum\b/
+_ERRDEFER: /\berrdefer\b/
+_EXTERN: /\bextern\b/
+_FAIL: /\bfail\b/
+_FOR: /\bfor\b/
+_IF: /\bif\b/
+_IMPORT: /\bimport\b/
+_IN: /\bin\b/
+_INTERFACE: /\binterface\b/
+_RETURN: /\breturn\b/
+_STRUCT: /\bstruct\b/
+_SWITCH: /\bswitch\b/
+_TEST: /\btest\b/
+_TRY: /\btry\b/
+_TYPE: /\btype\b/
+_UNION: /\bunion\b/
+_UNSAFE: /\bunsafe\b/
+_VAL: /\bval\b/
+_WHILE: /\bwhile\b/
+
+PUB: /\bpub\b/
+VAR: /\bvar\b/
+SELF: /\bself\b/
+TRY: /\btry\b/
+UNSAFE: /\bunsafe\b/
+RESOURCE: /\bresource\b/
+TRUE: /\btrue\b/
+FALSE: /\bfalse\b/
+NULL: /\bnull\b/
+VARARGS: "..."
+AMP: /&(?!&)/
+RANGE_INCLUSIVE: "..="
+RANGE: /\.\.(?![.=])/
+COMPARE: "==" | "!=" | "<=" | ">="
+SHIFT: "<<" | ">>"
+SUM: "+" | "-" | "+%" | "-%"
+PRODUCT: "/" | "%" | "*%"
+ASSIGN_OP: /(\+%|-%|\*%|<<|>>|[-+*\/%&|^])=/
+ATTR: /@[a-z]\w*(?![\w(])/
+ATTR_OPEN: /@[a-z]\w*\(/
+NAME: /\b(?!(as|break|catch|comptime|continue|defer|else|enum|errdefer|extern|fail|false|for|if|import|in|interface|null|pub|resource|return|self|struct|switch|test|true|try|type|union|unsafe|val|var|while)\b)[A-Za-z_]\w*\b/
+INT: /\b(0x[0-9A-Fa-f_]+|0b[01_]+|0o[0-7_]+|0|[1-9][0-9_]*)(?![\w])(?!\.[0-9])/
+FLOAT: /\b[0-9][0-9_]*(\.[0-9][0-9_]*([eE][-+]?[0-9]+)?|[eE][-+]?[0-9]+)/
+CHAR: /'([^'\\\n]|\\([nrt0'"\\]|x[0-9A-Fa-f]{2}|u\{[0-9A-Fa-f]{1,6}\}))'/
+STRING: /"(?!"")([^"\\\n]|\\([nrt0'"\\]|x[0-9A-Fa-f]{2}|u\{[0-9A-Fa-f]{1,6}\}))*"/
+RAW_STRING: /"""(.|\n)*?"""/
+COMMENT: /\/\/[^\n]*/ | /\/\*(.|\n)*?\*\//
+
+%ignore /\s+/
+%ignore COMMENT

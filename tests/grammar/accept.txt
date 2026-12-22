@@ -1,0 +1,100 @@
+// One statement or declaration per line. Each must parse in exactly one way.
+*p = 5;
+*Node p = x;
+a[i] = 3;
+[4]int32 xs = y;
+[n]Foo xs = y;
+[n + 1]Foo xs = y;
+?*[]int32 v = y;
+*[]var int32 v = y;
+foo(bar);
+foo.bar<int32>(x).baz();
+int32(int32, int32) cb = add;
+*Node(int32) cb = add;
+?(*Node(int32)) cb = null;
+FileError!*Node(string) open = f;
+List<List<int32>> xs = y;
+Map<string, []int32> xs = y;
+Buffer<int32, 64> xs = y;
+std.List<int32> xs = y;
+val m = max<int32>(a, b);
+val m = max<*Node>(a, b);
+val f = max<*Node>;
+val q = table[i](a);
+val q = a * b;
+val q = a * *b;
+val q = a & b == c;
+val q = a && &b == c;
+val q = p == *r;
+val q = -a - -b;
+val r = a < b;
+val r = a < b && c > d;
+val r = a < (b) && c > (d);
+val r = a >> b;
+val r = a.b < c.d;
+var x = 5;
+var Foo x = 5;
+var *var Foo x = &var y;
+val p = Point { x = 1, y = 2 };
+val p = Pair<int32, bool> { a = 1, b = true };
+if (a == Point { x = 1 }) { b = 1; }
+if (a) { } else if (b) { } else { }
+val x = if (a) b else if (c) d else e;
+val x = if (a) [1] else [2];
+val x = if (a) -b else *c;
+val f = open(p) catch (e) { return x; };
+val f = open(p) catch (_) 0;
+val f = try open(p).size();
+val v = a ?? b ?? c;
+val v = a ?? return;
+val v = a ?? return x + 1;
+defer close(f);
+defer f.close();
+errdefer { a(); b(); }
+val s = xs[1..n];
+val s = xs[..];
+val s = xs[..n - 1];
+val s = &var xs[1..];
+val s = !ready;
+val a = [[1]];
+val a = [0; 64];
+_ = write(f);
+try write(f);
+write(f) catch (e) { return; };
+for (i in 0..10) { }
+for (i in 'a'..='z') { }
+for (*var x in &var xs) { }
+for (i, x in xs) { }
+outer: while (true) { break outer; }
+sort(bool(int32 a, int32 b) { return a < b; });
+val f = void() { };
+val f = int32(int32 x) { return x; };
+x +%= 1;
+x <<= 2;
+val x = a +% b;
+val x = 1.5e3 + 0x1F;
+val x = p.x.y[3].z;
+switch (x) { .A => f(), .B, .C => { g(); } else => return, }
+val y = switch (x) { .A(r) => r, .B(w, *h) => w * *h, 0..=9 => 1, -1 => 2, else => 0 };
+comptime val t = build();
+comptime for (f in fields) { print(f.name); }
+val x = comptime build(3);
+unsafe { free(p); }
+unsafe free(p);
+val b = unsafe bitCast<uint32>(f);
+val x = cast<[]var uint8>(y);
+val size = sizeOf<[4]?*Node>();
+val c = '\u{1F600}';
+val s = """raw "text" here""";
+val s = "say \"hi\"";
+val s = "";
+val r = f(a, b < c);
+val r = f((a < b), c > (d));
+value = 1;
+format(x);
+val iffy = true_name;
+returned = 3;
+val x = a ?? returnCode;
+varied x = y;
+selfish.go();
+inner = 1;
