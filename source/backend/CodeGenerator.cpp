@@ -529,10 +529,20 @@ private:
     /// The function that the C start-up code calls.
     void defineStart() {
         llvm::Function* start = llvm::Function::Create(
-            llvm::FunctionType::get(builder.getInt32Ty(), false), llvm::GlobalValue::ExternalLinkage, "main",
-            *module);
+            llvm::FunctionType::get(builder.getInt32Ty(), {builder.getInt32Ty(), builder.getPtrTy()}, false),
+            llvm::GlobalValue::ExternalLinkage, "main", *module);
         prepare(*start);
         begin(*start);
+        for (const auto& [global, place] : globals) {
+            if (global->module == nullptr || !global->module->isLibrary || global->module->name != "std.operatingSystem") {
+                continue;
+            }
+            if (global->name == "argumentCount") {
+                builder.CreateStore(start->getArg(0), place);
+            } else if (global->name == "argumentPointers") {
+                builder.CreateStore(start->getArg(1), place);
+            }
+        }
         llvm::Function* main = functions[program.main];
         Value* result = program.main->isFallible ? nullptr : builder.CreateCall(main);
         const Type* type = program.main->result;

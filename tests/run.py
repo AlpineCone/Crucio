@@ -140,6 +140,22 @@ def memory(code, message):
 LIBRARIES = TESTS / "libraries"
 
 
+def processes(mode):
+    """A program that starts itself, with arguments that are hard to pass on."""
+    with tempfile.TemporaryDirectory() as folder:
+        output = os.path.join(folder, "processes.exe")
+        built = crucio("build", "--mode", mode, "-o", output, str(LIBRARIES / "processes.cru"))
+        if built.returncode != 0:
+            return [built.stderr.strip()]
+        result = subprocess.run([output, output], input="one\r\n\n".encode() + b"x" * 9000 + b"\nlast", capture_output=True,
+                                env={**os.environ, "CRUCIO_TEST": "vä lue"}, timeout=60)
+    expected = '7 [a b][][q"\\][\\\\"x" y\\][hé 😀][*](one)()(' + "x" * 9000 + ")(last)\nnot found\nvä lue\n"
+    printed = result.stdout.decode("utf-8", "replace").replace("\r\n", "\n")
+    if printed != expected or result.returncode != 5 or result.stderr:
+        return [f"exit code {result.returncode}, printed {printed.replace('x' * 9000, '...')!r} {result.stderr!r}"]
+    return []
+
+
 def library(kind, mode):
     """Builds shapes.cru as a library, and a program that uses it from C and C++."""
     system = "Windows" if os.name == "nt" else platform.system()
@@ -205,6 +221,8 @@ def main():
         for number, code, message in traps():
             for mode in MODES[:2]:
                 jobs[f"traps.txt:{number} ({mode}): {code}"] = (trap, code, message, mode)
+        for mode in MODES:
+            jobs[f"processes ({mode})"] = (processes, mode)
         for number, code, message in traps("memory.txt"):
             jobs[f"memory.txt:{number}: {code}"] = (memory, code, message)
         for kind in ("static-library", "shared-library"):

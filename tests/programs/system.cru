@@ -1,0 +1,111 @@
+// Files, folders and time.
+import std.console;
+import std.files;
+import std.texts;
+import std.time;
+
+string nameOf(files.FileError error) {
+    return switch (error) {
+        .NotFound => "NotFound", .NotAllowed => "NotAllowed", .AlreadyExists => "AlreadyExists", .IsFolder => "IsFolder",
+        .NotAFolder => "NotAFolder", .NotEmpty => "NotEmpty", .NoSpace => "NoSpace", .InUse => "InUse",
+        .WrongName => "WrongName", .Other(_) => "Other",
+    };
+}
+
+void createAgain(string path) {
+    val file = files.createNewFile(path) catch (error) { console.printLine("{nameOf(error)}"); return; };
+    file.close();
+}
+
+files.FileError!void useFiles(string folder) {
+    var path = texts.TextBuilder.create();
+    defer path.release();
+    path.append("{folder}/inside/hé 😀.txt");
+    val name = path.text();
+    try files.createFolders(files.folderOf(name));
+    try files.createFolders(files.folderOf(name));
+    try files.writeTextFile(name, "one\ntwo\n");
+    {
+        var file = try files.openForAppending(name);
+        defer file.close();
+        var writer = files.FileWriter.forFile(&var file);
+        for (i in 0..1000) { writer.append("line {i}\n"); }
+        try writer.finish();
+    }
+    val text = try files.readTextFile(name);
+    defer text.release();
+    var count = 0;
+    for (line in texts.splitLines(text.text())) { if (texts.startsWith(line, "line")) { count += 1; } }
+    console.printLine("{count} {text.length()}"); // prints: 1000 8898
+
+    {
+        var file = try files.openForChanging(name);
+        defer file.close();
+        try file.moveTo(4);
+        try file.writeText("TWO");
+        try file.moveTo(2);
+        var buffer = [cast<uint8>(0); 6];
+        val size = try file.readBytes(&var buffer[..]);
+        console.printLine("{size} {texts.textFromBytes(buffer[..5])} {try file.position()} {try file.size()}"); // prints: 6 e
+        try file.writeToDisk(); // prints: TWO 8 8898
+    }
+
+    path.append(".copy");
+    files.copyFile(folder, path.text()) catch (error) { console.printLine("{nameOf(error)}"); }; // prints: IsFolder
+    val copyName = path.text();
+    val original = copyName[..copyName.length - 5];
+    try files.copyFile(original, copyName);
+    files.createFolder(copyName) catch (error) { console.printLine("{nameOf(error)}"); }; // prints: AlreadyExists
+    val inside = files.folderOf(original);
+    val contents = try files.readFolder(inside);
+    defer contents.release();
+    for (entry in contents.entries()) { console.printLine("{entry.name} {entry.kind}"); } // prints: hé 😀.txt File
+    try files.move(copyName, original); // prints: hé 😀.txt.copy File
+    files.deleteEmptyFolder(inside) catch (error) { console.printLine("{nameOf(error)}"); }; // prints: NotEmpty
+    createAgain(original); // prints: AlreadyExists
+    val about = try files.informationAbout(original);
+    val age = time.currentTime() - about.changedAt;
+    console.printLine("{about.size} {about.kind} {age > -5 * time.second && age < time.hour}"); // prints: 8898 File true
+    try files.deleteFile(original);
+    try files.deleteEmptyFolder(inside);
+}
+
+int32 main() {
+    var folder = texts.TextBuilder.create();
+    defer folder.release();
+    folder.append("crucio-test-{time.currentTime()}-{time.steadyTime()}");
+    files.createFolder(folder.text()) catch (_) { return 1; };
+    useFiles(folder.text()) catch (error) { console.printLine("failed: {nameOf(error)}"); };
+    files.deleteEmptyFolder(folder.text()) catch (_) { return 2; };
+    val here = files.currentFolder() catch (_) { return 3; };
+    defer here.release();
+    val missing = files.isFolder(folder.text());
+    console.printLine("{files.isAbsolutePath(here.text())} {files.isFolder(here.text())} {missing}"); // prints: true true false
+    val none = files.readTextFile("no such file") catch (error) { console.printLine("{nameOf(error)}"); return after(); }; // prints: NotFound
+    none.release();
+    return 4;
+}
+
+int32 after() {
+    val path = "a/b.c/d.tar.gz";
+    console.printLine("{files.fileNameOf(path)} {files.folderOf(path)} {files.extensionOf(path)} {files.withoutExtension(path)}"); // prints: d.tar.gz a/b.c gz a/b.c/d.tar
+    val others = ["x", "/x", "a/", ".hidden", ""];
+    for (each in others) { console.print("[{files.folderOf(each)}|{files.fileNameOf(each)}|{files.extensionOf(each)}]"); }
+    console.printLine(""); // prints: [|x|][/|x|][a||][|.hidden|][||]
+
+    val start = time.steadyTime();
+    time.sleepFor(20 * time.millisecond);
+    console.printLine("{time.steadyTime() - start >= 20 * time.millisecond}"); // prints: true
+    var good = 0;
+    for (i in -9000..9000) {
+        val moment = cast<int64>(i) * (10 * time.day + 3601 * time.second);
+        val date = time.DateAndTime.fromTime(moment);
+        if (date.toTime() == moment && date.month > 0 && date.month < 13 && date.day > 0 && date.day < 32) { good += 1; }
+    }
+    val leap = time.DateAndTime { year = 2024, month = 2, day = 30, hour = 25, nanosecond = 120_000_000 };
+    val date = time.DateAndTime.fromTime(leap.toTime());
+    console.printLine("{good} {date} {date:.2} {date.weekday()}"); // prints: 18000 2024-03-02 01:00:00 2024-03-02 01:00:00.12 Saturday
+    val difference = time.differenceToUtcAt(time.currentTime());
+    console.printLine("{difference % (15 * time.minute)} {difference < 15 * time.hour && difference > -15 * time.hour}"); // prints: 0 true
+    return 0;
+}

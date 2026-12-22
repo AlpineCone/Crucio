@@ -1,0 +1,42 @@
+// Started by run.py with its own path first, and starts itself in turn.
+import std.console;
+import std.processes;
+
+string nameOf(processes.ProcessError error) {
+    return switch (error) { .NotFound => "not found", else => "something else" };
+}
+
+int32 run() {
+    val arguments = processes.programArguments();
+    defer arguments.release();
+    val given = arguments.items();
+    if (given.length > 0 && given[0] == "child") {
+        for (argument in given[1..]) { console.print("[{argument}]"); }
+        while (true) {
+            val line = console.readLine() ?? break;
+            defer line.release();
+            console.print("({line.text()})");
+        }
+        console.printLine("");
+        return 7;
+    }
+    val program = given[0];
+    val command = [program, "child", "a b", "", "q\"\\", "\\\\\"x\" y\\", "hé 😀", "*"];
+    val result = processes.runProgramForOutput(command[..]) catch (error) { console.printLine("{nameOf(error)}"); return 1; };
+    defer result.release();
+    console.print("{result.exitCode} {result.output()}");
+    val missing = ["no-such-program-anywhere"];
+    _ = processes.runProgram(missing[..]) catch (error) { console.printLine("{nameOf(error)}"); return after(); };
+    return 1;
+}
+
+int32 after() {
+    val value = processes.environmentVariable("CRUCIO_TEST") ?? return 2;
+    defer value.release();
+    val none = processes.environmentVariable("CRUCIO_TEST_NONE");
+    if (none != null) { none.release(); return 3; }
+    console.printLine("{value.text()}");
+    return 5;
+}
+
+void main() { processes.exitProgram(run()); }

@@ -730,6 +730,7 @@ Names in the standard library are whole words that say what something does.
 | `printLine(text)` | Writes a line to the output of the program |
 | `print(text)` | Writes without starting a new line after it |
 | `printErrorLine(text)` | Writes a line where programs report problems |
+| `readLine()` | The next line of the input as a `TextBuilder`, or `null` at the end |
 
 | In `std.textBuffers` | |
 | --- | --- |
@@ -759,6 +760,59 @@ for (line in texts.splitLines(settings)) {
 }
 ```
 
+`TextList` holds copies of any number of texts. `bytesOf(text)` and `textFromBytes(bytes)` use the same memory as `[]uint8` and as `string`.
+
+### Files and folders
+
+```crucio
+import std.files;
+import std.texts;
+
+files.FileError!usize countLines(string path) {
+    val text = try files.readTextFile(path);
+    defer text.release();
+    var usize count = 0;
+    for (_ in texts.splitLines(text.text())) { count += 1; }
+    return count;
+}
+```
+
+| In `std.files` | |
+| --- | --- |
+| `readTextFile(path)`, `readBinaryFile(path)` | All of a file, as a `TextBuilder` or a `List<uint8>` |
+| `writeTextFile(path, text)`, `writeBinaryFile(path, bytes)` | Create a file, or replace what is in it |
+| `openForReading`, `openForWriting`, `openForAppending`, `openForChanging`, `createNewFile` | A `File` with `readBytes`, `writeBytes`, `writeText`, `position`, `moveTo`, `size`, `writeToDisk` and `close` |
+| `FileWriter.forFile(&var file)` | Collects small pieces of text. `append("{x}")` adds one, and `finish()` at the end tells whether writing worked |
+| `informationAbout(path)`, `exists`, `isFile`, `isFolder` | The `kind`, the `size`, and when it was `changedAt` |
+| `readFolder(path)` | What is in a folder, sorted, with a `name` and `kind` for each of the `entries()` |
+| `createFolder`, `createFolders`, `deleteEmptyFolder`, `deleteFile`, `move`, `copyFile`, `currentFolder` | |
+| `fileNameOf`, `folderOf`, `extensionOf`, `withoutExtension`, `isAbsolutePath`, `appendPath` | Work with paths as text |
+
+- Paths are UTF-8 on every system, `/` separates their parts, and they have less than 4096 bytes.
+- A `FileError` is `.NotFound`, `.NotAllowed`, `.AlreadyExists`, `.IsFolder`, `.NotAFolder`, `.NotEmpty`, `.NoSpace`, `.InUse`, `.WrongName` or `.Other(code)`.
+
+### Time
+
+Times and durations are `int64` numbers of nanoseconds, so `5 * time.second` is five seconds.
+
+| In `std.time` | |
+| --- | --- |
+| `currentTime()` | The time since the start of 1970 |
+| `steadyTime()` | For measuring. It never goes back |
+| `sleepFor(duration)` | Waits |
+| `DateAndTime.fromTime(time)`, `fromTimeHere(time)` | The date in UTC, or where the user is. It has `toTime()` and `weekday()`, and looks like `2026-12-22 23:33:21` in a text |
+| `microsecond`, `millisecond`, `second`, `minute`, `hour`, `day` | |
+
+### Programs
+
+| In `std.processes` | |
+| --- | --- |
+| `programArguments()` | What was written behind the name of the program, as a `TextList` |
+| `environmentVariable(name)` | Its value, or `null` |
+| `exitProgram(code)` | Ends the program without running what `defer` says |
+| `runProgram(command)` | Runs another program and gives its exit code. `command` has its name and its arguments as separate texts, and no shell reads them |
+| `runProgramForOutput(command)` | The same, and keeps what it writes as `output()` |
+
 ### Mathematics
 
 | In `std.mathematics` | |
@@ -779,6 +833,8 @@ All of these also run while compiling. Results of functions such as `sineOf` may
 | In `std.operatingSystem` | |
 | --- | --- |
 | `writeTextToFile(fileNumber, text)` | Writes to an open file, such as `standardOutput` or `standardErrorOutput`. Returns whether that worked |
+| `ZeroEndedText`, `WideText` | A text as the functions of C and of Windows want it |
+| `lastSystemError()` | Why the last call to the system failed |
 
 ### Lists, maps and sets
 
@@ -930,7 +986,7 @@ test "add works" {
 
 ## 17. Programs and projects
 
-A program starts at `main`, which takes no parameters and returns `void`, `int32` or `!void`. If `main` ends with an error, its name is printed and the exit code is 1.
+A program starts at `main`, which takes no parameters (see `programArguments` in [Programs](#programs)) and returns `void`, `int32` or `!void`. If `main` ends with an error, its name is printed and the exit code is 1.
 
 ```crucio
 import std.console;

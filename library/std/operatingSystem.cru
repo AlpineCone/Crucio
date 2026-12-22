@@ -1,17 +1,103 @@
-// What the systems do in different ways.
+// What the systems do in different ways. Most programs need only the modules
+// that are built on this one, such as 'std.files'.
+
+import std.texts;
 
 extern "C"
 {
     isize write(int32 file, *void data, usize size);
     int32 _write(int32 file, *void data, uint32 size);
+
+    *var int32 __errno_location();
+    *var int32 __error();
+    uint32 GetLastError();
+    int32 SetConsoleOutputCP(uint32 codePage);
+    isize GetStdHandle(uint32 number);
+    int32 GetConsoleMode(isize handle, *var uint32 mode);
+    int32 ReadConsoleW(isize handle, *var char16 buffer, uint32 size, *var uint32 doneSize, ?*void control);
+}
+
+// The start of the program stores what the C library gave it here.
+var int32 argumentCount = 0;
+var ?*?*char8 argumentPointers = null;
+
+/// What stands behind the name of the program where it was started, for Linux
+/// and macOS. The first one is the name.
+pub ?string startArgument(usize index)
+{
+    val pointers = argumentPointers;
+    if (pointers == null || index >= cast<usize>(argumentCount))
+    {
+        return null;
+    }
+    val argument = unsafe *offset(pointers, index) ?? return null;
+    return unsafe texts.textFromZeroEnded(argument);
 }
 
 pub int32 standardOutput = 1;
 pub int32 standardErrorOutput = 2;
 
+/// The handle that programs read from, as 'files.fileFromHandle' takes it.
+pub isize standardInputHandle()
+{
+    comptime if (target.operatingSystem == .Windows)
+    {
+        return GetStdHandle(0xFFFF_FFF6);
+    }
+    else
+    {
+        return 0;
+    }
+}
+
+/// Reads what the user types into a console of Windows, which gives UTF-16.
+/// Returns false if the input comes from somewhere else.
+pub bool readFromWindowsConsole(*var texts.TextBuilder line)
+{
+    comptime if (target.operatingSystem == .Windows)
+    {
+        val handle = standardInputHandle();
+        var uint32 mode = 0;
+        if (unsafe GetConsoleMode(handle, &var mode) == 0)
+        {
+            return false;
+        }
+        var [1024]char16 units = ['\0'; 1024];
+        while (true)
+        {
+            var uint32 readSize = 0;
+            if (unsafe ReadConsoleW(handle, &var units[0], 1024, &var readSize, null) == 0 || readSize == 0)
+            {
+                return true;
+            }
+            appendWideText(line, units[..readSize]);
+            if (units[readSize - 1] == '\n')
+            {
+                return true;
+            }
+        }
+    }
+    else
+    {
+        _ = line;
+        return false;
+    }
+}
+
+var bool isConsolePrepared = false;
+
 /// Writes all of the text to a file that is open. Returns false if that fails.
 pub bool writeTextToFile(int32 fileNumber, string text)
 {
+    comptime if (target.operatingSystem == .Windows)
+    {
+        if (!isConsolePrepared)
+        {
+            // Consoles expect the letters of one country otherwise.
+            isConsolePrepared = true;
+            _ = SetConsoleOutputCP(65001);
+        }
+    }
     var remainingText = text;
     while (remainingText.length > 0)
     {
@@ -33,4 +119,212 @@ pub bool writeTextToFile(int32 fileNumber, string text)
         remainingText = remainingText[cast<usize>(writtenSize)..];
     }
     return true;
+}
+
+/// Why the system refused something.
+pub enum SystemError
+{
+    NotFound,
+    NotAllowed,
+    AlreadyExists,
+    IsFolder,
+    NotAFolder,
+    NotEmpty,
+    NoSpace,
+    InUse,
+    WrongName,
+    Other(int32 code), // The number that the system gives this.
+}
+
+/// Why the last call to the system failed. This must be asked right after it.
+pub SystemError lastSystemError()
+{
+    comptime if (target.operatingSystem == .Windows)
+    {
+        val code = GetLastError();
+        return switch (code)
+        {
+            2, 3 => .NotFound,
+            5 => .NotAllowed,
+            80, 183 => .AlreadyExists,
+            267 => .NotAFolder,
+            145 => .NotEmpty,
+            39, 112 => .NoSpace,
+            32, 33 => .InUse,
+            87, 123, 161, 206 => .WrongName,
+            else => .Other(cast<int32>(code)),
+        };
+    }
+    else
+    {
+        return systemErrorFromNumber(lastErrorNumber());
+    }
+}
+
+/// What a value of 'errno' means on Linux or macOS.
+pub SystemError systemErrorFromNumber(int32 code)
+{
+    if (code == (if (target.operatingSystem == .Linux) 39 else 66))
+    {
+        return .NotEmpty;
+    }
+    if (code == (if (target.operatingSystem == .Linux) 36 else 63))
+    {
+        return .WrongName;
+    }
+    return switch (code)
+    {
+        2 => .NotFound,
+        1, 13, 30 => .NotAllowed,
+        17 => .AlreadyExists,
+        21 => .IsFolder,
+        20 => .NotAFolder,
+        28 => .NoSpace,
+        16, 26 => .InUse,
+        else => .Other(code),
+    };
+}
+
+/// 'errno' of C. This is for Linux and macOS.
+pub int32 lastErrorNumber()
+{
+    comptime if (target.operatingSystem == .Linux)
+    {
+        return unsafe *__errno_location();
+    }
+    else if (target.operatingSystem == .MacOs)
+    {
+        return unsafe *__error();
+    }
+    else
+    {
+        return 0;
+    }
+}
+
+/// Sets 'errno' to 0, for the functions of C that report errors only there.
+pub void clearLastError()
+{
+    comptime if (target.operatingSystem == .Linux)
+    {
+        unsafe
+        {
+            *__errno_location() = 0;
+        }
+    }
+    else if (target.operatingSystem == .MacOs)
+    {
+        unsafe
+        {
+            *__error() = 0;
+        }
+    }
+}
+
+/// Whether a signal came in between, so that the call has to be repeated.
+pub bool wasInterrupted()
+{
+    return lastErrorNumber() == 4;
+}
+
+/// A text with a zero at the end, as C wants it.
+pub struct ZeroEndedText
+{
+    pub [4096]char8 letters = ['\0'; 4096];
+
+    /// Fails with 'WrongName' if the text is too long or has a zero in it.
+    pub SystemError!Self fromText(string text)
+    {
+        var result = Self {};
+        if (text.length >= result.letters.length)
+        {
+            fail .WrongName;
+        }
+        for (i, letter in text)
+        {
+            if (letter == '\0')
+            {
+                fail .WrongName;
+            }
+            result.letters[i] = letter;
+        }
+        return result;
+    }
+
+    pub *char8 pointer(*self)
+    {
+        return &self.letters[0];
+    }
+
+    pub string text(*self)
+    {
+        return unsafe texts.textFromZeroEnded(&self.letters[0]);
+    }
+}
+
+/// A text as Windows wants it, in UTF-16 with a zero at the end.
+pub struct WideText
+{
+    pub [4096]char16 units = ['\0'; 4096];
+    usize usedLength = 0;
+
+    /// Fails with 'WrongName' if the text is too long or has a zero in it.
+    pub SystemError!Self fromText(string text)
+    {
+        var result = Self {};
+        for (character in texts.charactersOf(text))
+        {
+            if (character == '\0' || result.usedLength + 2 >= result.units.length)
+            {
+                fail .WrongName;
+            }
+            result.appendCharacter(character);
+        }
+        return result;
+    }
+
+    pub void appendCharacter(*var self, char32 character)
+    {
+        val code = cast<uint32>(character);
+        if (code < 0x10000)
+        {
+            self.units[self.usedLength] = cast<char16>(code);
+            self.usedLength += 1;
+            return;
+        }
+        self.units[self.usedLength] = cast<char16>(0xD800 + (code - 0x10000 >> 10));
+        self.units[self.usedLength + 1] = cast<char16>(0xDC00 + (code & 0x3FF));
+        self.usedLength += 2;
+    }
+
+    pub *char16 pointer(*self)
+    {
+        return &self.units[0];
+    }
+}
+
+/// Adds a text in UTF-16. What is wrong in it becomes U+FFFD.
+pub void appendWideText(*var texts.TextBuilder builder, []char16 units)
+{
+    var usize i = 0;
+    while (i < units.length)
+    {
+        val unit = cast<uint32>(units[i]);
+        i += 1;
+        if (unit < 0xD800 || unit > 0xDFFF)
+        {
+            builder.appendCharacter(cast<char32>(unit));
+            continue;
+        }
+        val next = if (i < units.length) cast<uint32>(units[i]) else 0;
+        if (unit < 0xDC00 && next >= 0xDC00 && next <= 0xDFFF)
+        {
+            i += 1;
+            builder.appendCharacter(cast<char32>(0x10000 + ((unit & 0x3FF) << 10) + (next & 0x3FF)));
+        }
+        else
+        {
+            builder.appendCharacter('\u{FFFD}');
+        }
+    }
 }

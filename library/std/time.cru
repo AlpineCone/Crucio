@@ -1,0 +1,274 @@
+// The clock, waiting, and dates.
+//
+// Times and durations are whole numbers of nanoseconds. They reach from 1677
+// to 2262.
+
+pub int64 microsecond = 1_000;
+pub int64 millisecond = 1_000_000;
+pub int64 second = 1_000_000_000;
+pub int64 minute = 60 * second;
+pub int64 hour = 60 * minute;
+pub int64 day = 24 * hour;
+
+struct SecondsAndNanoseconds
+{
+    int64 seconds = 0;
+    int64 nanoseconds = 0;
+}
+
+extern "C"
+{
+    int32 clock_gettime(int32 clock, *var SecondsAndNanoseconds result);
+    int32 nanosleep(*SecondsAndNanoseconds duration, ?*var SecondsAndNanoseconds remaining);
+    ?*var void localtime_r(*int64 seconds, *var DateFields result);
+
+    void GetSystemTimePreciseAsFileTime(*var int64 result);
+    int32 QueryPerformanceCounter(*var int64 result);
+    int32 QueryPerformanceFrequency(*var int64 result);
+    void Sleep(uint32 milliseconds);
+    int32 _localtime64_s(*var DateFields result, *int64 seconds);
+}
+
+/// The time since the start of 1970, without leap seconds. Somebody may set
+/// the clock, so this can jump. Measure how long something takes with
+/// 'steadyTime'.
+pub int64 currentTime()
+{
+    comptime if (target.operatingSystem == .Windows)
+    {
+        var int64 fileTime = 0;
+        unsafe GetSystemTimePreciseAsFileTime(&var fileTime);
+        return (fileTime - 116_444_736_000_000_000) * 100;
+    }
+    else
+    {
+        return readClock(0);
+    }
+}
+
+/// A time that only goes forward. The number alone means nothing, but the
+/// difference of two is how much time went by.
+pub int64 steadyTime()
+{
+    comptime if (target.operatingSystem == .Windows)
+    {
+        var int64 ticks = 0;
+        var int64 ticksPerSecond = 1;
+        _ = unsafe QueryPerformanceCounter(&var ticks);
+        _ = unsafe QueryPerformanceFrequency(&var ticksPerSecond);
+        return ticks / ticksPerSecond * second + ticks % ticksPerSecond * second / ticksPerSecond;
+    }
+    else
+    {
+        return readClock(if (target.operatingSystem == .Linux) 1 else 6);
+    }
+}
+
+int64 readClock(int32 clock)
+{
+    var now = SecondsAndNanoseconds {};
+    _ = unsafe clock_gettime(clock, &var now);
+    return now.seconds * second + now.nanoseconds;
+}
+
+/// Lets this thread wait for at least this long.
+pub void sleepFor(int64 duration)
+{
+    val end = steadyTime() + duration;
+    while (true)
+    {
+        // The system may stop waiting too early.
+        val remaining = end - steadyTime();
+        if (remaining <= 0)
+        {
+            return;
+        }
+        comptime if (target.operatingSystem == .Windows)
+        {
+            val milliseconds = (remaining + millisecond - 1) / millisecond;
+            Sleep(if (milliseconds > 1_000_000_000) 1_000_000_000 else cast<uint32>(milliseconds));
+        }
+        else
+        {
+            val parts = SecondsAndNanoseconds { seconds = remaining / second, nanoseconds = remaining % second };
+            _ = unsafe nanosleep(&parts, null);
+        }
+    }
+}
+
+// ------------------------------------------------------------ dates
+
+/// A date and a time of day. In a text it looks like "2026-12-22 23:33:21", and
+/// with a precision such as '{date:.3}' there are that many digits after the
+/// seconds.
+pub struct DateAndTime : Formattable
+{
+    pub int32 year;
+    pub int32 month; // From 1 to 12.
+    pub int32 day; // From 1 to 31.
+    pub int32 hour = 0;
+    pub int32 minute = 0;
+    pub int32 second = 0;
+    pub int32 nanosecond = 0;
+
+    /// The date at a time in UTC.
+    pub Self fromTime(int64 time)
+    {
+        var daysSince1970 = time / nanosecondsPerDay;
+        var rest = time % nanosecondsPerDay;
+        if (rest < 0)
+        {
+            rest += nanosecondsPerDay;
+            daysSince1970 -= 1;
+        }
+        // Years start in March here, so that a leap day is the last one. An era
+        // has 400 years, after which everything repeats.
+        val shiftedDays = daysSince1970 + 719_468;
+        val era = shiftedDays / 146_097;
+        val dayOfEra = shiftedDays % 146_097;
+        val yearOfEra = (dayOfEra - dayOfEra / 1460 + dayOfEra / 36_524 - dayOfEra / 146_096) / 365;
+        val dayOfYear = dayOfEra - (365 * yearOfEra + yearOfEra / 4 - yearOfEra / 100);
+        val shiftedMonth = (5 * dayOfYear + 2) / 153;
+        val month = if (shiftedMonth < 10) shiftedMonth + 3 else shiftedMonth - 9;
+        val secondOfDay = cast<int32>(rest / 1_000_000_000);
+        return Self
+        {
+            year = cast<int32>(era * 400 + yearOfEra + (if (month <= 2) 1 else 0)),
+            month = cast<int32>(month),
+            day = cast<int32>(dayOfYear - (153 * shiftedMonth + 2) / 5 + 1),
+            hour = secondOfDay / 3600,
+            minute = secondOfDay / 60 % 60,
+            second = secondOfDay % 60,
+            nanosecond = cast<int32>(rest % 1_000_000_000),
+        };
+    }
+
+    /// The date at a time where the user of this computer is.
+    pub Self fromTimeHere(int64 time)
+    {
+        return Self.fromTime(time + differenceToUtcAt(time));
+    }
+
+    /// The time of this date in UTC. Values outside of their range count on, so
+    /// day 32 of January is February 1.
+    pub int64 toTime(*self)
+    {
+        val monthsSinceYear0 = cast<int64>(self.year) * 12 + self.month - 1;
+        val shiftedMonths = monthsSinceYear0 - 2;
+        val year = shiftedMonths / 12;
+        val shiftedMonth = shiftedMonths % 12;
+        val dayOfYear = (153 * shiftedMonth + 2) / 5 + self.day - 1;
+        val days = year * 365 + year / 4 - year / 100 + year / 400 + dayOfYear - 719_468;
+        val seconds = days * 86_400 + cast<int64>(self.hour) * 3600 + cast<int64>(self.minute) * 60 + self.second;
+        return seconds * 1_000_000_000 + self.nanosecond;
+    }
+
+    pub Weekday weekday(*self)
+    {
+        val midnight = Self { year = self.year, month = self.month, day = self.day };
+        val days = midnight.toTime() / nanosecondsPerDay;
+        // The first day of 1970 was a Thursday.
+        return cast<Weekday>(((days + 3) % 7 + 7) % 7);
+    }
+
+    pub void format(*self, *var TextWriter writer, FormatOptions options)
+    {
+        writeDigits(writer, self.year, 4);
+        writer.writeText("-");
+        writeDigits(writer, self.month, 2);
+        writer.writeText("-");
+        writeDigits(writer, self.day, 2);
+        writer.writeText(" ");
+        writeDigits(writer, self.hour, 2);
+        writer.writeText(":");
+        writeDigits(writer, self.minute, 2);
+        writer.writeText(":");
+        writeDigits(writer, self.second, 2);
+        if (options.precision > 0)
+        {
+            writer.writeText(".");
+            var divisor = 100_000_000;
+            for (_ in 0..options.precision)
+            {
+                writeDigits(writer, if (divisor == 0) 0 else self.nanosecond / divisor % 10, 1);
+                divisor /= 10;
+            }
+        }
+    }
+}
+
+int64 nanosecondsPerDay = 86_400_000_000_000;
+
+pub enum Weekday
+{
+    Monday,
+    Tuesday,
+    Wednesday,
+    Thursday,
+    Friday,
+    Saturday,
+    Sunday,
+}
+
+void writeDigits(*var TextWriter writer, int32 number, int32 digitCount)
+{
+    var limit = 10;
+    for (_ in 1..digitCount)
+    {
+        limit *= 10;
+    }
+    while (limit > 10 && number * 10 < limit)
+    {
+        writer.writeText("0");
+        limit /= 10;
+    }
+    Format text = "{number}";
+    text.writeTo(writer);
+}
+
+/// What the C library calls 'struct tm', which has more fields on some systems.
+struct DateFields
+{
+    int32 second = 0;
+    int32 minute = 0;
+    int32 hour = 0;
+    int32 day = 0;
+    int32 month = 0; // From 0.
+    int32 year = 0; // Since 1900.
+    int32 weekday = 0;
+    int32 dayOfYear = 0;
+    int32 isSummerTime = 0;
+    [4]int64 others = [0; 4];
+}
+
+/// How much later clocks show it here than in UTC. That depends on the time,
+/// because of summer time. It is 0 if the system does not know.
+pub int64 differenceToUtcAt(int64 time)
+{
+    val seconds = (time - ((time % second) + second) % second) / second;
+    var fields = DateFields {};
+    comptime if (target.operatingSystem == .Windows)
+    {
+        if (unsafe _localtime64_s(&var fields, &seconds) != 0)
+        {
+            return 0;
+        }
+    }
+    else
+    {
+        if (unsafe localtime_r(&seconds, &var fields) == null)
+        {
+            return 0;
+        }
+    }
+    val here = DateAndTime
+    {
+        year = fields.year + 1900,
+        month = fields.month + 1,
+        day = fields.day,
+        hour = fields.hour,
+        minute = fields.minute,
+        second = fields.second,
+    };
+    return here.toTime() - seconds * second;
+}

@@ -41,6 +41,7 @@ bool link(const LinkOptions& options, const llvm::Triple& triple, std::string& p
     std::vector<std::string> arguments = {"clang", "-fuse-ld=lld", "-o", options.output};
     if (triple.isWindowsMSVCEnvironment()) {
         arguments.push_back("-llegacy_stdio_definitions"); // See clangCommand().
+        arguments.push_back("-lkernel32");
     } else {
         arguments.push_back("--ld-path=" + self);
     }

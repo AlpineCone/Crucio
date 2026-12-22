@@ -1,0 +1,461 @@
+// This program, and others that it starts.
+
+import std.collections;
+import std.files;
+import std.operatingSystem;
+import std.texts;
+
+pub type ProcessError = operatingSystem.SystemError;
+
+extern "C"
+{
+    void exit(int32 code);
+    void _exit(int32 code);
+    ?*char8 getenv(*char8 name);
+    int32 fork();
+    int32 execvp(*char8 program, *?*char8 arguments);
+    int32 waitpid(int32 process, *var int32 status, int32 options);
+    int32 pipe(*var int32 ends);
+    int32 dup2(int32 file, int32 place);
+    int32 fcntl(int32 file, int32 command, ...);
+    int32 close(int32 file);
+    isize read(int32 file, *var void buffer, usize size);
+    isize write(int32 file, *void data, usize size);
+
+    *char16 GetCommandLineW();
+    uint32 GetEnvironmentVariableW(*char16 name, *var char16 buffer, uint32 size);
+    int32 CreateProcessW(?*char16 program, *var char16 command, ?*void security, ?*void threadSecurity, int32 inheritsHandles, uint32 flags, ?*void environment, ?*char16 folder, *void start, *var void result);
+    uint32 WaitForSingleObject(isize handle, uint32 milliseconds);
+    int32 GetExitCodeProcess(isize handle, *var uint32 code);
+    int32 CreatePipe(*var isize readEnd, *var isize writeEnd, *void security, uint32 size);
+    int32 SetHandleInformation(isize handle, uint32 mask, uint32 flags);
+    isize GetStdHandle(uint32 number);
+    int32 CloseHandle(isize handle);
+}
+
+// ------------------------------------------------------------ this program
+
+/// Ends the program now. Nothing after this runs, not even what 'defer' says.
+/// The code is 0 if all went well.
+pub never exitProgram(int32 code)
+{
+    exit(code);
+    while (true)
+    {
+    }
+}
+
+/// What was written behind the name of the program when it was started. The
+/// list must be released.
+pub texts.TextList programArguments()
+{
+    var arguments = texts.TextList.create();
+    comptime if (target.operatingSystem == .Windows)
+    {
+        val start = unsafe GetCommandLineW();
+        var usize length = 0;
+        while (unsafe *offset(start, length) != '\0')
+        {
+            length += 1;
+        }
+        splitWindowsCommand(unsafe sliceFrom(start, length), &var arguments);
+    }
+    else
+    {
+        var usize index = 1;
+        while (true)
+        {
+            arguments.append(operatingSystem.startArgument(index) ?? break);
+            index += 1;
+        }
+    }
+    return arguments;
+}
+
+/// Windows gives a program one text, and everybody splits it like this.
+void splitWindowsCommand([]char16 command, *var texts.TextList arguments)
+{
+    var usize i = 0;
+    // The name of the program has simpler rules.
+    var isQuoted = false;
+    while (i < command.length && (isQuoted || (command[i] != ' ' && command[i] != '\t')))
+    {
+        if (command[i] == '"')
+        {
+            isQuoted = !isQuoted;
+        }
+        i += 1;
+    }
+    while (true)
+    {
+        while (i < command.length && (command[i] == ' ' || command[i] == '\t'))
+        {
+            i += 1;
+        }
+        if (i == command.length)
+        {
+            return;
+        }
+        var units = collections.List<char16>.create();
+        defer units.release();
+        isQuoted = false;
+        while (i < command.length && (isQuoted || (command[i] != ' ' && command[i] != '\t')))
+        {
+            var backslashCount = 0;
+            while (i < command.length && command[i] == '\\')
+            {
+                backslashCount += 1;
+                i += 1;
+            }
+            // Backslashes mean something else only in front of a quote.
+            val hasQuote = i < command.length && command[i] == '"';
+            for (_ in 0..(if (hasQuote) backslashCount / 2 else backslashCount))
+            {
+                units.append('\\');
+            }
+            if (hasQuote && backslashCount % 2 == 1)
+            {
+                units.append('"');
+                i += 1;
+            }
+            else if (hasQuote)
+            {
+                // Two quotes in quotes are one that belongs to the text.
+                if (isQuoted && i + 1 < command.length && command[i + 1] == '"')
+                {
+                    units.append('"');
+                    i += 1;
+                }
+                else
+                {
+                    isQuoted = !isQuoted;
+                }
+                i += 1;
+            }
+            else if (backslashCount == 0)
+            {
+                units.append(command[i]);
+                i += 1;
+            }
+        }
+        var argument = texts.TextBuilder.create();
+        defer argument.release();
+        operatingSystem.appendWideText(&var argument, units.items());
+        arguments.append(argument.text());
+    }
+}
+
+/// The value of an environment variable, or null if there is none with this
+/// name. The text must be released.
+pub ?texts.TextBuilder environmentVariable(string name)
+{
+    comptime if (target.operatingSystem == .Windows)
+    {
+        val wideName = operatingSystem.WideText.fromText(name) catch (_) { return null; };
+        var units = collections.List<char16>.create();
+        defer units.release();
+        // The largest size that there can be.
+        for (_ in 0..32768)
+        {
+            units.append('\0');
+        }
+        val length = unsafe GetEnvironmentVariableW(wideName.pointer(), &var units.mutableItems()[0], 32768);
+        if (length == 0 && operatingSystem.lastSystemError() == .Other(203))
+        {
+            return null;
+        }
+        var value = texts.TextBuilder.create();
+        operatingSystem.appendWideText(&var value, units.items()[..length]);
+        return value;
+    }
+    else
+    {
+        val zeroEndedName = operatingSystem.ZeroEndedText.fromText(name) catch (_) { return null; };
+        val found = unsafe getenv(zeroEndedName.pointer()) ?? return null;
+        var value = texts.TextBuilder.create();
+        value.writeText(unsafe texts.textFromZeroEnded(found));
+        return value;
+    }
+}
+
+// ------------------------------------------------------------ other programs
+
+/// Runs a program and waits for its end. The first text is its name or path,
+/// and the others are its arguments. No shell reads them, so they can have any
+/// character but zero. Returns the exit code of the program, which is 128 and
+/// the number of the signal if one ended it.
+pub ProcessError!int32 runProgram([]string command)
+{
+    return try runWithOutput(command, null);
+}
+
+/// What a program did.
+pub resource struct ProgramResult
+{
+    pub int32 exitCode;
+    texts.TextBuilder outputText;
+
+    pub string output(*self)
+    {
+        return self.outputText.text();
+    }
+
+    pub void release(self)
+    {
+        self.outputText.release();
+    }
+}
+
+/// The same, but keeps what the program writes to its output. What it reports
+/// as an error still goes where that of this program goes.
+pub ProcessError!ProgramResult runProgramForOutput([]string command)
+{
+    var output = texts.TextBuilder.create();
+    errdefer output.release();
+    val exitCode = try runWithOutput(command, &var output);
+    return ProgramResult { exitCode = exitCode, outputText = output };
+}
+
+ProcessError!int32 runWithOutput([]string command, ?*var texts.TextBuilder output)
+{
+    if (command.length == 0)
+    {
+        fail .WrongName;
+    }
+    comptime if (target.operatingSystem == .Windows)
+    {
+        return try runOnWindows(command, output);
+    }
+    else
+    {
+        return try runWithFork(command, output);
+    }
+}
+
+/// Adds everything that comes until the other end is closed, and closes this one.
+ProcessError!void collectOutput(isize readEnd, *var texts.TextBuilder output)
+{
+    var file = files.fileFromHandle(readEnd);
+    defer file.close();
+    var buffer = [cast<uint8>(0); 4096];
+    while (true)
+    {
+        val readSize = try file.readBytes(&var buffer[..]);
+        if (readSize == 0)
+        {
+            return;
+        }
+        output.writeText(texts.textFromBytes(buffer[..readSize]));
+    }
+}
+
+/// Two ends of a pipe. Programs that this one starts do not get them.
+struct Pipe
+{
+    int32 readEnd;
+    int32 writeEnd;
+
+    ProcessError!Self create()
+    {
+        var ends = [cast<int32>(0); 2];
+        if (unsafe pipe(&var ends[0]) != 0)
+        {
+            fail operatingSystem.lastSystemError();
+        }
+        for (end in ends[..])
+        {
+            _ = unsafe fcntl(end, 2, cast<int32>(1));
+        }
+        return Self { readEnd = ends[0], writeEnd = ends[1] };
+    }
+}
+
+ProcessError!int32 runWithFork([]string command, ?*var texts.TextBuilder output)
+{
+    // After 'fork' only few functions may be called, so everything is made
+    // before.
+    var storage = texts.TextBuilder.create();
+    defer storage.release();
+    var starts = collections.List<usize>.create();
+    defer starts.release();
+    for (argument in command)
+    {
+        if (texts.contains(argument, "\0"))
+        {
+            fail .WrongName;
+        }
+        starts.append(storage.length());
+        storage.writeText(argument);
+        storage.writeText("\0");
+    }
+    var pointers = collections.List<?*char8>.create();
+    defer pointers.release();
+    for (start in starts.items())
+    {
+        unsafe pointers.append(&storage.text()[start]);
+    }
+    pointers.append(null);
+    val program = pointers.items()[0] ?? fail .WrongName;
+
+    // Tells why the program did not start. It is closed when that works.
+    val problems = try Pipe.create();
+    val outputs = Pipe.create() catch (error)
+    {
+        _ = close(problems.readEnd);
+        _ = close(problems.writeEnd);
+        fail error;
+    };
+    val process = fork();
+    if (process == 0)
+    {
+        if (output != null)
+        {
+            _ = dup2(outputs.writeEnd, 1);
+        }
+        unsafe
+        {
+            _ = execvp(program, &pointers.items()[0]);
+            val number = operatingSystem.lastErrorNumber();
+            _ = write(problems.writeEnd, &number, sizeOf<int32>());
+        }
+        _exit(127);
+    }
+    val forkError = operatingSystem.lastSystemError();
+    _ = close(problems.writeEnd);
+    _ = close(outputs.writeEnd);
+    if (process < 0)
+    {
+        _ = close(problems.readEnd);
+        _ = close(outputs.readEnd);
+        fail forkError;
+    }
+
+    var int32 startError = 0;
+    while (unsafe read(problems.readEnd, &var startError, sizeOf<int32>()) < 0 && operatingSystem.wasInterrupted())
+    {
+    }
+    _ = close(problems.readEnd);
+    var ?ProcessError readError = null;
+    if (output != null)
+    {
+        collectOutput(outputs.readEnd, output) catch (error)
+        {
+            readError = error;
+        };
+    }
+    else
+    {
+        _ = close(outputs.readEnd);
+    }
+    var int32 status = 0;
+    while (unsafe waitpid(process, &var status, 0) < 0)
+    {
+        if (!operatingSystem.wasInterrupted())
+        {
+            fail operatingSystem.lastSystemError();
+        }
+    }
+    if (startError != 0)
+    {
+        fail operatingSystem.systemErrorFromNumber(startError);
+    }
+    val error = readError;
+    if (error != null)
+    {
+        fail error;
+    }
+    val signal = status & 0x7F;
+    return if (signal == 0) status >> 8 & 0xFF else 128 + signal;
+}
+
+/// Puts an argument in quotes so that 'splitWindowsCommand' gives it back.
+void appendQuoted(*var texts.TextBuilder command, string argument)
+{
+    if (command.length() > 0)
+    {
+        command.writeText(" ");
+    }
+    command.writeText("\"");
+    var backslashCount = 0;
+    for (letter in argument)
+    {
+        if (letter == '\\')
+        {
+            backslashCount += 1;
+            continue;
+        }
+        // Those in front of a quote count double.
+        for (_ in 0..(if (letter == '"') backslashCount * 2 + 1 else backslashCount))
+        {
+            command.writeText("\\");
+        }
+        backslashCount = 0;
+        val letters = [letter];
+        command.writeText(letters[..]);
+    }
+    for (_ in 0..backslashCount * 2)
+    {
+        command.writeText("\\");
+    }
+    command.writeText("\"");
+}
+
+ProcessError!int32 runOnWindows([]string command, ?*var texts.TextBuilder output)
+{
+    var quoted = texts.TextBuilder.create();
+    defer quoted.release();
+    for (argument in command)
+    {
+        appendQuoted(&var quoted, argument);
+    }
+    var wideCommand = try operatingSystem.WideText.fromText(quoted.text());
+
+    // STARTUPINFOW, with its size first.
+    var start = [cast<uint64>(0); 13];
+    start[0] = 104;
+    var isize readEnd = 0;
+    var isize writeEnd = 0;
+    if (output != null)
+    {
+        // SECURITY_ATTRIBUTES that let the program have the handle.
+        val security = [cast<uint64>(24), 0, 1];
+        if (unsafe CreatePipe(&var readEnd, &var writeEnd, &security, 0) == 0)
+        {
+            fail operatingSystem.lastSystemError();
+        }
+        _ = SetHandleInformation(readEnd, 1, 0);
+        start[7] = cast<uint64>(0x100) << 32; // Uses the three handles.
+        start[10] = truncate<uint64>(cast<int128>(GetStdHandle(0xFFFF_FFF6)));
+        start[11] = truncate<uint64>(cast<int128>(writeEnd));
+        start[12] = truncate<uint64>(cast<int128>(GetStdHandle(0xFFFF_FFF4)));
+    }
+    var result = [cast<isize>(0); 3];
+    val isStarted = unsafe CreateProcessW(null, &var wideCommand.units[0], null, null, if (output != null) 1 else 0, 0, null, null, &start, &var result) != 0;
+    val startError = operatingSystem.lastSystemError();
+    if (output != null)
+    {
+        _ = CloseHandle(writeEnd);
+    }
+    if (!isStarted)
+    {
+        if (output != null)
+        {
+            _ = CloseHandle(readEnd);
+        }
+        fail startError;
+    }
+    val process = result[0];
+    defer { _ = CloseHandle(process); }
+    _ = CloseHandle(result[1]);
+    if (output != null)
+    {
+        try collectOutput(readEnd, output);
+    }
+    _ = WaitForSingleObject(process, 0xFFFF_FFFF);
+    var uint32 exitCode = 0;
+    if (unsafe GetExitCodeProcess(process, &var exitCode) == 0)
+    {
+        fail operatingSystem.lastSystemError();
+    }
+    return truncate<int32>(exitCode);
+}

@@ -1,6 +1,8 @@
 // Text for the user of the program.
 
+import std.files;
 import std.operatingSystem;
+import std.texts;
 
 /// Collects small pieces, because each write to a file takes long.
 struct BufferedOutput : TextWriter
@@ -60,4 +62,70 @@ pub void print(Format text)
 pub void printErrorLine(Format text)
 {
     _ = writeFormatted(operatingSystem.standardErrorOutput, text, "\n");
+}
+
+/// What was read from the input and not used yet.
+struct BufferedInput
+{
+    [4096]uint8 buffer = [0; 4096];
+    usize start = 0;
+    usize end = 0;
+
+    /// Gets more bytes. Returns false at the end of the input.
+    bool fill(*var self)
+    {
+        var file = files.fileFromHandle(operatingSystem.standardInputHandle());
+        self.start = 0;
+        self.end = file.readBytes(&var self.buffer[..]) catch (_) 0;
+        unsafe
+        {
+            _ = file; // Stays open.
+        }
+        return self.end > 0;
+    }
+}
+
+var bufferedInput = BufferedInput {};
+
+/// Reads the next line of the input, without its end. Returns null if there is
+/// no more. The text must be released. Only one thread may do this at a time.
+pub ?texts.TextBuilder readLine()
+{
+    var line = texts.TextBuilder.create();
+    if (operatingSystem.readFromWindowsConsole(&var line))
+    {
+        if (line.length() == 0)
+        {
+            line.release();
+            return null;
+        }
+        line.removeLineEnd();
+        return line;
+    }
+    val input = &var bufferedInput;
+    while (true)
+    {
+        if (input.start == input.end && !input.fill())
+        {
+            if (line.length() == 0)
+            {
+                line.release();
+                return null;
+            }
+            return line;
+        }
+        val waiting = texts.textFromBytes(input.buffer[input.start..input.end]);
+        val position = texts.positionOf(waiting, "\n");
+        if (position != null)
+        {
+            line.writeText(waiting[..position]);
+            input.start += position + 1;
+            // This also takes away the "\r" that some systems put in front.
+            line.writeText("\n");
+            line.removeLineEnd();
+            return line;
+        }
+        line.writeText(waiting);
+        input.start = input.end;
+    }
 }

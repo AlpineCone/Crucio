@@ -370,6 +370,38 @@ usize lengthOfFirstCharacter(string text)
     return length;
 }
 
+// ------------------------------------------------------------ bytes
+
+/// The bytes of a text.
+pub []uint8 bytesOf(string text)
+{
+    return unsafe sliceFrom(bitCast<*uint8>(text.pointer), text.length);
+}
+
+/// Uses bytes as a text. 'isUtf8' tells whether they are one.
+pub string textFromBytes([]uint8 bytes)
+{
+    return unsafe sliceFrom(bitCast<*char8>(bytes.pointer), bytes.length);
+}
+
+/// A text from C, which ends in front of the first zero.
+pub unsafe string textFromZeroEnded(*char8 start)
+{
+    var usize length = 0;
+    while (unsafe *offset(start, length) != '\0')
+    {
+        length += 1;
+    }
+    return unsafe sliceFrom(start, length);
+}
+
+/// Releases what 'TextBuilder.takeText' returned, if that builder used the
+/// default allocator.
+pub unsafe void releaseText([]var char8 text)
+{
+    unsafe memory.releaseItems(memory.defaultAllocator(), text);
+}
+
 // ------------------------------------------------------------ reading numbers
 
 pub enum NumberError
@@ -849,6 +881,19 @@ pub resource struct TextBuilder : TextWriter
         }
     }
 
+    /// Takes away "\n" or "\r\n" at the end, if one is there.
+    pub void removeLineEnd(*var self)
+    {
+        if (endsWith(self.text(), "\n"))
+        {
+            _ = self.letters.removeLast();
+            if (endsWith(self.text(), "\r"))
+            {
+                _ = self.letters.removeLast();
+            }
+        }
+    }
+
     /// What was put together so far. It must not be used after more was added.
     pub string text(*self)
     {
@@ -874,5 +919,49 @@ pub resource struct TextBuilder : TextWriter
     pub void release(self)
     {
         self.letters.release();
+    }
+}
+
+/// Copies of any number of texts. It must be released.
+pub resource struct TextList
+{
+    collections.List<string> copies;
+
+    pub Self create()
+    {
+        return Self { copies = collections.List<string>.create() };
+    }
+
+    /// Adds a copy of the text.
+    pub void append(*var self, string text)
+    {
+        unsafe
+        {
+            val copy = memory.allocateItems<char8>(memory.defaultAllocator(), text.length);
+            for (i, letter in text)
+            {
+                copy[i] = letter;
+            }
+            self.copies.append(copy);
+        }
+    }
+
+    pub []string items(*self)
+    {
+        return self.copies.items();
+    }
+
+    pub usize count(*self)
+    {
+        return self.copies.count();
+    }
+
+    pub void release(self)
+    {
+        for (copy in self.copies.items())
+        {
+            unsafe releaseText(sliceFrom(bitCast<*var char8>(copy.pointer), copy.length));
+        }
+        self.copies.release();
     }
 }

@@ -1,0 +1,972 @@
+// Files and folders.
+//
+// Paths are UTF-8, and '/' separates their parts on every system. Windows
+// takes '\' as well. A path has less than 4096 bytes.
+
+import std.collections;
+import std.operatingSystem;
+import std.texts;
+
+pub type FileError = operatingSystem.SystemError;
+
+extern "C"
+{
+    int32 open(*char8 path, int32 flags, ...);
+    int32 close(int32 file);
+    isize read(int32 file, *var void buffer, usize size);
+    isize write(int32 file, *void data, usize size);
+    int64 lseek(int32 file, int64 distance, int32 origin);
+    int32 fsync(int32 file);
+    int32 unlink(*char8 path);
+    int32 rename(*char8 oldPath, *char8 newPath);
+    int32 mkdir(*char8 path, uint32 permissions);
+    int32 rmdir(*char8 path);
+    ?*var char8 getcwd(*var char8 buffer, usize size);
+    ?*var void opendir(*char8 path);
+    ?*var void readdir(*var void folder);
+    int32 closedir(*var void folder);
+    int32 statx(int32 folder, *char8 path, int32 flags, uint32 mask, *var void result);
+    int32 stat(*char8 path, *var void result);
+    int32 stat64(*char8 path, *var void result);
+
+    isize CreateFileW(*char16 path, uint32 access, uint32 sharing, ?*void security, uint32 creation, uint32 flags, isize template);
+    int32 CloseHandle(isize handle);
+    int32 ReadFile(isize handle, *var void buffer, uint32 size, *var uint32 doneSize, ?*void overlapped);
+    int32 WriteFile(isize handle, *void data, uint32 size, *var uint32 doneSize, ?*void overlapped);
+    int32 SetFilePointerEx(isize handle, int64 distance, *var int64 position, uint32 origin);
+    int32 FlushFileBuffers(isize handle);
+    int32 DeleteFileW(*char16 path);
+    int32 MoveFileExW(*char16 oldPath, *char16 newPath, uint32 flags);
+    int32 CreateDirectoryW(*char16 path, ?*void security);
+    int32 RemoveDirectoryW(*char16 path);
+    uint32 GetCurrentDirectoryW(uint32 size, *var char16 buffer);
+    int32 GetFileAttributesExW(*char16 path, int32 level, *var void result);
+    isize FindFirstFileW(*char16 pattern, *var void result);
+    int32 FindNextFileW(isize handle, *var void result);
+    int32 FindClose(isize handle);
+    uint32 GetLastError();
+}
+
+// ------------------------------------------------------------ open files
+
+enum OpenMode
+{
+    Reading,
+    Writing,
+    Appending,
+    CreatingNew,
+    Changing,
+}
+
+/// Opens a file that exists.
+pub FileError!File openForReading(string path)
+{
+    return try openFile(path, .Reading);
+}
+
+/// Creates a file, or empties the one that is there.
+pub FileError!File openForWriting(string path)
+{
+    return try openFile(path, .Writing);
+}
+
+/// Creates a file, or adds to the end of the one that is there.
+pub FileError!File openForAppending(string path)
+{
+    return try openFile(path, .Appending);
+}
+
+/// Creates a file, and fails with 'AlreadyExists' if there is one.
+pub FileError!File createNewFile(string path)
+{
+    return try openFile(path, .CreatingNew);
+}
+
+/// Opens a file that exists, for reading and writing.
+pub FileError!File openForChanging(string path)
+{
+    return try openFile(path, .Changing);
+}
+
+FileError!File openFile(string path, OpenMode mode)
+{
+    comptime if (target.operatingSystem == .Windows)
+    {
+        val widePath = try operatingSystem.WideText.fromText(path);
+        uint32 readAccess = 0x8000_0000;
+        uint32 writeAccess = 0x4000_0000;
+        uint32 appendAccess = 4;
+        val access = switch (mode)
+        {
+            .Reading => readAccess,
+            .Writing, .CreatingNew => writeAccess,
+            .Appending => appendAccess,
+            .Changing => readAccess | writeAccess,
+        };
+        uint32 creation = switch (mode)
+        {
+            .CreatingNew => 1,
+            .Writing => 2,
+            .Reading, .Changing => 3,
+            .Appending => 4,
+        };
+        // Others may read, write and delete it, as on the other systems.
+        val handle = unsafe CreateFileW(widePath.pointer(), access, 7, null, creation, 0x80, 0);
+        if (handle == -1)
+        {
+            val error = operatingSystem.lastSystemError();
+            if (error == .NotAllowed && isFolder(path))
+            {
+                fail .IsFolder;
+            }
+            fail error;
+        }
+        return File { handle = handle };
+    }
+    else
+    {
+        val zeroEndedPath = try operatingSystem.ZeroEndedText.fromText(path);
+        val isLinux = target.operatingSystem == .Linux;
+        val create = if (isLinux) 0x40 else 0x200;
+        val onlyNew = if (isLinux) 0x80 else 0x800;
+        val empty = if (isLinux) 0x200 else 0x400;
+        val append = if (isLinux) 0x400 else 0x8;
+        // Programs that this one starts do not get the file.
+        val closeWhenStarting = if (isLinux) 0x80000 else 0x100_0000;
+        val flags = switch (mode)
+        {
+            .Reading => 0,
+            .Writing => 1 | create | empty,
+            .Appending => 1 | create | append,
+            .CreatingNew => 1 | create | onlyNew,
+            .Changing => 2,
+        };
+        uint32 permissions = 0x1B6; // Reading and writing for everybody, less what the user forbids.
+        while (true)
+        {
+            val number = unsafe open(zeroEndedPath.pointer(), flags | closeWhenStarting, permissions);
+            if (number >= 0)
+            {
+                val file = File { handle = number };
+                if (mode == .Reading && isFolder(path))
+                {
+                    file.close();
+                    fail .IsFolder;
+                }
+                return file;
+            }
+            if (!operatingSystem.wasInterrupted())
+            {
+                fail operatingSystem.lastSystemError();
+            }
+        }
+    }
+}
+
+/// Uses a file that something else opened: a descriptor on Linux and macOS, and
+/// a handle on Windows.
+pub File fileFromHandle(isize handle)
+{
+    return File { handle = handle };
+}
+
+/// A file that is open. It must be closed.
+pub resource struct File
+{
+    isize handle;
+
+    /// Fills the buffer from the start with what comes next. Returns how many
+    /// bytes that were, which is 0 at the end of the file and may be fewer
+    /// than there is room for.
+    pub FileError!usize readBytes(*var self, []var uint8 buffer)
+    {
+        if (buffer.length == 0)
+        {
+            return 0;
+        }
+        val wantedSize = if (buffer.length > largestChunk) largestChunk else buffer.length;
+        comptime if (target.operatingSystem == .Windows)
+        {
+            var uint32 readSize = 0;
+            if (unsafe ReadFile(self.handle, buffer.pointer, cast<uint32>(wantedSize), &var readSize, null) == 0)
+            {
+                // The other end of a pipe was closed.
+                if (GetLastError() == 109)
+                {
+                    return 0;
+                }
+                fail operatingSystem.lastSystemError();
+            }
+            return readSize;
+        }
+        else
+        {
+            while (true)
+            {
+                val readSize = unsafe read(cast<int32>(self.handle), buffer.pointer, wantedSize);
+                if (readSize >= 0)
+                {
+                    return cast<usize>(readSize);
+                }
+                if (!operatingSystem.wasInterrupted())
+                {
+                    fail operatingSystem.lastSystemError();
+                }
+            }
+        }
+    }
+
+    /// Writes all of the bytes.
+    pub FileError!void writeBytes(*var self, []uint8 bytes)
+    {
+        var remainingBytes = bytes;
+        while (remainingBytes.length > 0)
+        {
+            val writtenSize = try self.writeSome(remainingBytes);
+            remainingBytes = remainingBytes[writtenSize..];
+        }
+    }
+
+    /// Writes all of the text.
+    pub FileError!void writeText(*var self, string text)
+    {
+        try self.writeBytes(texts.bytesOf(text));
+    }
+
+    FileError!usize writeSome(*var self, []uint8 bytes)
+    {
+        val wantedSize = if (bytes.length > largestChunk) largestChunk else bytes.length;
+        comptime if (target.operatingSystem == .Windows)
+        {
+            var uint32 writtenSize = 0;
+            if (unsafe WriteFile(self.handle, bytes.pointer, cast<uint32>(wantedSize), &var writtenSize, null) == 0)
+            {
+                fail operatingSystem.lastSystemError();
+            }
+            return writtenSize;
+        }
+        else
+        {
+            val writtenSize = unsafe write(cast<int32>(self.handle), bytes.pointer, wantedSize);
+            if (writtenSize >= 0)
+            {
+                return cast<usize>(writtenSize);
+            }
+            if (operatingSystem.wasInterrupted())
+            {
+                return 0;
+            }
+            fail operatingSystem.lastSystemError();
+        }
+    }
+
+    /// Where the next byte is read or written.
+    pub FileError!uint64 position(*var self)
+    {
+        return try self.move(0, .Here);
+    }
+
+    pub FileError!void moveTo(*var self, uint64 newPosition)
+    {
+        if (newPosition > 0x7FFF_FFFF_FFFF_FFFF)
+        {
+            fail .WrongName;
+        }
+        _ = try self.move(cast<int64>(newPosition), .Start);
+    }
+
+    /// How many bytes the file has.
+    pub FileError!uint64 size(*var self)
+    {
+        val oldPosition = try self.position();
+        val end = try self.move(0, .End);
+        try self.moveTo(oldPosition);
+        return end;
+    }
+
+    FileError!uint64 move(*var self, int64 distance, Origin origin)
+    {
+        comptime if (target.operatingSystem == .Windows)
+        {
+            var int64 newPosition = 0;
+            if (unsafe SetFilePointerEx(self.handle, distance, &var newPosition, cast<uint32>(origin)) == 0)
+            {
+                fail operatingSystem.lastSystemError();
+            }
+            return cast<uint64>(newPosition);
+        }
+        else
+        {
+            val newPosition = lseek(cast<int32>(self.handle), distance, cast<int32>(origin));
+            if (newPosition < 0)
+            {
+                fail operatingSystem.lastSystemError();
+            }
+            return cast<uint64>(newPosition);
+        }
+    }
+
+    /// Waits until everything that was written is on the disk. Without this it
+    /// can be lost when the power fails, and not when the program ends.
+    pub FileError!void writeToDisk(*var self)
+    {
+        comptime if (target.operatingSystem == .Windows)
+        {
+            if (FlushFileBuffers(self.handle) == 0)
+            {
+                fail operatingSystem.lastSystemError();
+            }
+        }
+        else
+        {
+            if (fsync(cast<int32>(self.handle)) != 0)
+            {
+                fail operatingSystem.lastSystemError();
+            }
+        }
+    }
+
+    pub void close(self)
+    {
+        comptime if (target.operatingSystem == .Windows)
+        {
+            _ = CloseHandle(self.handle);
+        }
+        else
+        {
+            _ = close(cast<int32>(self.handle));
+        }
+    }
+}
+
+enum Origin
+{
+    Start,
+    Here,
+    End,
+}
+
+/// No system reads or writes more than this at once.
+usize largestChunk = 1 << 30;
+
+/// Writes many small texts to a file, and collects them so that this is fast.
+/// 'finish' has to be called at the end, and tells whether something failed.
+pub struct FileWriter : TextWriter
+{
+    *var File file;
+    [4096]char8 buffer = ['\0'; 4096];
+    usize usedLength = 0;
+    ?FileError firstError = null;
+
+    pub Self forFile(*var File file)
+    {
+        return Self { file = file };
+    }
+
+    /// Adds a text, which can have values in braces.
+    pub void append(*var self, Format text)
+    {
+        text.writeTo(self);
+    }
+
+    pub void writeText(*var self, string text)
+    {
+        if (text.length > self.buffer.length - self.usedLength)
+        {
+            self.writeBuffer();
+        }
+        if (text.length > self.buffer.length)
+        {
+            self.writeDirectly(text);
+            return;
+        }
+        for (letter in text)
+        {
+            self.buffer[self.usedLength] = letter;
+            self.usedLength += 1;
+        }
+    }
+
+    void writeBuffer(*var self)
+    {
+        self.writeDirectly(self.buffer[..self.usedLength]);
+        self.usedLength = 0;
+    }
+
+    void writeDirectly(*var self, string text)
+    {
+        if (self.firstError == null)
+        {
+            self.file.writeText(text) catch (error)
+            {
+                self.firstError = error;
+            };
+        }
+    }
+
+    pub FileError!void finish(*var self)
+    {
+        self.writeBuffer();
+        val error = self.firstError;
+        if (error != null)
+        {
+            fail error;
+        }
+    }
+}
+
+// ------------------------------------------------------------ whole files
+
+/// All bytes of a file. The list must be released.
+pub FileError!collections.List<uint8> readBinaryFile(string path)
+{
+    var file = try openForReading(path);
+    defer file.close();
+    var bytes = collections.List<uint8>.create();
+    errdefer bytes.release();
+    // The size is only a hint, because some files do not know theirs.
+    val size = file.size() catch (_) 0;
+    if (size < 1 << 40)
+    {
+        bytes.makeRoomFor(cast<usize>(size) + 1);
+    }
+    var buffer = [cast<uint8>(0); 16384];
+    while (true)
+    {
+        val readSize = try file.readBytes(&var buffer[..]);
+        if (readSize == 0)
+        {
+            return bytes;
+        }
+        bytes.appendAll(buffer[..readSize]);
+    }
+}
+
+/// All of the text in a file. It must be released.
+pub FileError!texts.TextBuilder readTextFile(string path)
+{
+    var file = try openForReading(path);
+    defer file.close();
+    var text = texts.TextBuilder.create();
+    errdefer text.release();
+    var buffer = [cast<uint8>(0); 16384];
+    while (true)
+    {
+        val readSize = try file.readBytes(&var buffer[..]);
+        if (readSize == 0)
+        {
+            return text;
+        }
+        text.writeText(texts.textFromBytes(buffer[..readSize]));
+    }
+}
+
+/// Creates a file with this in it, or replaces what is in the one that is there.
+pub FileError!void writeBinaryFile(string path, []uint8 bytes)
+{
+    var file = try openForWriting(path);
+    defer file.close();
+    try file.writeBytes(bytes);
+}
+
+/// The same for a text.
+pub FileError!void writeTextFile(string path, string text)
+{
+    try writeBinaryFile(path, texts.bytesOf(text));
+}
+
+// ------------------------------------------------------------ what is there
+
+pub enum FileKind
+{
+    File,
+    Folder,
+    Other,
+}
+
+pub struct FileInformation
+{
+    pub FileKind kind;
+    pub uint64 size; // In bytes.
+    pub int64 changedAt; // Nanoseconds since the start of 1970, as in 'std.time'.
+}
+
+/// What the system knows about a file or folder. This follows links.
+pub FileError!FileInformation informationAbout(string path)
+{
+    var fields = SystemBuffer {};
+    comptime if (target.operatingSystem == .Windows)
+    {
+        val widePath = try operatingSystem.WideText.fromText(path);
+        if (unsafe GetFileAttributesExW(widePath.pointer(), 0, &var fields.words) == 0)
+        {
+            fail operatingSystem.lastSystemError();
+        }
+        val changedAt = cast<int64>(fields.numberAt(20, 4) | fields.numberAt(24, 4) << 32);
+        return FileInformation
+        {
+            kind = if (fields.numberAt(0, 4) & 0x10 != 0) .Folder else .File,
+            size = fields.numberAt(28, 4) << 32 | fields.numberAt(32, 4),
+            changedAt = nanosecondsFromFileTime(changedAt),
+        };
+    }
+    else
+    {
+        val zeroEndedPath = try operatingSystem.ZeroEndedText.fromText(path);
+        val isLinux = target.operatingSystem == .Linux;
+        var int32 result = 0;
+        comptime if (target.operatingSystem == .Linux)
+        {
+            result = unsafe statx(-100, zeroEndedPath.pointer(), 0, 0x7FF, &var fields.words);
+        }
+        else if (target.architecture == .X64)
+        {
+            result = unsafe stat64(zeroEndedPath.pointer(), &var fields.words);
+        }
+        else
+        {
+            result = unsafe stat(zeroEndedPath.pointer(), &var fields.words);
+        }
+        if (result != 0)
+        {
+            fail operatingSystem.lastSystemError();
+        }
+        val kindBits = fields.numberAt(if (isLinux) 28 else 4, 2) & 0xF000;
+        val seconds = cast<int64>(fields.numberAt(if (isLinux) 112 else 48, 8));
+        val nanoseconds = cast<int64>(fields.numberAt(if (isLinux) 120 else 56, 4));
+        return FileInformation
+        {
+            kind = if (kindBits == 0x4000) .Folder else if (kindBits == 0x8000) .File else .Other,
+            size = fields.numberAt(if (isLinux) 40 else 96, 8),
+            changedAt = seconds *% 1_000_000_000 +% nanoseconds,
+        };
+    }
+}
+
+/// Windows counts steps of 100 nanoseconds since 1601.
+int64 nanosecondsFromFileTime(int64 fileTime)
+{
+    return (fileTime -% 116_444_736_000_000_000) *% 100;
+}
+
+/// Whether there is a file or folder with this path.
+pub bool exists(string path)
+{
+    _ = informationAbout(path) catch (_) { return false; };
+    return true;
+}
+
+pub bool isFile(string path)
+{
+    val information = informationAbout(path) catch (_) { return false; };
+    return information.kind == .File;
+}
+
+pub bool isFolder(string path)
+{
+    val information = informationAbout(path) catch (_) { return false; };
+    return information.kind == .Folder;
+}
+
+/// Memory for a structure of the system, which is read by the positions of
+/// its fields.
+struct SystemBuffer
+{
+    [80]uint64 words = [0; 80];
+
+    /// The number with 'size' bytes that starts at a position. All systems here
+    /// store the lowest byte first.
+    uint64 numberAt(*self, usize position, uint32 size)
+    {
+        val shifted = self.words[position / 8] >> cast<uint32>(position % 8 * 8);
+        return if (size == 8) shifted else shifted & ((cast<uint64>(1) << size * 8) - 1);
+    }
+}
+
+// ------------------------------------------------------------ changing folders
+
+/// Deletes a file. There is no way back.
+pub FileError!void deleteFile(string path)
+{
+    comptime if (target.operatingSystem == .Windows)
+    {
+        val widePath = try operatingSystem.WideText.fromText(path);
+        if (unsafe DeleteFileW(widePath.pointer()) == 0)
+        {
+            fail operatingSystem.lastSystemError();
+        }
+    }
+    else
+    {
+        val zeroEndedPath = try operatingSystem.ZeroEndedText.fromText(path);
+        if (unsafe unlink(zeroEndedPath.pointer()) != 0)
+        {
+            fail operatingSystem.lastSystemError();
+        }
+    }
+}
+
+/// Gives a file or folder another path on the same disk. A file that has the
+/// new path already is replaced.
+pub FileError!void move(string oldPath, string newPath)
+{
+    comptime if (target.operatingSystem == .Windows)
+    {
+        val wideOldPath = try operatingSystem.WideText.fromText(oldPath);
+        val wideNewPath = try operatingSystem.WideText.fromText(newPath);
+        if (unsafe MoveFileExW(wideOldPath.pointer(), wideNewPath.pointer(), 1) == 0)
+        {
+            fail operatingSystem.lastSystemError();
+        }
+    }
+    else
+    {
+        val zeroEndedOldPath = try operatingSystem.ZeroEndedText.fromText(oldPath);
+        val zeroEndedNewPath = try operatingSystem.ZeroEndedText.fromText(newPath);
+        if (unsafe rename(zeroEndedOldPath.pointer(), zeroEndedNewPath.pointer()) != 0)
+        {
+            fail operatingSystem.lastSystemError();
+        }
+    }
+}
+
+/// Copies the bytes of a file, and replaces the one that is there.
+pub FileError!void copyFile(string sourcePath, string targetPath)
+{
+    var source = try openForReading(sourcePath);
+    defer source.close();
+    var copy = try openForWriting(targetPath);
+    defer copy.close();
+    var buffer = [cast<uint8>(0); 16384];
+    while (true)
+    {
+        val readSize = try source.readBytes(&var buffer[..]);
+        if (readSize == 0)
+        {
+            return;
+        }
+        try copy.writeBytes(buffer[..readSize]);
+    }
+}
+
+/// Creates a folder in one that exists.
+pub FileError!void createFolder(string path)
+{
+    comptime if (target.operatingSystem == .Windows)
+    {
+        val widePath = try operatingSystem.WideText.fromText(path);
+        if (unsafe CreateDirectoryW(widePath.pointer(), null) == 0)
+        {
+            fail operatingSystem.lastSystemError();
+        }
+    }
+    else
+    {
+        val zeroEndedPath = try operatingSystem.ZeroEndedText.fromText(path);
+        if (unsafe mkdir(zeroEndedPath.pointer(), 0x1FF) != 0)
+        {
+            fail operatingSystem.lastSystemError();
+        }
+    }
+}
+
+/// Creates a folder and all around it that are missing. It is no error if
+/// the folder is there already.
+pub FileError!void createFolders(string path)
+{
+    if (path.length == 0 || isFolder(path))
+    {
+        return;
+    }
+    val outside = folderOf(path);
+    if (outside.length < path.length)
+    {
+        try createFolders(outside);
+    }
+    createFolder(path) catch (error)
+    {
+        // Another program may have been faster.
+        if (!isFolder(path))
+        {
+            fail error;
+        }
+    };
+}
+
+/// Deletes a folder that has nothing in it.
+pub FileError!void deleteEmptyFolder(string path)
+{
+    comptime if (target.operatingSystem == .Windows)
+    {
+        val widePath = try operatingSystem.WideText.fromText(path);
+        if (unsafe RemoveDirectoryW(widePath.pointer()) == 0)
+        {
+            fail operatingSystem.lastSystemError();
+        }
+    }
+    else
+    {
+        val zeroEndedPath = try operatingSystem.ZeroEndedText.fromText(path);
+        if (unsafe rmdir(zeroEndedPath.pointer()) != 0)
+        {
+            fail operatingSystem.lastSystemError();
+        }
+    }
+}
+
+/// The folder that paths start from if they do not say otherwise. The text
+/// must be released.
+pub FileError!texts.TextBuilder currentFolder()
+{
+    comptime if (target.operatingSystem == .Windows)
+    {
+        var widePath = operatingSystem.WideText {};
+        val length = unsafe GetCurrentDirectoryW(4096, &var widePath.units[0]);
+        if (length == 0 || length >= 4096)
+        {
+            fail operatingSystem.lastSystemError();
+        }
+        var path = texts.TextBuilder.create();
+        operatingSystem.appendWideText(&var path, widePath.units[..length]);
+        return path;
+    }
+    else
+    {
+        var zeroEndedPath = operatingSystem.ZeroEndedText {};
+        if (unsafe getcwd(&var zeroEndedPath.letters[0], 4096) == null)
+        {
+            fail operatingSystem.lastSystemError();
+        }
+        var path = texts.TextBuilder.create();
+        path.writeText(zeroEndedPath.text());
+        return path;
+    }
+}
+
+// ------------------------------------------------------------ what is in a folder
+
+pub struct FolderEntry
+{
+    @escapes pub string name; // Without the path of the folder.
+    pub FileKind kind;
+}
+
+/// What is in a folder, sorted by name. It must be released.
+pub resource struct FolderContents
+{
+    collections.List<FolderEntry> entryList;
+    @escapes []var char8 names;
+
+    pub []FolderEntry entries(*self)
+    {
+        return self.entryList.items();
+    }
+
+    pub void release(self)
+    {
+        self.entryList.release();
+        unsafe texts.releaseText(self.names);
+    }
+}
+
+/// Reads what is in a folder, without what is in the folders there.
+pub FileError!FolderContents readFolder(string path)
+{
+    var names = texts.TextBuilder.create();
+    errdefer names.release();
+    var ends = collections.List<NameEnd>.create();
+    defer ends.release();
+    try collectNames(path, &var names, &var ends);
+
+    var entries = collections.List<FolderEntry>.create();
+    val allNames = names.takeText();
+    var usize start = 0;
+    for (end in ends.items())
+    {
+        entries.append(FolderEntry { name = allNames[start..end.position], kind = end.kind });
+        start = end.position;
+    }
+    collections.sortItemsBy(entries.mutableItems(), bool(*FolderEntry first, *FolderEntry second)
+    {
+        return texts.comesBefore(first.name, second.name);
+    });
+    return FolderContents { entryList = entries, names = allNames };
+}
+
+/// The names of a folder stand in one text. This is where one ends.
+struct NameEnd
+{
+    usize position;
+    FileKind kind;
+}
+
+FileError!void collectNames(string path, *var texts.TextBuilder names, *var collections.List<NameEnd> ends)
+{
+    comptime if (target.operatingSystem == .Windows)
+    {
+        var pattern = texts.TextBuilder.create();
+        defer pattern.release();
+        pattern.writeText(if (path.length == 0) "." else path);
+        appendPath(&var pattern, "*");
+        val widePattern = try operatingSystem.WideText.fromText(pattern.text());
+        var fields = SystemBuffer {};
+        val handle = unsafe FindFirstFileW(widePattern.pointer(), &var fields.words);
+        if (handle == -1)
+        {
+            fail operatingSystem.lastSystemError();
+        }
+        defer { _ = FindClose(handle); }
+        while (true)
+        {
+            var [260]char16 units = ['\0'; 260];
+            var usize length = 0;
+            while (length < 260 && fields.numberAt(44 + 2 * length, 2) != 0)
+            {
+                units[length] = cast<char16>(fields.numberAt(44 + 2 * length, 2));
+                length += 1;
+            }
+            val isDots = length > 0 && length < 3 && units[0] == '.' && (length == 1 || units[1] == '.');
+            if (!isDots)
+            {
+                operatingSystem.appendWideText(names, units[..length]);
+                val isFolderEntry = fields.numberAt(0, 4) & 0x10 != 0;
+                ends.append(NameEnd { position = names.length(), kind = if (isFolderEntry) .Folder else .File });
+            }
+            if (unsafe FindNextFileW(handle, &var fields.words) == 0)
+            {
+                if (GetLastError() == 18)
+                {
+                    return;
+                }
+                fail operatingSystem.lastSystemError();
+            }
+        }
+    }
+    else
+    {
+        val zeroEndedPath = try operatingSystem.ZeroEndedText.fromText(if (path.length == 0) "." else path);
+        val folder = unsafe opendir(zeroEndedPath.pointer());
+        if (folder == null)
+        {
+            fail operatingSystem.lastSystemError();
+        }
+        defer { _ = unsafe closedir(folder); }
+        usize kindPosition = if (target.operatingSystem == .Linux) 18 else if (target.architecture == .X64) 6 else 20;
+        usize namePosition = if (target.operatingSystem == .Linux) 19 else if (target.architecture == .X64) 8 else 21;
+        while (true)
+        {
+            // An error looks like the end, apart from the error number.
+            operatingSystem.clearLastError();
+            val entry = unsafe readdir(folder);
+            if (entry == null)
+            {
+                if (operatingSystem.lastErrorNumber() != 0)
+                {
+                    fail operatingSystem.lastSystemError();
+                }
+                return;
+            }
+            val name = unsafe texts.textFromZeroEnded(bitCast<*char8>(offset(bitCast<*uint8>(entry), namePosition)));
+            if (name == "." || name == "..")
+            {
+                continue;
+            }
+            val kindNumber = unsafe *offset(bitCast<*uint8>(entry), kindPosition);
+            var kind = FileKind.Other;
+            if (kindNumber == 4)
+            {
+                kind = .Folder;
+            }
+            else if (kindNumber == 8)
+            {
+                kind = .File;
+            }
+            else if (kindNumber == 0 || kindNumber == 10)
+            {
+                // The system does not know it yet, or it is a link.
+                var fullPath = texts.TextBuilder.create();
+                defer fullPath.release();
+                fullPath.writeText(path);
+                appendPath(&var fullPath, name);
+                val information = informationAbout(fullPath.text()) catch (_) FileInformation { kind = .Other, size = 0, changedAt = 0 };
+                kind = information.kind;
+            }
+            names.writeText(name);
+            ends.append(NameEnd { position = names.length(), kind = kind });
+        }
+    }
+}
+
+// ------------------------------------------------------------ parts of paths
+
+bool isSeparator(char8 letter)
+{
+    return letter == '/' || (target.operatingSystem == .Windows && letter == '\\');
+}
+
+/// Where the last part of a path begins.
+usize startOfName(string path)
+{
+    var start = path.length;
+    while (start > 0 && !isSeparator(path[start - 1]))
+    {
+        start -= 1;
+    }
+    return start;
+}
+
+/// The last part of a path, such as "c.txt" of "a/b/c.txt".
+pub string fileNameOf(string path)
+{
+    return path[startOfName(path)..];
+}
+
+/// Everything in front of the last part, such as "a/b" of "a/b/c.txt". It is
+/// empty if there is only one part, and "/" for a path right below that.
+pub string folderOf(string path)
+{
+    val start = startOfName(path);
+    var end = start;
+    while (end > 0 && isSeparator(path[end - 1]))
+    {
+        end -= 1;
+    }
+    return if (end == 0) path[..start] else path[..end];
+}
+
+/// What follows the last point in the name, such as "txt". It is empty if
+/// there is none, and for names such as ".settings".
+pub string extensionOf(string path)
+{
+    val name = fileNameOf(path);
+    val position = texts.lastPositionOf(name, ".") ?? return name[name.length..];
+    return if (position == 0) name[name.length..] else name[position + 1..];
+}
+
+/// The path without the last point in the name and what follows it.
+pub string withoutExtension(string path)
+{
+    val extension = extensionOf(path);
+    return if (extension.length == 0) path else path[..path.length - extension.length - 1];
+}
+
+/// Whether the path does not depend on the current folder.
+pub bool isAbsolutePath(string path)
+{
+    if (path.length > 0 && isSeparator(path[0]))
+    {
+        return true;
+    }
+    return target.operatingSystem == .Windows && path.length > 2 && path[1] == ':' && isSeparator(path[2]);
+}
+
+/// Adds another part to a path, with a separator where one is missing.
+pub void appendPath(*var texts.TextBuilder path, string part)
+{
+    val soFar = path.text();
+    if (soFar.length > 0 && !isSeparator(soFar[soFar.length - 1]))
+    {
+        path.writeText("/");
+    }
+    path.writeText(part);
+}

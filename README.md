@@ -16,6 +16,7 @@ The compiler builds and runs programs. What works so far:
 - Resources such as files, which must be released exactly once on every path
 - Inline functions, which can use the variables around them without allocating
 - Text with values, such as `"{name} is {age}"`, written exactly and without allocating, and the first modules of the standard library: `std.console`, `std.textBuffers` and `std.operatingSystem`
+- `std.files`, `std.time` and `std.processes` on Linux, macOS and Windows
 - `std.mathematics` and `std.texts`, loops over iterators, and generic code for numbers
 - Lists, maps and sets in `std.collections`, and allocators in `std.memory`. Debug builds find memory that is released twice, never released, or written to after its end
 - `import c` for C headers, read by the built-in Clang, and C and C++ files in the same program: `crucio run table.cpp main.cru`
