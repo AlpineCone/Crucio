@@ -3,29 +3,40 @@
 import std.operatingSystem;
 
 /// Collects small pieces, because each write to a file takes long.
-struct BufferedOutput : TextWriter {
+struct BufferedOutput : TextWriter
+{
     int32 fileNumber;
     [1024]char8 buffer = ['\0'; 1024];
     usize usedLength = 0;
     bool isGood = true;
 
-    void writeText(*var self, string text) {
-        if (text.length > self.buffer.length - self.usedLength) {
+    void writeText(*var self, string text)
+    {
+        if (text.length > self.buffer.length - self.usedLength)
+        {
             self.flush();
-            if (text.length > self.buffer.length) {
+            if (text.length > self.buffer.length)
+            {
                 self.isGood = operatingSystem.writeTextToFile(self.fileNumber, text) && self.isGood;
                 return;
             }
         }
-        for (c in text) { self.buffer[self.usedLength] = c; self.usedLength += 1; }
+        for (c in text)
+        {
+            self.buffer[self.usedLength] = c;
+            self.usedLength += 1;
+        }
     }
-    void flush(*var self) {
+
+    void flush(*var self)
+    {
         self.isGood = operatingSystem.writeTextToFile(self.fileNumber, self.buffer[..self.usedLength]) && self.isGood;
         self.usedLength = 0;
     }
 }
 
-bool writeFormatted(int32 fileNumber, Format text, string ending) {
+bool writeFormatted(int32 fileNumber, Format text, string ending)
+{
     var output = BufferedOutput { fileNumber = fileNumber };
     text.writeTo(&var output);
     output.writeText(ending);
@@ -34,10 +45,19 @@ bool writeFormatted(int32 fileNumber, Format text, string ending) {
 }
 
 /// Writes a line to the output of the program.
-pub void printLine(Format text) { _ = writeFormatted(operatingSystem.standardOutput, text, "\n"); }
+pub void printLine(Format text)
+{
+    _ = writeFormatted(operatingSystem.standardOutput, text, "\n");
+}
 
 /// Writes to the output of the program without starting a new line after it.
-pub void print(Format text) { _ = writeFormatted(operatingSystem.standardOutput, text, ""); }
+pub void print(Format text)
+{
+    _ = writeFormatted(operatingSystem.standardOutput, text, "");
+}
 
 /// Writes a line where programs report problems.
-pub void printErrorLine(Format text) { _ = writeFormatted(operatingSystem.standardErrorOutput, text, "\n"); }
+pub void printErrorLine(Format text)
+{
+    _ = writeFormatted(operatingSystem.standardErrorOutput, text, "\n");
+}

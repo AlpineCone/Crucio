@@ -17,7 +17,7 @@ Three words have a fixed meaning in this document:
 - Names use letters, digits and `_`, and do not start with a digit. `_` alone discards a value.
 - White space has no meaning except to separate tokens and to tell `@align(16)` from `@escapes (T)`.
 
-Style is fixed and `crucio format` applies it: PascalCase for types and enum values, camelCase for functions, parameters, locals and fields. A name that breaks the style is a warning.
+Style is fixed and `crucio format` applies it: PascalCase for types and enum values, camelCase for functions, parameters, locals and fields. A name that breaks the style is a warning. The standard library puts every opening brace of a block on its own line, and prefers long names that explain themselves.
 
 ### Keywords
 

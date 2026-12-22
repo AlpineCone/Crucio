@@ -1,6 +1,7 @@
 // What the systems do in different ways.
 
-extern "C" {
+extern "C"
+{
     isize write(int32 file, *void data, usize size);
     int32 _write(int32 file, *void data, uint32 size);
 }
@@ -9,18 +10,26 @@ pub int32 standardOutput = 1;
 pub int32 standardErrorOutput = 2;
 
 /// Writes all of the text to a file that is open. Returns false if that fails.
-pub bool writeTextToFile(int32 fileNumber, string text) {
+pub bool writeTextToFile(int32 fileNumber, string text)
+{
     var remainingText = text;
-    while (remainingText.length > 0) {
+    while (remainingText.length > 0)
+    {
         // Some systems take no more than this at once.
         usize chunkSize = if (remainingText.length > 1 << 30) 1 << 30 else remainingText.length;
         var isize writtenSize = 0;
-        comptime if (target.operatingSystem == .Windows) {
+        comptime if (target.operatingSystem == .Windows)
+        {
             writtenSize = unsafe _write(fileNumber, remainingText.pointer, cast<uint32>(chunkSize));
-        } else {
+        }
+        else
+        {
             writtenSize = unsafe write(fileNumber, remainingText.pointer, chunkSize);
         }
-        if (writtenSize <= 0) { return false; }
+        if (writtenSize <= 0)
+        {
+            return false;
+        }
         remainingText = remainingText[cast<usize>(writtenSize)..];
     }
     return true;
