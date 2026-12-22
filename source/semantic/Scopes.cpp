@@ -519,10 +519,10 @@ private:
     }
 
     /// `return`, or an error that leaves the function.
-    void checkResult(const Reach& value, SourceRange range) {
+    void checkResult(const Reach& value, SourceRange range, bool inUnsafe = false) {
         if (value.shortest >= resultDepth) {
             report(range, std::format("the result may point to '{}', which is gone when the function ends", name(value)), "");
-        } else if (value.shortest == caller && function.escapes && !isInline) {
+        } else if (value.shortest == caller && function.escapes && !isInline && !inUnsafe) {
             report(range,
                    std::format("the result may depend on '{}', but this function has '@escapes'", name(value)),
                    "only what lives always can be returned here");
@@ -604,7 +604,7 @@ private:
         case StmtKind::Return:
         case StmtKind::Fail:
             if (stmt->value != nullptr) {
-                checkResult(visit(stmt->value), stmt->value->range);
+                checkResult(visit(stmt->value), stmt->value->range, stmt->inUnsafe || stmt->value->inUnsafe);
             }
             break;
         default:

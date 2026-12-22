@@ -1,0 +1,529 @@
+// Memory that lives until it is released.
+//
+// Most programs need only the types in 'std.collections', which look after
+// their memory. This module is for writing such types.
+
+import std.console;
+
+extern "C"
+{
+    ?*var void malloc(usize size);
+    void free(?*var void memory);
+    *var void memset(*var void memory, int32 value, usize size);
+    int32 atexit(void() last);
+    void abort();
+}
+
+/// Where memory comes from. The functions here call this with a size above 0
+/// and an alignment that is a power of two.
+pub interface Allocator
+{
+    /// Returns null if there is not enough memory.
+    ?*var void allocateBytes(*var self, usize size, usize alignment);
+
+    /// Gets the size and the alignment that the memory was allocated with.
+    void releaseBytes(*var self, *var void memory, usize size, usize alignment);
+}
+
+/// The allocator for everything that does not ask for another one. While
+/// debugging it finds mistakes, and otherwise it is that of the system.
+@escapes pub *var Allocator defaultAllocator()
+{
+    comptime if (target.buildMode == .Debug)
+    {
+        return &var debugAllocator;
+    }
+    else
+    {
+        return &var systemAllocator;
+    }
+}
+
+/// Stops the program because there is no more memory.
+pub never stopWithoutMemory()
+{
+    stopBecause("the program ran out of memory");
+}
+
+/// Stops the program because of a mistake in it.
+pub never stopBecause(string reason)
+{
+    console.printErrorLine("trap: {reason}");
+    stop();
+}
+
+never stop()
+{
+    unsafe abort();
+    while (true)
+    {
+    }
+}
+
+// ------------------------------------------------------------ typed memory
+
+/// Memory for 'count' items, or null if there is not enough. Reading an item
+/// before one was stored there is a mistake that nothing finds.
+pub unsafe ?[]var T tryAllocateItems<T>(*var Allocator allocator, usize count)
+{
+    val itemSize = if (sizeOf<T>() == 0) 1 else sizeOf<T>();
+    if (count == 0)
+    {
+        []var T nothing = [];
+        return nothing;
+    }
+    if (count > largestSize / itemSize)
+    {
+        return null;
+    }
+    val memory = allocator.allocateBytes(count * itemSize, alignOf<T>());
+    if (memory == null)
+    {
+        return null;
+    }
+    return unsafe sliceFrom(bitCast<*var T>(memory), count);
+}
+
+/// The same, but stops the program if there is not enough memory.
+pub unsafe []var T allocateItems<T>(*var Allocator allocator, usize count)
+{
+    return unsafe tryAllocateItems<T>(allocator, count) ?? stopWithoutMemory();
+}
+
+/// Gives back all of what 'allocateItems' returned. The items must be released
+/// before, if they are resources.
+pub unsafe void releaseItems<T>(*var Allocator allocator, []var T items)
+{
+    val itemSize = if (sizeOf<T>() == 0) 1 else sizeOf<T>();
+    if (items.length > 0)
+    {
+        allocator.releaseBytes(items.pointer, items.length * itemSize, alignOf<T>());
+    }
+}
+
+usize largestSize = 0x7FFF_FFFF_FFFF_FFFF;
+
+// ------------------------------------------------------------ allocators
+
+/// The memory of the C library.
+struct SystemAllocator : Allocator
+{
+    /// What the C library promises for all of its memory.
+    usize usualAlignment = 16;
+
+    ?*var void allocateBytes(*var self, usize size, usize alignment)
+    {
+        if (alignment <= self.usualAlignment)
+        {
+            return unsafe malloc(size);
+        }
+        // Room to move the start, and to remember where it was.
+        if (size > largestSize - alignment)
+        {
+            return null;
+        }
+        val memory = unsafe malloc(size + alignment);
+        if (memory == null)
+        {
+            return null;
+        }
+        unsafe
+        {
+            val address = bitCast<usize>(memory);
+            val shift = alignment - address % alignment;
+            val start = offset(bitCast<*var uint8>(memory), shift);
+            *bitCast<*var usize>(offset(start, -8)) = address;
+            return start;
+        }
+    }
+
+    void releaseBytes(*var self, *var void memory, usize size, usize alignment)
+    {
+        unsafe
+        {
+            if (alignment <= self.usualAlignment)
+            {
+                free(memory);
+            }
+            else
+            {
+                free(bitCast<*var void>(*bitCast<*var usize>(offset(bitCast<*var uint8>(memory), -8))));
+            }
+        }
+    }
+}
+
+var systemAllocator = SystemAllocator {};
+
+/// What the debug allocator knows about a piece of memory. It stands in front
+/// of it.
+struct BlockHeader
+{
+    usize marker;
+    usize size;
+    usize number; // How many were allocated before.
+    *var void start; // Where the memory from the system starts.
+    @escapes ?*var BlockHeader previous;
+    @escapes ?*var BlockHeader next;
+}
+
+usize usedMarker = 0x5553_4544_4D45_4D4F;
+usize releasedMarker = 0x4752_4545_4E4D_454D;
+usize markerBehind = 16; // How many bytes are checked behind the memory.
+usize releasedLimit = 64 << 20; // How many released bytes are kept.
+int32 newByte = 0xAA;
+int32 releasedByte = 0xDD;
+int32 behindByte = 0xFD;
+
+/// Finds memory that is released twice, never released, or written to after
+/// it was released or behind its end.
+struct DebugAllocator : Allocator
+{
+    bool isWatchingEnd = false;
+    usize allocatedCount = 0;
+    @escapes ?*var BlockHeader newestUsed = null;
+
+    // Released memory is kept for a while, the oldest first.
+    @escapes ?*var BlockHeader oldestReleased = null;
+    @escapes ?*var BlockHeader newestReleased = null;
+    usize releasedSize = 0;
+
+    ?*var void allocateBytes(*var self, usize size, usize alignment)
+    {
+        val extraSize = sizeOf<BlockHeader>() + alignment + markerBehind;
+        if (size > largestSize - extraSize)
+        {
+            return null;
+        }
+        val start = unsafe malloc(size + extraSize);
+        if (start == null)
+        {
+            return null;
+        }
+        if (!self.isWatchingEnd)
+        {
+            self.isWatchingEnd = true;
+            _ = unsafe atexit(checkAtEnd);
+        }
+        unsafe
+        {
+            val firstAddress = bitCast<usize>(start) + sizeOf<BlockHeader>();
+            val address = (firstAddress + alignment - 1) / alignment * alignment;
+            val memory = offset(bitCast<*var uint8>(start), address - bitCast<usize>(start));
+            _ = memset(memory, newByte, size);
+            _ = memset(offset(memory, size), behindByte, markerBehind);
+            val header = headerOf(memory);
+            *header = BlockHeader
+            {
+                marker = usedMarker,
+                size = size,
+                number = self.allocatedCount,
+                start = start,
+                previous = self.newestUsed,
+                next = null,
+            };
+            if (self.newestUsed != null)
+            {
+                (self.newestUsed ?? header).next = header;
+            }
+            self.newestUsed = header;
+            self.allocatedCount += 1;
+            return memory;
+        }
+    }
+
+    void releaseBytes(*var self, *var void memory, usize size, usize alignment)
+    {
+        unsafe
+        {
+            val header = headerOf(memory);
+            if (header.marker == releasedMarker)
+            {
+                reportMistake("memory is released twice", header);
+            }
+            if (header.marker != usedMarker)
+            {
+                console.printErrorLine("memory error: this was not allocated here, or the memory in front of it was overwritten");
+                stop();
+            }
+            if (header.size != size)
+            {
+                reportMistake("memory is released with another size", header);
+            }
+            checkBehind(header);
+
+            val previous = header.previous;
+            val next = header.next;
+            if (previous != null)
+            {
+                previous.next = next;
+            }
+            if (next != null)
+            {
+                next.previous = previous;
+            }
+            else
+            {
+                self.newestUsed = previous;
+            }
+
+            _ = memset(memory, releasedByte, size);
+            header.marker = releasedMarker;
+            header.previous = null;
+            header.next = null;
+            val newest = self.newestReleased;
+            if (newest != null)
+            {
+                newest.next = header;
+            }
+            else
+            {
+                self.oldestReleased = header;
+            }
+            self.newestReleased = header;
+            self.releasedSize += size;
+        }
+        while (self.releasedSize > releasedLimit)
+        {
+            self.forgetOldest();
+        }
+    }
+
+    /// Gives the memory that was released first back to the system.
+    void forgetOldest(*var self)
+    {
+        val oldest = self.oldestReleased;
+        if (oldest == null)
+        {
+            return;
+        }
+        unsafe
+        {
+            checkReleased(oldest);
+            self.releasedSize -= oldest.size;
+            self.oldestReleased = oldest.next;
+            if (oldest.next == null)
+            {
+                self.newestReleased = null;
+            }
+            free(oldest.start);
+        }
+    }
+}
+
+var debugAllocator = DebugAllocator {};
+
+@escapes unsafe *var BlockHeader headerOf(*var void memory)
+{
+    return unsafe offset(bitCast<*var BlockHeader>(memory), -1);
+}
+
+*var uint8 memoryOf(*var BlockHeader header)
+{
+    return unsafe bitCast<*var uint8>(offset(header, 1));
+}
+
+never reportMistake(string mistake, *BlockHeader header)
+{
+    console.printErrorLine("memory error: {mistake}. It has {header.size} bytes and was allocation number {header.number + 1}.");
+    stop();
+}
+
+void checkBehind(*var BlockHeader header)
+{
+    for (i in 0..markerBehind)
+    {
+        if (unsafe *offset(memoryOf(header), header.size + i) != behindByte)
+        {
+            reportMistake("something wrote behind the end of this memory", header);
+        }
+    }
+}
+
+void checkReleased(*var BlockHeader header)
+{
+    for (i in 0..header.size)
+    {
+        if (unsafe *offset(memoryOf(header), i) != releasedByte)
+        {
+            reportMistake("something wrote to this memory after it was released", header);
+        }
+    }
+}
+
+/// Runs when the program ends without an error.
+void checkAtEnd()
+{
+    var released = debugAllocator.oldestReleased;
+    while (released != null)
+    {
+        val header = released ?? stop();
+        checkReleased(header);
+        released = header.next;
+    }
+
+    var usize count = 0;
+    var usize size = 0;
+    var used = debugAllocator.newestUsed;
+    while (used != null)
+    {
+        val header = used ?? stop();
+        checkBehind(header);
+        count += 1;
+        size += header.size;
+        used = header.previous;
+    }
+    if (count == 0)
+    {
+        return;
+    }
+    console.printErrorLine("memory was never released: {size} bytes in {count} allocations. The newest are:");
+    used = debugAllocator.newestUsed;
+    for (_ in 0..5)
+    {
+        val header = used ?? return;
+        console.printErrorLine("  allocation number {header.number + 1}, {header.size} bytes");
+        used = header.previous;
+    }
+}
+
+/// Memory that is released all at once. Allocating is very fast.
+pub resource struct ArenaAllocator : Allocator
+{
+    *var Allocator source;
+    @escapes ?*var ArenaChunk newestChunk;
+    usize usedSize; // In the newest chunk.
+
+    pub Self create()
+    {
+        return Self.createWithAllocator(defaultAllocator());
+    }
+
+    pub Self createWithAllocator(*var Allocator source)
+    {
+        return Self { source = source, newestChunk = null, usedSize = 0 };
+    }
+
+    pub ?*var void allocateBytes(*var self, usize size, usize alignment)
+    {
+        val memory = self.takeFromChunk(size, alignment);
+        if (memory != null)
+        {
+            return memory;
+        }
+        if (size > largestSize - alignment || !self.addChunk(size + alignment))
+        {
+            return null;
+        }
+        return self.takeFromChunk(size, alignment);
+    }
+
+    /// Does nothing, because 'release' gives back everything.
+    pub void releaseBytes(*var self, *var void memory, usize size, usize alignment)
+    {
+    }
+
+    pub void release(self)
+    {
+        var chunk = self.newestChunk;
+        while (chunk != null)
+        {
+            val current = chunk ?? break;
+            chunk = current.previous;
+            unsafe self.source.releaseBytes(current, current.size, alignOf<ArenaChunk>());
+        }
+    }
+
+    ?*var void takeFromChunk(*var self, usize size, usize alignment)
+    {
+        val chunk = self.newestChunk ?? return null;
+        unsafe
+        {
+            val start = bitCast<usize>(chunk);
+            val first = (start + self.usedSize + alignment - 1) / alignment * alignment - start;
+            if (first > chunk.size || size > chunk.size - first)
+            {
+                return null;
+            }
+            self.usedSize = first + size;
+            return offset(bitCast<*var uint8>(chunk), first);
+        }
+    }
+
+    bool addChunk(*var self, usize neededSize)
+    {
+        val previous = self.newestChunk;
+        var usize size = 1 << 12;
+        if (previous != null && previous.size < 1 << 24)
+        {
+            size = previous.size * 2;
+        }
+        if (neededSize > largestSize - sizeOf<ArenaChunk>())
+        {
+            return false;
+        }
+        if (size < neededSize + sizeOf<ArenaChunk>())
+        {
+            size = neededSize + sizeOf<ArenaChunk>();
+        }
+        val memory = self.source.allocateBytes(size, alignOf<ArenaChunk>()) ?? return false;
+        unsafe
+        {
+            val chunk = bitCast<*var ArenaChunk>(memory);
+            *chunk = ArenaChunk { previous = previous, size = size };
+            self.newestChunk = chunk;
+        }
+        self.usedSize = sizeOf<ArenaChunk>();
+        return true;
+    }
+}
+
+/// Stands at the start of each piece of memory that an arena took.
+struct ArenaChunk
+{
+    @escapes ?*var ArenaChunk previous;
+    usize size;
+}
+
+/// Uses memory that belongs to somebody else, such as an array on the stack.
+pub struct BufferAllocator : Allocator
+{
+    []var uint8 buffer;
+    usize usedSize = 0;
+
+    pub Self fromBuffer([]var uint8 buffer)
+    {
+        return Self { buffer = buffer };
+    }
+
+    pub ?*var void allocateBytes(*var self, usize size, usize alignment)
+    {
+        unsafe
+        {
+            val start = bitCast<usize>(self.buffer.pointer);
+            val first = (start + self.usedSize + alignment - 1) / alignment * alignment - start;
+            if (first > self.buffer.length || size > self.buffer.length - first)
+            {
+                return null;
+            }
+            self.usedSize = first + size;
+            return offset(self.buffer.pointer, first);
+        }
+    }
+
+    /// Only the memory that was allocated last can be used again.
+    pub void releaseBytes(*var self, *var void memory, usize size, usize alignment)
+    {
+        val first = unsafe (bitCast<usize>(memory) - bitCast<usize>(self.buffer.pointer));
+        if (first + size == self.usedSize)
+        {
+            self.usedSize = first;
+        }
+    }
+
+    /// Makes the whole buffer free again. Nothing may use the memory after this.
+    pub unsafe void releaseAll(*var self)
+    {
+        self.usedSize = 0;
+    }
+}

@@ -316,6 +316,7 @@ struct Function {
     bool isUnsafe = false;
     bool escapes = false; ///< Has `@escapes`: the result does not depend on the arguments.
     bool isExported = false;
+    bool isUsed = false;  ///< Whether anything calls it or takes its address.
     Stmt* body = nullptr; ///< Null when defined elsewhere.
     uint64_t stepLimit = 0; ///< How much work it may do while compiling. 0 for the usual limit.
     bool isBroken = false;  ///< Whether an error was found in the body.

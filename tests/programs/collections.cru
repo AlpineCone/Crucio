@@ -1,0 +1,98 @@
+// Lists, and where their memory comes from.
+import std.console;
+import std.collections;
+import std.memory;
+
+type Numbers = collections.List<int32>;
+
+int32 compute() {
+    var list = Numbers.create();
+    defer list.release();
+    for (i in 0..10) { list.append(i); }
+    list.insertAt(3, 100);
+    list.insertAt(11, 7);
+    _ = list.removeAt(0);
+    _ = list.removeAtUnordered(0);
+    var sum = 0;
+    for (x in list.items()) { sum += x; }
+    return sum * 100 + cast<int32>(list.count());
+}
+struct Point { int32 x; string name; }
+[]Point makePoints() {
+    var list = collections.List<Point>.create();
+    for (i in 0..5) { list.append(Point { x = i * i, name = "p" }); }
+    return list.takeItems();
+}
+[]Point points = makePoints();
+[]int32 none = [];
+comptime { comptime if (points[3].x != 9) { compileError("wrong"); } }
+
+resource struct File {
+    int32 number;
+    void close(self) { closed = closed * 10 + self.number; }
+}
+var int32 closed = 0;
+void files() {
+    var list = collections.List<File>.create();
+    defer list.releaseEach(void(File file) { file.close(); });
+    for (i in 1..5) { list.append(File { number = i }); }
+    val removed = list.removeAt(1);
+    removed.close();
+    val last = list.removeLast();
+    if (last != null) { last.close(); }
+}
+void writeAll(*var Numbers list) { for (*var item in list.mutableItems()) { *item *= 2; } }
+
+int32 main() {
+    console.printLine("{compute()} {comptime compute()}"); // prints: 15110 15110
+    console.printLine("{points.length} {points[4].x} {points[4].name} {none.length}"); // prints: 5 16 p 0
+    files();
+    console.printLine("{closed}"); // prints: 2413
+
+    // Lists in lists.
+    var rows = collections.List<Numbers>.create();
+    defer rows.releaseEach(void(Numbers row) { row.release(); });
+    for (i in 0..4) {
+        var row = Numbers.create();
+        for (j in 0..i) { row.append(j + 1); }
+        writeAll(&var row);
+        rows.append(row);
+    }
+    var total = 0;
+    for (*row in rows.items()) { for (x in row.items()) { total += x; } }
+    console.printLine("{total} {rows.items()[3].count()}"); // prints: 20 3
+
+    // All the memory of an arena goes at once.
+    var arena = memory.ArenaAllocator.create();
+    defer arena.release();
+    var longest = 0;
+    for (size in 1..200) {
+        var list = Numbers.createWithAllocator(&var arena);
+        for (i in 0..size) { list.append(i); }
+        longest = list.items()[list.count() - 1];
+        list.release();
+    }
+    console.printLine("{longest}"); // prints: 198
+
+    // Memory on the stack, which can run out.
+    var [256]uint8 buffer = [0; 256];
+    var fixed = memory.BufferAllocator.fromBuffer(&var buffer[..]);
+    var small = Numbers.createWithAllocator(&var fixed);
+    defer small.release();
+    var added = 0;
+    while (small.tryMakeRoomFor(1)) { small.append(added); added += 1; }
+    console.printLine("{added > 20} {small.removeLast() ?? -1 == added - 1} {small.tryMakeRoomFor(1 << 62)}"); // prints: true true false
+
+    // Values of every size and alignment.
+    var bytes = collections.List<uint8>.createWithAllocator(&var arena);
+    defer bytes.release();
+    var wide = collections.List<uint128>.createWithAllocator(&var arena);
+    defer wide.release();
+    for (i in 0..100) { bytes.append(cast<uint8>(i)); wide.append(cast<uint128>(i) << 100); }
+    var isRight = true;
+    for (i in 0..100) { isRight = isRight && bytes.items()[i] == cast<uint8>(i) && wide.items()[i] >> 100 == cast<uint128>(i); }
+    console.printLine("{isRight}"); // prints: true
+    bytes.clear();
+    console.printLine("{bytes.isEmpty()} {bytes.capacity() >= 100} {bytes.removeLast() == null}"); // prints: true true true
+    return 0;
+}

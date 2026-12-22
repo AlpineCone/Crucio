@@ -79,7 +79,8 @@ public:
         // other modules refer to them.
         for (const bool hasBody : {true, false}) {
             for (const Function& function : program.functions) {
-                const bool isReal = !function.isTemplate && !function.isAbstract;
+                const bool isUnused = function.declaration != nullptr && function.declaration->body != nullptr && function.body == nullptr;
+                const bool isReal = !function.isTemplate && !function.isAbstract && !isUnused;
                 if (isReal && !function.module->isLibrary && (function.body != nullptr) == hasBody) {
                     codeOf(function);
                 }

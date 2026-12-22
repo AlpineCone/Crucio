@@ -1,0 +1,23 @@
+import std.collections;
+resource struct File { int32 number; void close(self) { _ = self.number; } }
+type Files = collections.List<File>;
+type Pointers = collections.List<*int32>;
+void leaves() {
+    val list = Files.create();  // error: 'list' is a resource and is not used up
+}
+void losesFiles() {
+    var list = Files.create();
+    list.clear();               // error: these values are resources, so use 'clearEach'
+    list.release();             // error: these values are resources, so use 'releaseEach'
+}
+void keepsLocal() {
+    var list = Pointers.create();
+    defer list.release();
+    val local = 1;
+    list.append(&local);        // error: this may point to 'local', which does not live long enough
+}
+[]int32 goneItems() {
+    var list = collections.List<int32>.create();
+    defer list.release();
+    return list.items();        // error: the result may point to 'list'
+}

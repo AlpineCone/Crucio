@@ -1,0 +1,227 @@
+// Types that hold any number of values.
+
+import std.memory;
+
+/// Values in a row, which can become more. The list owns its memory and must
+/// be released.
+///
+/// A slice or pointer from a list must not be used after something was added,
+/// because the values may have moved.
+pub resource struct List<T>
+{
+    @escapes []var T storage;
+    usize usedCount;
+    *var memory.Allocator allocator;
+
+    pub Self create()
+    {
+        return Self.createWithAllocator(memory.defaultAllocator());
+    }
+
+    pub Self createWithAllocator(*var memory.Allocator allocator)
+    {
+        return Self { storage = [], usedCount = 0, allocator = allocator };
+    }
+
+    pub usize count(*self)
+    {
+        return self.usedCount;
+    }
+
+    pub bool isEmpty(*self)
+    {
+        return self.usedCount == 0;
+    }
+
+    /// How many values fit before the list needs other memory.
+    pub usize capacity(*self)
+    {
+        return self.storage.length;
+    }
+
+    pub []T items(*self)
+    {
+        return self.storage[..self.usedCount];
+    }
+
+    pub []var T mutableItems(*var self)
+    {
+        return &var self.storage[..self.usedCount];
+    }
+
+    /// Adds a value at the end.
+    pub void append(*var self, @escapes T value)
+    {
+        self.makeRoomFor(1);
+        unsafe
+        {
+            self.storage[self.usedCount] = value;
+        }
+        self.usedCount += 1;
+    }
+
+    /// Puts a value in front of the one at 'index'.
+    pub void insertAt(*var self, usize index, @escapes T value)
+    {
+        requireIndex(index <= self.usedCount);
+        self.makeRoomFor(1);
+        var i = self.usedCount;
+        unsafe
+        {
+            while (i > index)
+            {
+                self.storage[i] = self.storage[i - 1];
+                i -= 1;
+            }
+            self.storage[index] = value;
+        }
+        self.usedCount += 1;
+    }
+
+    /// Takes a value out and closes the gap, so the others keep their order.
+    @escapes pub T removeAt(*var self, usize index)
+    {
+        requireIndex(index < self.usedCount);
+        unsafe
+        {
+            val removed = self.storage[index];
+            for (i in index + 1..self.usedCount)
+            {
+                self.storage[i - 1] = self.storage[i];
+            }
+            self.usedCount -= 1;
+            return removed;
+        }
+    }
+
+    /// Takes a value out and puts the last one in its place, which is faster.
+    @escapes pub T removeAtUnordered(*var self, usize index)
+    {
+        requireIndex(index < self.usedCount);
+        unsafe
+        {
+            val removed = self.storage[index];
+            self.usedCount -= 1;
+            if (index != self.usedCount)
+            {
+                self.storage[index] = self.storage[self.usedCount];
+            }
+            return removed;
+        }
+    }
+
+    /// Takes out the value at the end, or gives null if there is none.
+    @escapes pub ?T removeLast(*var self)
+    {
+        if (self.usedCount == 0)
+        {
+            return null;
+        }
+        self.usedCount -= 1;
+        return unsafe self.storage[self.usedCount];
+    }
+
+    /// Makes sure that more values fit without other memory.
+    pub void makeRoomFor(*var self, usize moreValues)
+    {
+        if (!self.tryMakeRoomFor(moreValues))
+        {
+            memory.stopWithoutMemory();
+        }
+    }
+
+    /// The same, but returns false if there is not enough memory. After this
+    /// gave true, that many values can be added without running out.
+    pub bool tryMakeRoomFor(*var self, usize moreValues)
+    {
+        if (moreValues <= self.storage.length - self.usedCount)
+        {
+            return true;
+        }
+        if (moreValues > largestCount - self.usedCount)
+        {
+            return false;
+        }
+        val neededCount = self.usedCount + moreValues;
+        val usualCount = if (self.storage.length < 4) 4 else self.storage.length + self.storage.length / 2;
+        unsafe
+        {
+            val larger = memory.tryAllocateItems<T>(self.allocator, if (neededCount > usualCount) neededCount else usualCount) ?? return false;
+            for (i in 0..self.usedCount)
+            {
+                larger[i] = self.storage[i];
+            }
+            memory.releaseItems<T>(self.allocator, self.storage);
+            self.storage = larger;
+        }
+        return true;
+    }
+
+    /// Takes all values out, and keeps the memory for others.
+    pub void clear(*var self)
+    {
+        comptime if (!typeInfo<T>().isCopyable)
+        {
+            compileError("these values are resources, so use 'clearEach' and release each of them");
+        }
+        self.usedCount = 0;
+    }
+
+    /// The same, but hands every value over, the first one first.
+    pub void clearEach(*var self, capturing void(T) releaseValue)
+    {
+        val oldCount = self.usedCount;
+        self.usedCount = 0;
+        for (i in 0..oldCount)
+        {
+            releaseValue(unsafe self.storage[i]);
+        }
+    }
+
+    /// Turns the list into a slice, which is as long as there are values. Give
+    /// it to 'memory.releaseItems' with the same allocator at the end. While
+    /// compiling this is not needed, and the slice can stay in the program.
+    @escapes pub []var T takeItems(self)
+    {
+        unsafe
+        {
+            val items = memory.allocateItems<T>(self.allocator, self.usedCount);
+            for (i in 0..self.usedCount)
+            {
+                items[i] = self.storage[i];
+            }
+            memory.releaseItems<T>(self.allocator, self.storage);
+            return items;
+        }
+    }
+
+    /// Gives the memory of the list back.
+    pub void release(self)
+    {
+        comptime if (!typeInfo<T>().isCopyable)
+        {
+            compileError("these values are resources, so use 'releaseEach' and release each of them");
+        }
+        unsafe memory.releaseItems<T>(self.allocator, self.storage);
+    }
+
+    /// The same, but hands every value over before, the first one first.
+    pub void releaseEach(self, capturing void(T) releaseValue)
+    {
+        for (i in 0..self.usedCount)
+        {
+            releaseValue(unsafe self.storage[i]);
+        }
+        unsafe memory.releaseItems<T>(self.allocator, self.storage);
+    }
+}
+
+usize largestCount = 0x7FFF_FFFF_FFFF_FFFF;
+
+void requireIndex(bool isInside)
+{
+    if (!isInside)
+    {
+        memory.stopBecause("the index is outside of the list");
+    }
+}

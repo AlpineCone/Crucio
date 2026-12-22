@@ -85,6 +85,7 @@ public:
         // Checking one thing can make new ones out of generic code.
         size_t known = 0;
         do {
+            foundUse = false;
             known = declarationCount();
             for (size_t i = 0; i < program.structs.size(); ++i) {
                 resolveStruct(program.structs[i]);
@@ -114,11 +115,15 @@ public:
                                      ((!function.arguments.empty() && !function.isIdentity) ||
                                       (function.owner != nullptr && !function.owner->arguments.empty() &&
                                        !function.owner->isIdentity));
-                if (!isOther) {
+                // A method of a type with real arguments is looked at when it is
+                // used. The type itself was checked for all arguments.
+                const bool isUnused = function.owner != nullptr && !function.owner->arguments.empty() &&
+                                      !function.owner->isAbstract && !function.isUsed;
+                if (!isOther && !isUnused) {
                     checkBody(function);
                 }
             }
-        } while (known != declarationCount());
+        } while (foundUse || known != declarationCount());
         for (const auto& [place, block] : blocks) {
             const Visit visit(*this, place, nullptr);
             runBlock(*block);
@@ -230,6 +235,9 @@ private:
         const GenericArguments* outerArguments;
         Body outerBody;
     };
+
+    /// Where a function was used first.
+    std::unordered_map<const Function*, std::pair<Module*, SourceRange>> usePlaces;
 
     /// What surrounds an inline function.
     struct InlineContext {
@@ -1510,6 +1518,9 @@ private:
                 const auto found = info->methods.find(slot->name);
                 const bool isCallable = found != info->methods.end() && whyStatic(*slot).empty();
                 table->methods.push_back(isCallable ? found->second : nullptr);
+                if (isCallable) {
+                    markUsed(*found->second, {});
+                }
             }
         }
         return table;
@@ -3019,6 +3030,13 @@ private:
         array->items = program.arena.copy(items);
         Expr* place = make(ExprKind::Global, type, {});
         place->global = makeGlobal("info", array);
+        if (items.empty()) {
+            // There is no first element, but the pointer must not be null.
+            Expr* start = make(ExprKind::Address, types.pointer(element, false), {}, place);
+            Expr* slice = make(ExprKind::MakeSlice, types.slice(element, false), {}, start);
+            slice->b = numberExpr(0, types.usize);
+            return slice;
+        }
         Expr* first = make(ExprKind::Element, element, {}, place);
         first->b = numberExpr(0, types.usize);
         Expr* slice = make(ExprKind::MakeSlice, types.slice(element, false), {},
@@ -3067,7 +3085,8 @@ private:
                                                       {kind, textExpr(toString(type), types.string, {}),
                                                        numberExpr(layout.size, types.usize),
                                                        numberExpr(layout.alignment, types.usize),
-                                                       listExpr(fieldType, fields), listExpr(variantType, variants)}));
+                                                       listExpr(fieldType, fields), listExpr(variantType, variants),
+                                                       booleanExpr(isCopyable(type), {})}));
         }
         Expr* expr = make(ExprKind::Global, known->type, range);
         expr->global = known;
@@ -5259,7 +5278,16 @@ private:
         return errorExpr(range);
     }
 
+    bool foundUse = false; ///< Whether there may be functions that have to be checked now.
+    void markUsed(Function& function, SourceRange range) {
+        if (!function.isUsed) {
+            function.isUsed = foundUse = true;
+            usePlaces[&function] = {module, range};
+        }
+    }
+
     Expr* functionValue(Function& function, SourceRange range, bool isCalled) {
+        markUsed(function, range);
         resolveSignature(function);
         if (function.type == nullptr && function.signature == State::Done) {
             // Its errors are known only after its body.
@@ -5885,7 +5913,14 @@ private:
         if (name == "compileError") {
             const bool isGeneric = (currentType != nullptr && currentType->isAbstract) ||
                                    (body.function != nullptr && body.function->isAbstract);
-            if (!isGeneric) {
+            const auto use = usePlaces.find(body.function);
+            if (!isGeneric && module->isLibrary && use != usePlaces.end() && !use->second.first->isLibrary) {
+                // The mistake is in the code that uses the library.
+                Module* const inner = std::exchange(module, use->second.first);
+                ++errorsFound;
+                module->diagnostics.error(use->second.second, std::string(text->text));
+                module = inner;
+            } else if (!isGeneric) {
                 error(range, "{}", text->text);
             }
             body.isCutOff = true;
@@ -6562,6 +6597,11 @@ private:
                                   : nullptr;
         if (wanted != nullptr && wanted->isError() && node.elements.empty()) {
             return errorExpr(range);
+        }
+        if (node.elements.empty() && wanted != nullptr && wanted->is(TypeKind::Slice)) {
+            Expr* slice = listExpr(element, {});
+            slice->type = wanted;
+            return place(slice, range);
         }
         if (node.elements.empty() && element == nullptr) {
             errorWithHint(range, "the type of this empty array is not known", "write the type of the variable");

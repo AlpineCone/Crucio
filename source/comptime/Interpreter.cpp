@@ -1,5 +1,7 @@
 #include "comptime/Interpreter.h"
 
+#include "semantic/Module.h"
+
 #include <llvm/ADT/ScopeExit.h>
 
 #include <algorithm>
@@ -75,6 +77,7 @@ struct Value {
 struct Object {
     Value value;
     bool isAlive = true;
+    bool isAllocated = false; ///< Whether it is on the heap.
     const Global* global = nullptr;
     /// Parts that were replaced as a whole. Pointers may still lead there.
     std::vector<Value::Parts> retired;
@@ -567,6 +570,9 @@ private:
     /// Constants write slices as the address of an element and a length. Any
     /// other pointer is from unsafe code.
     Value makeSlice(const Expr* expr) {
+        if (expr->b->kind == ExprKind::Integer && expr->b->integer->isZero()) {
+            return {.data = SliceValue{}};
+        }
         const Expr* element = expr->a->kind == ExprKind::Address ? expr->a->a : nullptr;
         if (element == nullptr || element->kind != ExprKind::Element || element->b->kind != ExprKind::Integer ||
             expr->b->kind != ExprKind::Integer) {
@@ -919,6 +925,10 @@ private:
         }
         if (isMethod) {
             const InterfaceValue self = std::get<InterfaceValue>(arguments[0].data);
+            if (self.table == nullptr) {
+                fail(expr->range, "memory has no addresses while compiling");
+                return {};
+            }
             function = self.table->methods[callee->index];
             if (function == nullptr) {
                 stop(Evaluation::Status::Broken); // The type lacks this method.
@@ -926,7 +936,74 @@ private:
             }
             arguments[0] = {.data = self.self};
         }
+        if (!require(function != nullptr, expr->range, "this function was never set")) {
+            return {};
+        }
         return call(*function, std::move(arguments), expr->range, captures);
+    }
+
+    /// Stands in for the functions of `std.memory` that work with bytes, because
+    /// values have no bytes here. Everything else there runs as it is written.
+    std::optional<Value> manageMemory(const Function& function, const Value::Parts& arguments, SourceRange range) {
+        if (function.name == "defaultAllocator") {
+            return Value{.data = InterfaceValue{}};
+        }
+        if (function.name == "tryAllocateItems") {
+            const uint64_t count = arguments[1].number().getZExtValue();
+            if (!step(range, count)) {
+                return Value{};
+            }
+            const std::shared_ptr<Object> memory =
+                makeObject(whole(Value::Parts(static_cast<size_t>(count), garbage(function.arguments[0].type))));
+            memory->isAllocated = true;
+            return whole(single(Value{.data = SliceValue{{memory, memory->value.parts().data()}, count}}), 1);
+        }
+        if (function.name == "releaseItems") {
+            const SliceValue& items = arguments[1].slice();
+            if (items.length == 0) {
+                return Value{};
+            }
+            Object* const memory = items.first.object.get();
+            if (follow(items.first, range) != nullptr &&
+                require(memory->isAllocated && items.first.place == memory->value.parts().data(), range,
+                        "this memory was not allocated")) {
+                memory->isAlive = false;
+            }
+            return Value{};
+        }
+        return std::nullopt;
+    }
+
+    /// What is in memory before anything was stored there. It must not stop the
+    /// interpreter if it is used all the same.
+    Value garbage(const Type* type) {
+        switch (type->kind) {
+        case TypeKind::Pointer: return {.data = Reference{}};
+        case TypeKind::Slice: return {.data = SliceValue{}};
+        case TypeKind::InterfacePointer: return {.data = InterfaceValue{}};
+        case TypeKind::Function: return {.data = static_cast<const Function*>(nullptr)};
+        case TypeKind::Capturing: return {.data = CapturingValue{}};
+        case TypeKind::Array: return whole(Value::Parts(static_cast<size_t>(type->length), garbage(type->element)));
+        case TypeKind::Struct: {
+            Value::Parts parts;
+            for (const Field& field : type->structure->fields) {
+                parts.push_back(garbage(field.type));
+            }
+            return whole(std::move(parts));
+        }
+        case TypeKind::Enum: {
+            if (!type->enumeration->hasPayload) {
+                break;
+            }
+            Value::Parts parts;
+            for (const Type* data : type->enumeration->variants[0].payload) {
+                parts.push_back(garbage(data));
+            }
+            return whole(std::move(parts), 0);
+        }
+        default: break;
+        }
+        return zero(type, {});
     }
 
     Value call(const Function& function, Value::Parts arguments, SourceRange range = {},
@@ -934,6 +1011,11 @@ private:
         if (function.isAbstract) {
             stop(Evaluation::Status::Unknown);
             return {};
+        }
+        if (function.module != nullptr && function.module->isLibrary && function.module->name == "std.memory") {
+            if (std::optional<Value> managed = manageMemory(function, arguments, range)) {
+                return std::move(*managed);
+            }
         }
         if (function.isExtern) {
             fail(range, std::format("'{}' belongs to C, which cannot run while compiling", function.name));
@@ -1406,13 +1488,43 @@ private:
             expr->text = program.texts.emplace_back(std::move(text));
             return expr;
         }
+        if (slice.length == 0 || (slice.first.object->isAllocated && !type->isMutable)) {
+            // Memory from the heap stays in the program as a constant.
+            std::vector<Expr*> items;
+            for (uint64_t i = 0; i < slice.length; ++i) {
+                items.push_back(toExpr(slice.first.place[i], element, range));
+                if (items.back() == nullptr) {
+                    return nullptr;
+                }
+            }
+            const Type* whole = program.types.array(element, slice.length);
+            Expr* array = make(ExprKind::Array, whole, range);
+            array->items = program.arena.copy(items);
+            Global& global = program.globals.emplace_back();
+            global.name = "memory";
+            global.type = whole;
+            global.value = array;
+            global.state = State::Done;
+            Expr* place = make(ExprKind::Global, whole, range);
+            place->global = &global;
+            if (slice.length != 0) {
+                place = make(ExprKind::Element, element, range, place);
+                place->b = make(ExprKind::Integer, program.types.usize, range);
+                place->b->integer = &program.integers.emplace_back(APSInt(APInt(64, 0), true));
+            }
+            return sliceFrom(make(ExprKind::Address, program.types.pointer(element, false), range, place), slice.length, type, range);
+        }
         Expr* first = addressOf(slice.first, program.types.pointer(element, type->isMutable), range);
         if (first == nullptr) {
             return nullptr;
         }
+        return sliceFrom(first, slice.length, type, range);
+    }
+
+    Expr* sliceFrom(Expr* first, uint64_t length, const Type* type, SourceRange range) {
         Expr* expr = make(ExprKind::MakeSlice, type, range, first);
         expr->b = make(ExprKind::Integer, program.types.usize, range);
-        expr->b->integer = &program.integers.emplace_back(APSInt(APInt(64, slice.length), true));
+        expr->b->integer = &program.integers.emplace_back(APSInt(APInt(64, length), true));
         return expr;
     }
 

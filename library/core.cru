@@ -78,6 +78,7 @@ pub struct TypeInfo
     pub usize alignment;
     pub []FieldInfo fields; // Of a struct.
     pub []VariantInfo variants; // Of an enum.
+    pub bool isCopyable; // False for resources.
 }
 
 /// A field of a struct. In a 'comptime for', 'field.Type' is its type, and
