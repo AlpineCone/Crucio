@@ -98,3 +98,5 @@ val x = a ?? returnCode;
 varied x = y;
 selfish.go();
 inner = 1;
+usize n = items.length;
+val n = cast<usize>(big) + sizeOf<isize>();

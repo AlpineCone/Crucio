@@ -45,6 +45,7 @@ A literal that does not fit its type is an error. A leading zero is an error, so
 | --- | --- |
 | `int8` `int16` `int32` `int64` `int128` | Signed, two's complement |
 | `uint8` `uint16` `uint32` `uint64` `uint128` | Unsigned |
+| `isize` `usize` | Signed and unsigned, as wide as a pointer |
 | `float16` `float32` `float64` `float128` | IEEE 754 |
 | `char8` `char16` `char32` | Text units. `char8` and `char16` hold any unit; `char32` holds one Unicode code point |
 | `bool` | `true` or `false`. No other type converts to it |
@@ -53,7 +54,7 @@ A literal that does not fit its type is an error. A leading zero is an error, so
 | `string` | Alias of `[]char8` |
 | `vector<T, n>` | `n` numbers of type `T`, mapped to SIMD |
 
-There is no pointer-sized integer. Crucio targets 64-bit systems, and lengths and indexes are `uint64`.
+Lengths, sizes and positions are `usize`, and the distance between two pointers is `isize`. Both are types of their own, not aliases of `uint64` and `int64`. The first version targets 64-bit systems only.
 
 ### 2.2 Compound types
 
@@ -63,7 +64,7 @@ Types are read from left to right.
 | --- | --- |
 | `*T` | Pointer to one `T`; cannot write through it |
 | `*var T` | Pointer to one `T`; can write through it |
-| `[]T`, `[]var T` | Slice: a pointer and a `uint64` length |
+| `[]T`, `[]var T` | Slice: a pointer and a `usize` length |
 | `[n]T` | Array of `n` values, copied as a whole. `n` is known at compile time |
 | `?T` | A `T` or `null` |
 | `!T` | A `T` or an error; the compiler works out which errors |
@@ -86,6 +87,7 @@ A function type is a declaration with its names removed. `*Node(int32)` therefor
 These happen without being written:
 
 - An integer to a wider integer that holds every value of the first, such as `uint8` to `int16`. The same rule applies between floats.
+- `uint8`, `uint16` and `uint32` to `usize`, and `usize` to `uint64` or `uint128`. `int8`, `int16`, `int32`, `uint8` and `uint16` to `isize`, and `isize` to `int64` or `int128`. These hold on 32-bit and 64-bit systems alike, so `uint64` to `usize` needs a `cast`.
 - `*var T` to `*T`, and `[]var T` to `[]T`.
 - `T` to `?T`, `!T` or `E!T`, and `null` to `?T`.
 - `never` to any type.
@@ -177,6 +179,7 @@ writable[0] = 1;
 ```
 
 - `a[i..j]` includes `i` and excludes `j`. Either end may be left out.
+- An index may be any integer type. A negative one counts as outside the array.
 - An index or range outside the array traps, or is an error when the compiler can see it.
 - `a[i..j]` is read-only. `&var a[i..j]` is writable and needs a mutable `a`.
 - `x.y` works on a struct and on a pointer to one.
@@ -226,7 +229,7 @@ while (queue.length() > 0) { step(); }
 ```
 
 - `0..10` stops at 9, and `0..=10` includes 10.
-- `for (i, item in items)` also gives the index.
+- `for (i, item in items)` also gives the index, as a `usize`.
 - `for` works on ranges, arrays, slices and types that declare `Iterable`.
 - `break` and `continue` may name a labeled loop.
 
@@ -360,13 +363,13 @@ A `union` stores its fields in the same memory, as in C. Reading a field is unsa
 
 ```crucio
 pub interface Writer {
-    !uint64 write(*var self, []uint8 bytes);
+    !usize write(*var self, []uint8 bytes);
 }
 
 struct Counter : Writer {
-    uint64 total;
+    usize total;
 
-    !uint64 write(*var self, []uint8 bytes) {
+    !usize write(*var self, []uint8 bytes) {
         self.total += bytes.length;
         return bytes.length;
     }
@@ -397,7 +400,7 @@ An alias is another name for the same type.
 ```crucio
 enum ParseError {
     Empty,
-    BadDigit(uint64 position),
+    BadDigit(usize position),
 }
 
 ParseError!int32 parseNumber(string text) {
@@ -527,9 +530,9 @@ T max<T : Ordered>(T a, T b) {
     return if (a.lessThan(&b)) b else a;
 }
 
-struct Buffer<T, uint64 size> {
+struct Buffer<T, usize size> {
     [size]T items;
-    uint64 count = 0;
+    usize count = 0;
 }
 ```
 
@@ -572,7 +575,7 @@ comptime for (field in typeInfo<T>().fields) {
 
 | Function | Gives |
 | --- | --- |
-| `sizeOf<T>()`, `alignOf<T>()` | Size and alignment in bytes |
+| `sizeOf<T>()`, `alignOf<T>()` | Size and alignment in bytes, as `usize` |
 | `typeInfo<T>()` | Fields, methods, variants and attributes |
 | `typeName<T>()` | The name as a `string` |
 | `embed("path")` | A file's bytes |
@@ -637,7 +640,9 @@ pub extern "C" int32 crucioAdd(int32 a, int32 b) {
 
 | C | Crucio |
 | --- | --- |
-| `int`, `long`, `size_t` | The integer type of that size on the target |
+| `int`, `long` and similar | The integer type of that size on the target |
+| `size_t`, `uintptr_t` | `usize` |
+| `ptrdiff_t`, `ssize_t`, `intptr_t` | `isize` |
 | `char` | `char8` |
 | `const T*` | `?*T`, or `*T` when marked non-null |
 | `T*` | `?*var T`, or `*var T` when marked non-null |
