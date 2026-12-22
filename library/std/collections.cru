@@ -60,6 +60,37 @@ pub resource struct List<T>
         self.usedCount += 1;
     }
 
+    /// Adds copies of all the values, which must not be those of this list.
+    pub void appendAll(*var self, []T values)
+    {
+        comptime if (!typeInfo<T>().isCopyable)
+        {
+            compileError("these values are resources and cannot be copied");
+        }
+        self.makeRoomFor(values.length);
+        comptime if (isPlain(typeInfo<T>()) && typeInfo<T>().kind != .Pointer)
+        {
+            // These need no check of how long they live, so this can be fast.
+            unsafe
+            {
+                val places = &var self.storage[self.usedCount..self.usedCount + values.length];
+                for (i in 0..values.length)
+                {
+                    places[i] = values[i];
+                }
+            }
+            self.usedCount += values.length;
+        }
+        else
+        {
+            for (i in 0..values.length)
+            {
+                val value = unsafe values[i];
+                self.append(value);
+            }
+        }
+    }
+
     /// Puts a value in front of the one at 'index'.
     pub void insertAt(*var self, usize index, @escapes T value)
     {
@@ -679,4 +710,130 @@ pub resource struct Set<T : Equatable + Copyable>
     {
         self.map.release();
     }
+}
+
+// ------------------------------------------------------------ slices
+
+/// Sorts from the lowest to the highest.
+pub void sortItems<T : Ordered>([]var T items)
+{
+    sortItemsBy(items, bool(*T first, *T second) { return first.isLessThan(second); });
+}
+
+/// Sorts so that no item comes before an earlier one. Items of which neither
+/// comes first keep their order.
+pub void sortItemsBy<T>([]var T items, capturing bool(*T, *T) comesBefore)
+{
+    unsafe
+    {
+        val allocator = memory.defaultAllocator();
+        val buffer = memory.allocateItems<T>(allocator, if (items.length > sortedByInsertion) items.length / 2 else 0);
+        sortWithBuffer(items, buffer, comesBefore);
+        memory.releaseItems(allocator, buffer);
+    }
+}
+
+/// Up to here, moving items one by one is faster than anything else.
+usize sortedByInsertion = 12;
+
+unsafe void sortWithBuffer<T>([]var T items, []var T buffer, capturing bool(*T, *T) comesBefore)
+{
+    if (items.length <= sortedByInsertion)
+    {
+        for (i in 1..items.length)
+        {
+            var position = i;
+            while (position > 0 && comesBefore(&items[position], &items[position - 1]))
+            {
+                swapItems(items, position, position - 1);
+                position -= 1;
+            }
+        }
+        return;
+    }
+    val middle = items.length / 2;
+    unsafe sortWithBuffer(&var items[..middle], buffer, comesBefore);
+    unsafe sortWithBuffer(&var items[middle..], buffer, comesBefore);
+    if (!comesBefore(&items[middle], &items[middle - 1]))
+    {
+        return;
+    }
+    // The first half goes out of the way, and then both are put together.
+    unsafe
+    {
+        for (i in 0..middle)
+        {
+            buffer[i] = items[i];
+        }
+        var usize fromBuffer = 0;
+        var fromItems = middle;
+        var usize target = 0;
+        while (fromBuffer < middle)
+        {
+            if (fromItems < items.length && comesBefore(&items[fromItems], &buffer[fromBuffer]))
+            {
+                items[target] = items[fromItems];
+                fromItems += 1;
+            }
+            else
+            {
+                items[target] = buffer[fromBuffer];
+                fromBuffer += 1;
+            }
+            target += 1;
+        }
+    }
+}
+
+pub void swapItems<T>([]var T items, usize first, usize second)
+{
+    unsafe
+    {
+        val item = items[first];
+        items[first] = items[second];
+        items[second] = item;
+    }
+}
+
+/// Puts the items in the opposite order.
+pub void reverseItems<T>([]var T items)
+{
+    for (i in 0..items.length / 2)
+    {
+        swapItems(items, i, items.length - 1 - i);
+    }
+}
+
+/// Where the item is for the first time, or null.
+pub ?usize positionOfItem<T : Equatable + Copyable>([]T items, T wanted)
+{
+    for (i in 0..items.length)
+    {
+        if (items[i] == wanted)
+        {
+            return i;
+        }
+    }
+    return null;
+}
+
+/// Where the wanted item is or would have to be put in sorted items, which
+/// is behind all that come before it.
+pub usize positionInSortedItems<T : Ordered>([]T items, T wanted)
+{
+    var usize start = 0;
+    var end = items.length;
+    while (start < end)
+    {
+        val middle = start + (end - start) / 2;
+        if (items[middle].isLessThan(&wanted))
+        {
+            start = middle + 1;
+        }
+        else
+        {
+            end = middle;
+        }
+    }
+    return start;
 }

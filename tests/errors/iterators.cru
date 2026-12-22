@@ -1,0 +1,58 @@
+// Loops over iterators, and what generic code can do with numbers.
+import std.texts;
+
+T negated<T : Number>(T value) { return -value; }          // error: 'T' may have no negative numbers
+T large<T : Number>() { return 200; }                      // error: not every type that 'T' can be holds this number
+T half<T : Number>(T value) { return value * 0.5; }        // error: expected a T
+T low<T : Real>(T value) { return value & 1; }             // error: '&' does not work on 'T'
+T shift<T : Number>(T value) { return value << 1; }        // error: '<<' works on integers
+char8 letter<T : Real>(T value) { return cast<char8>(value); } // error: there is no conversion from 'T' to 'char8'
+bool less<T : Ordered>(T a, T b) { return a < b; }         // error: '<' does not work on 'T'
+T twice<T : Integer>(T value) { return value * 2; }
+
+struct Letters : Iterable<string> {
+    [4]char8 letters;
+    ?string next(*var self) { return self.letters[..2]; }
+}
+string firstLetters(Letters letters) {
+    for (part in letters) {
+        return part;                                       // error: the result may point to 'iterator'
+    }
+    return "";
+}
+resource struct Text {
+    @escapes []var char8 letters;
+    string text(*self) { return self.letters; }
+    void release(self) { _ = self.letters; }
+}
+string gone(@escapes []var char8 letters) {
+    val text = Text { letters = letters };
+    defer text.release();
+    return text.text();                                    // error: the result may point to 'text'
+}
+struct Both { []char8 text; *[2]char8 letters; }
+struct Holder { [2]char8 letters; string text; Both both(*self) { return Both { text = self.text, letters = &self.letters }; } }
+string pointsInside(string text) {
+    val holder = Holder { letters = ['a', 'b'], text = text };
+    return holder.both().text;                             // error: the result may point to 'holder'
+}
+
+struct Numbers : Iterable<int32> { ?int32 next(*var self) { return null; } }
+struct Wrong : Iterable<int32> { ?int64 next(*var self) { return null; } } // error: 'next' differs
+resource struct Owner : Iterable<int32> {
+    ?int32 next(*var self) { return null; }
+    void release(self) { _ = self.number; }
+    int32 number;
+}
+
+int32 main() {
+    _ = twice(1.5);                                        // error: 'T' must be a type with 'Integer'
+    for (*item in Numbers {}) { _ = item; }                // error: what an iterator gives has no address
+    for (item in Numbers {}) { _ = item + "a"; }           // error: do not mix
+    val fixed = Numbers {};
+    for (item in &fixed) { _ = item; }                     // error: 'next' changes
+    var owner = Owner { number = 1 };
+    for (item in owner) { _ = item; }                      // error: may be a resource, which cannot be copied
+    owner.release();
+    return 0;
+}

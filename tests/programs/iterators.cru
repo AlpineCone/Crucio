@@ -1,0 +1,101 @@
+// Loops over iterators, and generic code for numbers.
+
+import std.console;
+import std.mathematics;
+import std.texts;
+import std.collections;
+struct Count<T : Integer> : Iterable<T> {
+    T current; T end;
+    ?T next(*var self) {
+        if (self.current >= self.end) { return null; }
+        self.current += 1;
+        return self.current - 1;
+    }
+}
+T sum<T : Number>([]T items) { var T total = 0; for (x in items) { total += x; } return total; }
+T average<T : Real>([]T items) { return sum(items) / cast<T>(items.length) * 1.5; }
+T sumAll<T : Number, I : Iterable<T>>(*var I items) { var T total = 0; for (x in items) { total = total + x; } return total; }
+T bits<T : Integer>(T x) { return (x << 3 | 1) & ~cast<T>(2) ^ truncate<T>(77); }
+int32 totalOf(*var Iterable<int32> all) { var t = 0; for (x in all) { t += x; } return t; }
+int32 f() {
+    var t = 0;
+    for (i, x in Count<int32> { current = 3, end = 9 }) { if (x == 5) { continue; } if (x == 8) { break; } t += x * cast<int32>(i); }
+    return t;
+}
+struct P { int32 key; int32 order; }
+int32 sorted() {
+    var list = collections.List<int32>.create(); defer list.release();
+    var uint32 seed = 7;
+    for (_ in 0..500) { seed = seed *% 1103515245 +% 12345; list.append(cast<int32>(seed >> 16 & 0xFF)); }
+    collections.sortItems(list.mutableItems());
+    for (i in 1..list.count()) { if (list.items()[i - 1] > list.items()[i]) { return 1; } }
+    var ps = collections.List<P>.create(); defer ps.release();
+    for (i in 0..300) { ps.append(P { key = i * 7 % 10, order = i }); }
+    collections.sortItemsBy(ps.mutableItems(), bool(*P a, *P b) { return a.key > b.key; });
+    val s = ps.items();
+    for (i in 1..s.length) { if (s[i-1].key < s[i].key || (s[i-1].key == s[i].key && s[i-1].order > s[i].order)) { return 2; } }
+    val at = collections.positionInSortedItems(list.items(), 100);
+    if (at > 0 && list.items()[at-1] >= 100 || list.items()[at] < 100) { return 3; }
+    return 0;
+}
+
+int32 sortedEarly = sorted();
+resource struct Handle { int32 number; void close(self) { closed += self.number; } }
+var int32 closed = 0;
+resource struct Handles : Iterable<Handle> {
+    int32 left;
+    ?Handle next(*var self) {
+        if (self.left == 0) { return null; }
+        self.left -= 1;
+        return Handle { number = self.left + 1 };
+    }
+    void release(self) { closed += 1000 * self.left; }
+}
+
+// What an iterator gives lives as long as the text, and not only as the loop.
+string longestPart(string text) {
+    var longest = text[..0];
+    for (part in texts.split(text, ",")) {
+        if (part == "stop") { return part; }
+        if (part.length > longest.length) { longest = part; }
+    }
+    return longest;
+}
+
+int32 main() {
+    val someParts = longestPart("a,bcd,ef");
+    console.printLine("{someParts}"); // prints: bcd
+    console.printLine("{f()} {comptime f()}"); // prints: 50 50
+    outer: for (a in Count<uint8> { current = 0, end = 3 }) { for (b in Count<int64> { current = 0, end = 3 }) { if (b == 2) { continue outer; } console.print("{a}{b} "); } }
+    val whole = [1,2,3]; val parts = [1.0, 2.0];
+    var c = Count<int32> { current = 0, end = 5 };
+    for (x in &var c) { if (x == 2) { break; } }
+    console.printLine("{c.current} {totalOf(&var c)} {sumAll<int32, Count<int32>>(&var c)}"); // prints: 00 01 10 11 20 21 3 7 0
+    console.printLine("{sum(whole[..])} {average(parts[..])} {bits<uint8>(5)}"); // prints: 6 2.25 100
+    var handles = Handles { left = 5 };
+    for (handle in &var handles) {
+        defer handle.close();
+        if (handle.number == 3) { break; }
+    }
+    handles.release();
+    console.printLine("{closed}"); // prints: 2012
+    console.printLine("{sorted()} {sortedEarly}"); // prints: 0 0
+
+    for (i, part in texts.split("a,b,,c", ",")) { console.print("{i}[{part}]"); }
+    for (line in texts.splitLines("a\r\nb\n\nc\n")) { console.print("<{line}>"); }
+    for (word in texts.splitWords("  hey  you\n there ")) { console.print("({word})"); }
+    for (code in texts.charactersOf("aé€😀\xFF")) { console.print("{cast<uint32>(code):x} "); }
+    console.printLine(""); // prints: 0[a]1[b]2[]3[c]<a><b><><c>(hey)(you)(there)61 e9 20ac 1f600 fffd
+    var builder = texts.TextBuilder.create();
+    defer builder.release();
+    val names = ["x", "y"];
+    builder.append("hi {names[0]}, {1.5} ");
+    builder.appendJoined(names[..], "-");
+    builder.appendReplaced(" a.b.c", ".", "::");
+    builder.appendCharacter('é');
+    console.printLine("{builder.text()}"); // prints: hi x, 1.5 x-y a::b::cé
+    float32 two = 2.0;
+    console.printLine("{mathematics.squareRootOf(two)} {comptime mathematics.squareRootOf(2.0)} {mathematics.powerOf(2.0, 10.0)}"); // prints: 1.4142135 1.4142135623730951 1024.0
+    console.printLine("{mathematics.infinity<float32>()} {mathematics.notANumber<float64>()} {mathematics.roundToNearest(-2.5)} {mathematics.absoluteValueOf(-2.5)}"); // prints: inf nan -3.0 2.5
+    return 0;
+}

@@ -6,7 +6,9 @@
 
 #include <algorithm>
 #include <bit>
+#include <cmath>
 #include <format>
+#include <map>
 #include <memory>
 #include <optional>
 #include <unordered_map>
@@ -1000,6 +1002,23 @@ private:
         return hash ^ hash >> 32;
     }
 
+    /// The mathematical functions of C that `std.mathematics` uses.
+    Value calculate(std::string_view name, const Value::Parts& arguments) {
+        using One = double (*)(double);
+        using Two = double (*)(double, double);
+        static const std::map<std::string_view, One> ones = {
+            {"sqrt", std::sqrt},   {"cbrt", std::cbrt}, {"exp", std::exp},     {"log", std::log},     {"log2", std::log2},
+            {"log10", std::log10}, {"sin", std::sin},   {"cos", std::cos},     {"tan", std::tan},     {"asin", std::asin},
+            {"acos", std::acos},   {"atan", std::atan}, {"floor", std::floor}, {"ceil", std::ceil},   {"trunc", std::trunc},
+            {"round", std::round}};
+        static const std::map<std::string_view, Two> twos = {
+            {"pow", std::pow}, {"atan2", std::atan2}, {"hypot", std::hypot}};
+        const double first = arguments[0].real().convertToDouble();
+        const double result = arguments.size() == 1 ? ones.at(name)(first)
+                                                    : twos.at(name)(first, arguments[1].real().convertToDouble());
+        return {.data = APFloat(result)};
+    }
+
     /// What is in memory before anything was stored there. It must not stop the
     /// interpreter if it is used all the same.
     Value garbage(const Type* type) {
@@ -1047,6 +1066,10 @@ private:
             if (std::optional<Value> managed = manageMemory(function, arguments, range)) {
                 return std::move(*managed);
             }
+        }
+        if (function.isExtern && function.module != nullptr && function.module->isLibrary &&
+            function.module->name == "std.mathematics") {
+            return calculate(function.name, arguments);
         }
         if (function.isExtern) {
             fail(range, std::format("'{}' belongs to C, which cannot run while compiling", function.name));

@@ -77,6 +77,9 @@ bool link(const LinkOptions& options, const llvm::Triple& triple, std::string& p
     for (const std::string& library : options.libraries) {
         arguments.push_back("-l" + library);
     }
+    if (!triple.isOSDarwin() && !triple.isOSWindows()) {
+        arguments.insert(arguments.end(), {"-Wl,--as-needed", "-lm", "-Wl,--no-as-needed"}); // For std.mathematics.
+    }
     std::vector<const char*> pointers;
     for (const std::string& argument : arguments) {
         pointers.push_back(argument.c_str());

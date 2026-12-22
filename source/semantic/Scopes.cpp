@@ -4,6 +4,7 @@
 #include <climits>
 #include <format>
 #include <map>
+#include <set>
 #include <utility>
 
 namespace crucio {
@@ -102,6 +103,7 @@ private:
     const std::function<void(const Type*)>& prepare;
     std::map<const Local*, Variable> variables;
     std::map<const Type*, bool> holders;
+    std::map<std::pair<const Type*, const Type*>, bool> reaches; ///< See mayPointInto().
     std::vector<ScopeProblem> problems;
     bool hasChanged = false;
     bool isReporting = false;
@@ -170,7 +172,8 @@ private:
     }
 
     void report(SourceRange range, std::string message, std::string hint) {
-        if (isReporting) {
+        const auto isKnown = [&](const ScopeProblem& one) { return one.range.begin == range.begin && one.message == message; };
+        if (isReporting && std::ranges::none_of(problems, isKnown)) {
             problems.push_back({range, std::move(message), std::move(hint)});
         }
     }
@@ -214,6 +217,75 @@ private:
             }
         }
         return holders[type] = result;
+    }
+
+    /// Whether a value of the type can be an address inside of a variable of the
+    /// type `target`. A resource counts as if what it owns was inside of it. A
+    /// pointer to bytes can go anywhere, because `unsafe` code makes such ones.
+    bool mayPointInto(const Type* type, const Type* target) {
+        const auto [known, isNew] = reaches.try_emplace({type, target}, true);
+        if (isNew) {
+            std::set<const Type*> parts;
+            std::set<const Type*> visited;
+            known->second = !addParts(target, parts) || pointsTo(type, parts, visited);
+        }
+        return known->second;
+    }
+
+    /// Collects the types of all that is inside of a value, without what it
+    /// points to. Returns false for a resource.
+    bool addParts(const Type* type, std::set<const Type*>& parts) {
+        if (!parts.insert(type).second) {
+            return true;
+        }
+        const auto addAll = [&](const auto& all) {
+            return std::ranges::all_of(all, [&](const Type* one) { return addParts(one, parts); });
+        };
+        switch (type->kind) {
+        case TypeKind::Array:
+        case TypeKind::Optional: return addParts(type->element, parts);
+        case TypeKind::Result: return addParts(type->element, parts) && addParts(type->failure, parts);
+        case TypeKind::Struct:
+            prepare(type);
+            return (type->structure->declaration == nullptr || !type->structure->declaration->isResource) &&
+                   std::ranges::all_of(type->structure->fields, [&](const Field& field) { return addParts(field.type, parts); });
+        case TypeKind::Enum:
+            prepare(type);
+            return (type->enumeration->declaration == nullptr || !type->enumeration->declaration->isResource) &&
+                   std::ranges::all_of(type->enumeration->variants, [&](const Variant& variant) { return addAll(variant.payload); });
+        default: return true;
+        }
+    }
+
+    /// Whether a pointer to one of the parts can be found from a value.
+    bool pointsTo(const Type* type, const std::set<const Type*>& parts, std::set<const Type*>& visited) {
+        if (!visited.insert(type).second) {
+            return false;
+        }
+        switch (type->kind) {
+        case TypeKind::Pointer:
+        case TypeKind::Slice: {
+            const Type* const element = type->element;
+            const bool isByte = element->is(TypeKind::Integer) && element->bits == 8 && !element->isSigned;
+            return element->is(TypeKind::Void) || isByte || parts.contains(element) || pointsTo(element, parts, visited);
+        }
+        case TypeKind::Capturing:
+        case TypeKind::InterfacePointer: return true;
+        case TypeKind::Array:
+        case TypeKind::Optional: return pointsTo(type->element, parts, visited);
+        case TypeKind::Result: return pointsTo(type->element, parts, visited) || pointsTo(type->failure, parts, visited);
+        case TypeKind::Struct:
+            prepare(type);
+            return type->structure->hidesPointer || std::ranges::any_of(type->structure->fields, [&](const Field& field) {
+                       return !field.isEscaping && pointsTo(field.type, parts, visited);
+                   });
+        case TypeKind::Enum:
+            prepare(type);
+            return std::ranges::any_of(type->enumeration->variants, [&](const Variant& variant) {
+                return std::ranges::any_of(variant.payload, [&](const Type* data) { return pointsTo(data, parts, visited); });
+            });
+        default: return false;
+        }
     }
 
     void update(Variable& variable, const Reach& value) {
@@ -351,7 +423,7 @@ private:
         for (size_t i = 0; i < expr->items.size(); ++i) {
             const Expr* argument = expr->items[i];
             const Reach value = visitArgument(argument);
-            result = either(result, value);
+            result = either(result, called != nullptr ? resultFrom(argument, value, expr->type) : value);
             if (called != nullptr && i < called->parameters.size() && called->parameters[i]->isEscaping &&
                 value.shortest != always && !expr->inUnsafe) {
                 reportEscape(value, argument->range,
@@ -365,6 +437,21 @@ private:
         result.longest = always;
         result.parameter = nullptr;
         return result;
+    }
+
+    /// What the result of a call may point to because of one argument. If that
+    /// is the address of a variable, and the result cannot be a pointer into
+    /// it, it was read from there: `it.next()` gives what `it` points to.
+    Reach resultFrom(const Expr* argument, const Reach& value, const Type* type) {
+        while (argument->kind == ExprKind::Convert && argument->conversion != Conversion::Reinterpret) {
+            argument = argument->a;
+        }
+        if ((argument->kind != ExprKind::Address && argument->kind != ExprKind::ArraySlice) ||
+            argument->a->kind == ExprKind::Temporary || mayPointInto(type, argument->a->type)) {
+            return value;
+        }
+        const Reach content = placeOf(argument->a).content;
+        return canHold(argument->a->type) ? content : Reach{};
     }
 
     /// The function that is called keeps the same rules, so through an address
@@ -505,7 +592,10 @@ private:
     bool isPassed(const Reach& reach) {
         return reach.source != nullptr && reach.shortest != caller && reach.shortest == variables[reach.source].passed;
     }
-    static std::string_view name(const Reach& reach) { return reach.source != nullptr ? reach.source->name : "this"; }
+    static std::string_view name(const Reach& reach) {
+        const std::string_view name = reach.source != nullptr ? reach.source->name : "this";
+        return name.substr(0, name.find(" #")); // Hidden variables have a number.
+    }
 
     /// Reports a value that goes to a place where only what lives always may be.
     void reportEscape(const Reach& value, SourceRange range, const std::string& reason) {

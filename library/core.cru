@@ -12,6 +12,24 @@ pub interface Ordered : Copyable
     bool isLessThan(*self, *Self other);
 }
 
+/// Numbers. In generic code this allows '+', '-', '*', '/', '%', '<' and the
+/// like, 'cast', and literals from 0 to 127.
+pub interface Number : Ordered, Equatable {}
+
+/// Numbers without a fraction. This also allows '&', '|', '^', '~', shifts,
+/// '+%', '-%', '*%' and 'truncate'.
+pub interface Integer : Number {}
+
+/// Numbers with a fraction. This also allows literals such as '0.5'.
+pub interface Real : Number {}
+
+/// Gives one item after the other. A 'for' loop works on types with this.
+pub interface Iterable<Item>
+{
+    /// Returns null when there are no more.
+    ?Item next(*var self);
+}
+
 /// Puts another value in a place, and returns the one that was there. This is
 /// how a resource gets out of a field or an array.
 pub T replaceValue<T>(*var T place, @escapes T value)

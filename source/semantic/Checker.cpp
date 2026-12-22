@@ -1256,6 +1256,17 @@ private:
 
     static bool isOrdered(const Type* type) { return type->isNumber() || type->is(TypeKind::Character); }
 
+    // A parameter of generic code counts as a number if it says so.
+    bool isNumeric(const Type* type) {
+        return type->isNumber() || (type->is(TypeKind::Parameter) && hasInterface(*type->info, "Number"));
+    }
+    bool isIntegral(const Type* type) {
+        return type->is(TypeKind::Integer) || (type->is(TypeKind::Parameter) && hasInterface(*type->info, "Integer"));
+    }
+    bool isReal(const Type* type) {
+        return type->is(TypeKind::Float) || (type->is(TypeKind::Parameter) && hasInterface(*type->info, "Real"));
+    }
+
     bool implements(const Type* type, const TypeInfo& interface) {
         if (type->isError()) {
             return true;
@@ -1265,6 +1276,10 @@ private:
         }
         if (isCore(interface, "Equatable")) {
             return isComparable(type);
+        }
+        if ((isCore(interface, "Number") && type->isNumber()) || (isCore(interface, "Integer") && type->is(TypeKind::Integer)) ||
+            (isCore(interface, "Real") && type->is(TypeKind::Float))) {
+            return true;
         }
         if ((isCore(interface, "Ordered") && isOrdered(type)) || (isCore(interface, "Formattable") && isWritable(type))) {
             return true;
@@ -3377,13 +3392,20 @@ private:
 
     Stmt* checkFor(const ForStmt& node) {
         checkLabel(node.label);
+        Expr* sequence = nullptr;
+        if (!node.isRange) {
+            sequence = settle(checkValue(node.sequence, nullptr));
+            if (givesItems(sequence->type)) {
+                return checkIteration(node, sequence);
+            }
+        }
         Stmt* stmt = makeStmt(node.isRange ? StmtKind::ForRange : StmtKind::ForEach, rangeOf(&node));
         const size_t scope = body.locals.size();
         const Type* itemType = types.error;
         if (node.isRange) {
             itemType = checkRange(node, *stmt);
         } else {
-            itemType = checkSequence(node, *stmt);
+            itemType = checkSequence(node, *stmt, sequence);
         }
         if (node.index) {
             if (node.isRange) {
@@ -3415,7 +3437,7 @@ private:
             return types.error;
         }
         const Type* type = low->type;
-        if (!type->isError() && !type->is(TypeKind::Integer) && !type->is(TypeKind::Character)) {
+        if (!type->isError() && !isIntegral(type) && !type->is(TypeKind::Character)) {
             error(low->range, "a range counts integers or characters, not {}", quoted(type));
             return types.error;
         }
@@ -3424,8 +3446,137 @@ private:
         return type;
     }
 
-    const Type* checkSequence(const ForStmt& node, Stmt& stmt) {
-        Expr* sequence = settle(checkValue(node.sequence, nullptr));
+    /// Whether the type declares 'Iterable', or is a pointer to one that does.
+    bool givesItems(const Type* type) {
+        const auto isIterable = [&](const TypeInfo* one) {
+            const auto* interface = as<InterfaceDecl>(one->origin);
+            return one->module == &set.core && interface != nullptr && interface->name.text == "Iterable";
+        };
+        if (type->is(TypeKind::InterfacePointer)) {
+            resolveBases(*type->element->info);
+            return isIterable(type->element->info) || std::ranges::any_of(type->element->info->interfaces, isIterable);
+        }
+        if (type->is(TypeKind::Pointer)) {
+            type = type->element;
+        }
+        TypeInfo* const info = type->is(TypeKind::Struct) ? static_cast<TypeInfo*>(type->structure)
+                               : type->is(TypeKind::Enum) ? type->enumeration
+                               : type->is(TypeKind::Parameter) ? type->info
+                                                               : nullptr;
+        if (info == nullptr) {
+            return false;
+        }
+        resolveBases(*info);
+        return std::ranges::any_of(info->interfaces, isIterable);
+    }
+
+    /// A local that the code cannot name.
+    Stmt* declareHidden(Expr* value, bool isMutable, const Name& place) {
+        Stmt* stmt = makeStmt(StmtKind::Local, value->range);
+        const Name name{program.texts.emplace_back(std::format("iterator #{}", program.texts.size())), place.token};
+        stmt->local = declareLocal(name, value->type, isMutable);
+        stmt->value = value;
+        return stmt;
+    }
+
+    Expr* localValue(Local* local, SourceRange range) {
+        Expr* value = make(ExprKind::Local, local->type, range);
+        value->local = local;
+        return value;
+    }
+
+    /// 'for (item in iterator) { ... }' is
+    /// '{ var it = iterator; while (true) { val next = it.next(); if (next == null) { break; } ... } }'.
+    Stmt* checkIteration(const ForStmt& node, Expr* sequence) {
+        const SourceRange range = rangeOf(&node);
+        const bool isPointer = sequence->type->is(TypeKind::Pointer) || sequence->type->is(TypeKind::InterfacePointer);
+        if (!isPointer && !isCopyable(sequence->type) && isPlace(sequence)) {
+            errorWithHint(sequence->range, std::format("{} may be a resource, which cannot be copied", quoted(sequence->type)),
+                          "loop over '&var ...'");
+            return nullptr;
+        }
+        if (node.item.kind != BindingKind::Value) {
+            error(rangeOf(node.item.name), "what an iterator gives has no address");
+        }
+        const size_t scope = body.locals.size();
+        const Facts before = body.present;
+        const bool reachable = body.isReachable;
+        std::vector<Stmt*> outside{declareHidden(sequence, !isPointer, node.item.name)};
+        Stmt* counter = nullptr;
+        if (node.index) {
+            counter = declareHidden(typedInteger(APSInt(literalBits, false), types.usize, range), true, node.index);
+            outside.push_back(counter);
+        }
+
+        Stmt* loop = makeStmt(StmtKind::While, range);
+        loop->value = booleanExpr(true, range);
+        body.loops.push_back({loop, node.label.text, false, {}});
+        const size_t inner = body.locals.size();
+        const auto at = [&](auto* expr) {
+            expr->firstToken = node.sequence->firstToken;
+            expr->endToken = node.sequence->endToken;
+            return expr;
+        };
+        auto* iterator = at(program.arena.create<NameExpr>());
+        iterator->name = {outside[0]->local->name, node.sequence->firstToken};
+        auto* method = at(program.arena.create<MemberExpr>());
+        method->base = iterator;
+        method->name = {"next", node.sequence->firstToken};
+        auto* call = at(program.arena.create<CallExpr>());
+        call->callee = method;
+        Expr* next = settle(checkValue(call, nullptr));
+        std::vector<Stmt*> inside;
+        const Type* itemType = types.error;
+        Expr* item = next;
+        if (next->type->is(TypeKind::Optional)) {
+            Stmt* kept = declareHidden(next, false, node.item.name);
+            inside.push_back(kept);
+            Stmt* test = makeStmt(StmtKind::If, range);
+            test->value = binaryOperation(BinaryOperator::Equal, localValue(kept->local, range),
+                                          make(ExprKind::Null, next->type, range), range);
+            Stmt* leave = makeStmt(StmtKind::Break, range);
+            leave->loop = loop;
+            test->body = makeStmt(StmtKind::Block, range);
+            test->body->statements = program.arena.copy(std::vector<Stmt*>{leave});
+            inside.push_back(test);
+            itemType = next->type->element;
+            item = convert(localValue(kept->local, range), Conversion::Unwrap, itemType);
+        }
+        if (counter != nullptr) {
+            Stmt* index = makeStmt(StmtKind::Local, range);
+            index->local = declareLocal(node.index, types.usize, false);
+            index->value = localValue(counter->local, range);
+            inside.push_back(index);
+            Stmt* step = makeStmt(StmtKind::Assign, range);
+            step->target = localValue(counter->local, range);
+            step->value = typedInteger(APSInt(APInt(literalBits, 1), false), types.usize, range);
+            step->isCompound = true;
+            step->binary = BinaryOperator::Add;
+            inside.push_back(step);
+        }
+        Stmt* local = makeStmt(StmtKind::Local, range);
+        local->local = declareLocal(node.item.name, itemType, false);
+        local->value = item;
+        if (node.item.name.text == "_") {
+            local->kind = StmtKind::Expr;
+        }
+        inside.push_back(local);
+        inside.push_back(checkBlock(*node.body));
+        body.locals.resize(inner);
+        loop->body = makeStmt(StmtKind::Block, range);
+        loop->body->statements = program.arena.copy(inside);
+        body.loops.pop_back();
+
+        outside.push_back(loop);
+        Stmt* stmt = makeStmt(StmtKind::Block, range);
+        stmt->statements = program.arena.copy(outside);
+        body.present = before;
+        body.isReachable = reachable;
+        body.locals.resize(scope);
+        return stmt;
+    }
+
+    const Type* checkSequence(const ForStmt& node, Stmt& stmt, Expr* sequence) {
         const Type* type = sequence->type;
         bool isAddress = false;
         bool isMutable = false;
@@ -3442,7 +3593,7 @@ private:
             return type;
         }
         if (!type->is(TypeKind::Array) && !type->is(TypeKind::Slice)) {
-            error(sequence->range, "a loop goes over a range, an array or a slice, not {}", quoted(type));
+            error(sequence->range, "a loop goes over a range, an array, a slice or an iterator, not {}", quoted(type));
             return types.error;
         }
         const Type* element = type->element;
@@ -3677,6 +3828,17 @@ private:
 
     Expr* coerceLiteral(Expr* value, const Type* type) {
         const SourceRange range = value->range;
+        if (type->is(TypeKind::Parameter)) {
+            if (value->type->is(TypeKind::Character) || !(value->kind == ExprKind::Float ? isReal(type) : isNumeric(type))) {
+                return nullptr;
+            }
+            if (value->kind == ExprKind::Integer && (value->integer->isNegative() ? !isReal(type) : value->integer->getActiveBits() > 7)) {
+                errorWithHint(range, std::format("not every type that {} can be holds this number", quoted(type)),
+                              "numbers from 0 to 127 always fit; use 'cast' for others");
+                return errorExpr(range);
+            }
+            return make(ExprKind::Unknown, type, range);
+        }
         if (value->kind == ExprKind::Float) {
             if (!type->is(TypeKind::Float)) {
                 return nullptr;
@@ -3890,12 +4052,11 @@ private:
         if (isPlainEnum(from) && to->is(TypeKind::Integer)) {
             return true;
         }
-        const auto isPlain = [](const Type* type) {
-            return type->isNumber() || type->is(TypeKind::Character);
+        const auto isPlain = [this](const Type* type) {
+            return isNumeric(type) || type->is(TypeKind::Character);
         };
-        return isPlain(from) && isPlain(to) &&
-               !(from->is(TypeKind::Character) && to->is(TypeKind::Float)) &&
-               !(from->is(TypeKind::Float) && to->is(TypeKind::Character));
+        return isPlain(from) && isPlain(to) && !(from->is(TypeKind::Character) && isNumeric(to) && !isIntegral(to)) &&
+               !(isNumeric(from) && !isIntegral(from) && to->is(TypeKind::Character));
     }
 
     /// Brings two operands to one type, or reports that this is impossible.
@@ -5527,7 +5688,7 @@ private:
             return coerce(index, types.usize);
         }
         index = settle(index);
-        if (!index->type->is(TypeKind::Integer) && !index->type->isError()) {
+        if (!isIntegral(index->type) && !index->type->isError()) {
             error(index->range, "an index is an integer, not {}", quoted(index->type));
             return errorExpr(index->range);
         }
@@ -5858,7 +6019,8 @@ private:
             return place(convert(value, Conversion::Reinterpret, type), range);
         }
         if (name == "truncate") {
-            if (!from->is(TypeKind::Integer) || !type->is(TypeKind::Integer) || type->bits > from->bits) {
+            const bool isKnown = !isAbstract(from) && !isAbstract(type);
+            if (!isIntegral(from) || !isIntegral(type) || (isKnown && type->bits > from->bits)) {
                 error(range, "'truncate' makes an integer shorter, and cannot turn {} into {}", quoted(from),
                       quoted(type));
                 return errorExpr(range);
@@ -5885,7 +6047,7 @@ private:
             error(range, "no value of {} has this number", quoted(type));
             return errorExpr(range);
         }
-        if (value->kind == ExprKind::Integer && !type->is(TypeKind::Float)) {
+        if (value->kind == ExprKind::Integer && !type->is(TypeKind::Float) && !isAbstract(type)) {
             const APSInt number = widened(*value->integer);
             if (!fits(number, type)) {
                 error(range, "this value does not fit in {}", quoted(type));
@@ -6161,8 +6323,8 @@ private:
         if (type->isError()) {
             return errorExpr(range);
         }
-        const bool isInteger = type->is(TypeKind::Integer);
-        const bool valid = node.op == UnaryOperator::Negate       ? type->isNumber()
+        const bool isInteger = isIntegral(type);
+        const bool valid = node.op == UnaryOperator::Negate       ? isNumeric(type)
                            : node.op == UnaryOperator::Complement ? isInteger
                                                                   : type->is(TypeKind::Bool);
         if (!valid) {
@@ -6170,7 +6332,12 @@ private:
                   value->isUntyped ? describeLiteral(value) : quoted(type));
             return errorExpr(range);
         }
-        if (node.op == UnaryOperator::Negate && isInteger && !value->isUntyped && !type->isSigned) {
+        if (node.op == UnaryOperator::Negate && isAbstract(type) && !isReal(type)) {
+            errorWithHint(range, std::format("{} may have no negative numbers", quoted(type)),
+                          "subtract from 0, which traps if there are none");
+            return errorExpr(range);
+        }
+        if (node.op == UnaryOperator::Negate && type->is(TypeKind::Integer) && !value->isUntyped && !type->isSigned) {
             errorWithHint(range, std::format("{} cannot be negative", withArticle(type)),
                           "write '0 -% x' for the bit pattern");
             return errorExpr(range);
@@ -6298,15 +6465,16 @@ private:
 
         const Type* type = left->type;
         const bool isEquality = op == BinaryOperator::Equal || op == BinaryOperator::NotEqual;
-        const bool isInteger = type->is(TypeKind::Integer);
+        const bool isInteger = isIntegral(type);
+        const bool isNumber = isNumeric(type);
         const bool valid = isNullTest                ? true
                            : isEquality              ? isComparable(type)
-                           : isComparison(op)        ? type->isNumber() || type->is(TypeKind::Character)
+                           : isComparison(op)        ? isNumber || type->is(TypeKind::Character)
                            : isBitwise(op)           ? isInteger || type->is(TypeKind::Bool)
                            : isWrapping(op)          ? isInteger
                            : op == BinaryOperator::Subtract
-                               ? type->isNumber() || type->is(TypeKind::Character)
-                               : type->isNumber();
+                               ? isNumber || type->is(TypeKind::Character)
+                               : isNumber;
         if (!valid) {
             error(range, "'{}' does not work on {}", spelling(op), quoted(type));
             return errorExpr(range);
@@ -6338,12 +6506,11 @@ private:
         if (left->kind == ExprKind::Error || right->kind == ExprKind::Error) {
             return errorExpr(range);
         }
-        if (!left->type->is(TypeKind::Integer) || left->kind == ExprKind::Float ||
-            !right->type->is(TypeKind::Integer)) {
+        if (!isIntegral(left->type) || left->kind == ExprKind::Float || !isIntegral(right->type)) {
             error(range, "'{}' works on integers", spelling(op));
             return errorExpr(range);
         }
-        const unsigned width = isLiteral ? 128 : left->type->bits;
+        const unsigned width = isLiteral ? 128 : isAbstract(left->type) ? 8 : left->type->bits;
         if (right->kind == ExprKind::Integer) {
             if (right->integer->isNegative() || right->integer->getActiveBits() > 32 ||
                 right->integer->getZExtValue() >= width) {

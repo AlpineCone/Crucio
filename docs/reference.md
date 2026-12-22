@@ -239,7 +239,7 @@ while (queue.length() > 0) { step(); }
 
 - `0..10` stops at 9, and `0..=10` includes 10.
 - `for (i, item in items)` also gives the index, as a `usize`.
-- `for` works on ranges, arrays, slices and types that declare `Iterable`.
+- `for` works on ranges, arrays, slices and iterators. An iterator declares `Iterable<Item>` and has `?Item next(*var self)`, which gives `null` at the end. The loop uses a copy of it, or the original after `for (item in &var iterator)`.
 - `break` and `continue` may name a labeled loop.
 
 ### 5.1 switch
@@ -421,6 +421,9 @@ These need no import:
 | `Copyable` | All types except resources, without declaring it |
 | `Equatable` | All types that `==` works on, without declaring it |
 | `Ordered` | Numbers and characters, and types that declare it and have `bool isLessThan(*self, *Self other)`. It includes `Copyable` |
+| `Number` | All numbers. It includes `Ordered` and `Equatable` |
+| `Integer`, `Real` | Numbers without and with a fraction. Both include `Number` |
+| `Iterable<Item>` | Types that declare it, for [loops](#5-statements) |
 | `Formattable` | Everything that can stand in a text, see [Text formatting](#12-text-formatting) |
 
 ### 7.5 Aliases
@@ -536,7 +539,7 @@ A pointer, slice or capturing function is *scoped* when it is derived from the a
 
 1. A scoped value cannot be stored in a global, on the heap, or in a variable that lives longer than its source.
 2. A scoped value from a local cannot be returned.
-3. A value returned from a call is scoped to the shortest-lived of the scoped arguments, if its type can hold a pointer.
+3. A value returned from a call is scoped to the shortest-lived of the scoped arguments, if its type can hold a pointer. An argument that is the address of a variable counts by what that variable points to, when the result has no type that could point into the variable. So the parts that an iterator gives live as long as the text it goes over. This is not done for resources, whose memory ends with them.
 4. A struct that holds a scoped value is scoped too.
 5. Storing through a parameter counts as storing somewhere longer-lived. Only what was read through the same parameter can be stored there again, so `items[0] = items[1]` works.
 6. A pointer that is read through a scoped pointer is scoped too, because the caller may have put the address of a local there.
@@ -611,6 +614,17 @@ Buffer<int32, 64> buffer = createBuffer();
 - Type arguments are worked out from the call where possible: from the arguments, then from the type that the result must have. Otherwise write them, as in `max<int64>(3, 7)`.
 - Methods can have generic parameters of their own. `Buffer<int32, 64>.create()` calls a function of a generic type.
 - `T : A + B` requires both interfaces. The body may use only what those interfaces promise, plus moving and taking addresses, so it is checked once and callers see errors at their own call.
+- Numbers in generic code can be used like this:
+
+```crucio
+T average<T : Real>([]T items) {
+    var T total = 0;
+    for (item in items) { total += item; }
+    return total / cast<T>(items.length);
+}
+```
+
+  `Number` allows the arithmetic operators, comparisons, `cast` and literals from 0 to 127, which every number type holds. `Integer` adds the bit operators, shifts, the wrapping operators, ranges and `truncate`. `Real` adds literals with a fraction and unary `-`.
 - Without `Copyable`, a value of type `T` is treated as a resource. All types except resources declare `Copyable`.
 - Each set of arguments is compiled separately. A method of a generic type is compiled only where it is used, so `compileError` in one reports only programs that call it.
 - A value parameter is an integer, a `bool` or a character. A value argument is a literal or the name of a compile-time value.
@@ -722,6 +736,46 @@ Names in the standard library are whole words that say what something does.
 | `formatIntoBuffer(buffer, text)` | Puts a text together in a `[]var char8`, and returns it, or `null` if it does not fit |
 | `TextBufferWriter.fromBuffer(buffer)` | A `TextWriter` for such a buffer, with `writtenText()` and `isIncomplete()` |
 
+`std.texts` works with text in UTF-8. Positions and lengths count bytes. What it returns is a part of the text it was given, and nothing is allocated.
+
+| In `std.texts` | |
+| --- | --- |
+| `contains`, `startsWith`, `endsWith`, `positionOf`, `lastPositionOf` | Searching. A position is `null` when the text is not there |
+| `trimSpaces`, `trimSpacesAtStart`, `trimSpacesAtEnd` | Without the spaces and ends of lines around it |
+| `split(text, separator)`, `splitLines(text)`, `splitWords(text)` | Iterators for a loop |
+| `splitAtFirst(text, separator)`, `splitAtLast` | The text `before` and `after` a separator, or `null` |
+| `charactersOf(text)`, `isUtf8(text)` | The code points, as `char32`. Wrong bytes give U+FFFD |
+| `readInteger<T>(text)`, `readIntegerWithBase<T>(text, base)`, `readReal<T>(text)` | Numbers. The error is `.Empty`, `.WrongCharacter(position)` or `.TooLarge` |
+| `comesBefore(first, second)`, `isEqualIgnoringAsciiCase` | Comparing |
+| `isSpace`, `isAsciiDigit`, `isAsciiLetter`, `toAsciiLowercase`, `toAsciiUppercase` | For one `char8` |
+| `TextBuilder` | A text that grows, with `append("{x}")`, `appendJoined(texts, separator)`, `appendReplaced(text, wanted, replacement)`, `text()` and `release()` |
+
+```crucio-statements
+for (line in texts.splitLines(settings)) {
+    val setting = texts.splitAtFirst(line, "=") ?? continue;
+    if (texts.trimSpaces(setting.before) == "width") {
+        width = try texts.readInteger<int32>(texts.trimSpaces(setting.after));
+    }
+}
+```
+
+### Mathematics
+
+| In `std.mathematics` | |
+| --- | --- |
+| `minimumOf`, `maximumOf`, `limitToRange`, `absoluteValueOf` | For all numbers |
+| `tryAdd`, `trySubtract`, `tryMultiply`, `tryCast<T>` | The result, or `null` if it does not fit |
+| `smallestValue<T>()`, `largestValue<T>()`, `isSigned<T>()` | About integer types |
+| `divideRoundingDown`, `remainderRoundingDown`, `integerPowerOf`, `greatestCommonDivisor` | |
+| `countOneBits`, `countLeadingZeroBits`, `countTrailingZeroBits` | |
+| `squareRootOf`, `cubeRootOf`, `powerOf`, `exponentialOf`, `naturalLogarithmOf`, `binaryLogarithmOf`, `decimalLogarithmOf` | |
+| `sineOf`, `cosineOf`, `tangentOf`, `arcSineOf`, `arcCosineOf`, `arcTangentOf`, `angleOfPoint(x, y)`, `distanceOfPoint(x, y)` | Angles are in radians. `radiansFromDegrees` and `degreesFromRadians` convert |
+| `roundDown`, `roundUp`, `roundToNearest`, `roundTowardZero` | The result is still a number with a fraction |
+| `isNotANumber`, `isFinite`, `infinity<T>()`, `notANumber<T>()` | |
+| `pi`, `eulerNumber` | |
+
+All of these also run while compiling. Results of functions such as `sineOf` may differ there in the last digit, because each system calculates them in its own way.
+
 | In `std.operatingSystem` | |
 | --- | --- |
 | `writeTextToFile(fileNumber, text)` | Writes to an open file, such as `standardOutput` or `standardErrorOutput`. Returns whether that worked |
@@ -779,6 +833,12 @@ int32 countWords(@escapes []string words) {
 
 ```crucio-statements
 defer files.releaseEach(void(File file) { file.close(); });
+```
+
+- `sortItems(items)` sorts a `[]var T`, `sortItemsBy(items, comesBefore)` does it in another order, and `reverseItems`, `swapItems`, `positionOfItem` and `positionInSortedItems` work on slices as well. Items that are equal keep their order.
+
+```crucio-statements
+collections.sortItemsBy(people.mutableItems(), bool(*Person a, *Person b) { return a.age < b.age; });
 ```
 
 - When there is no more memory, the program stops. `tryMakeRoomFor(count)` of a list returns `false` instead, and after it returned `true` that many values can be added.

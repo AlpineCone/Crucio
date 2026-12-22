@@ -1,0 +1,368 @@
+// Calculations with numbers.
+//
+// Angles are in radians. The functions for numbers with a fraction calculate
+// with 'float64', and round the result to the type that they were given.
+
+pub float64 pi = 3.14159265358979323846264338327950288;
+
+/// The base of the natural logarithm.
+pub float64 eulerNumber = 2.71828182845904523536028747135266250;
+
+extern "C"
+{
+    float64 sqrt(float64 x);
+    float64 cbrt(float64 x);
+    float64 pow(float64 x, float64 y);
+    float64 exp(float64 x);
+    float64 log(float64 x);
+    float64 log2(float64 x);
+    float64 log10(float64 x);
+    float64 sin(float64 x);
+    float64 cos(float64 x);
+    float64 tan(float64 x);
+    float64 asin(float64 x);
+    float64 acos(float64 x);
+    float64 atan(float64 x);
+    float64 atan2(float64 y, float64 x);
+    float64 floor(float64 x);
+    float64 ceil(float64 x);
+    float64 trunc(float64 x);
+    float64 round(float64 x);
+    float64 hypot(float64 x, float64 y);
+}
+
+// ------------------------------------------------------------ all numbers
+
+/// The smaller of two numbers.
+pub N minimumOf<N : Number>(N first, N second)
+{
+    return if (second < first) second else first;
+}
+
+/// The larger of two numbers.
+pub N maximumOf<N : Number>(N first, N second)
+{
+    return if (first < second) second else first;
+}
+
+/// The number, or the end of the range that it lies outside of.
+pub N limitToRange<N : Number>(N value, N lowest, N highest)
+{
+    return if (value < lowest) lowest else if (highest < value) highest else value;
+}
+
+/// The number without its sign. This traps for the lowest value of a signed
+/// integer, because its opposite does not fit.
+pub N absoluteValueOf<N : Number>(N value)
+{
+    return if (value < 0) 0 - value else if (value == 0) 0 else value;
+}
+
+// ------------------------------------------------------------ integers
+
+/// The smallest number that the type holds.
+pub I smallestValue<I : Integer>()
+{
+    return if (isSigned<I>()) cast<I>(1) << cast<uint32>(sizeOf<I>() * 8 - 1) else 0;
+}
+
+/// The largest number that the type holds.
+pub I largestValue<I : Integer>()
+{
+    return ~smallestValue<I>();
+}
+
+/// Whether the type has negative numbers.
+pub bool isSigned<I : Integer>()
+{
+    return cast<I>(0) -% 1 < 0;
+}
+
+/// Converts to another type, or gives null if the number does not fit there.
+pub ?To tryCast<To : Integer, From : Integer>(From value)
+{
+    if (value < 0)
+    {
+        if (cast<int128>(value) < cast<int128>(smallestValue<To>()))
+        {
+            return null;
+        }
+    }
+    else if (cast<uint128>(value) > cast<uint128>(largestValue<To>()))
+    {
+        return null;
+    }
+    return cast<To>(value);
+}
+
+/// The sum, or null if it does not fit.
+pub ?I tryAdd<I : Integer>(I first, I second)
+{
+    val sum = first +% second;
+    if (if (second < 0) sum >= first else sum < first)
+    {
+        return null;
+    }
+    return sum;
+}
+
+/// The difference, or null if it does not fit.
+pub ?I trySubtract<I : Integer>(I first, I second)
+{
+    val difference = first -% second;
+    if (if (second < 0) difference <= first else difference > first)
+    {
+        return null;
+    }
+    return difference;
+}
+
+/// The product, or null if it does not fit.
+pub ?I tryMultiply<I : Integer>(I first, I second)
+{
+    if (first == 0 || second == 0)
+    {
+        return 0;
+    }
+    val lowest = smallestValue<I>();
+    if (isSigned<I>() && ((first == lowest && second != 1) || (second == lowest && first != 1)))
+    {
+        return null;
+    }
+    val product = first *% second;
+    return if (product != lowest && product / second == first || product == lowest && isLowestProduct(first, second)) product else null;
+}
+
+/// Whether the product is the lowest number and did not wrap around to it.
+bool isLowestProduct<I : Integer>(I first, I second)
+{
+    val lowest = smallestValue<I>();
+    if (!isSigned<I>() || (first < 0) == (second < 0))
+    {
+        return false;
+    }
+    return lowest % second == 0 && lowest / second == first;
+}
+
+/// The quotient, rounded down. '/' rounds toward zero.
+pub I divideRoundingDown<I : Integer>(I dividend, I divisor)
+{
+    val quotient = dividend / divisor;
+    return if (dividend % divisor != 0 && (dividend < 0) != (divisor < 0)) quotient - 1 else quotient;
+}
+
+/// What is left after 'divideRoundingDown'. It has the sign of the divisor.
+pub I remainderRoundingDown<I : Integer>(I dividend, I divisor)
+{
+    val remainder = dividend % divisor;
+    return if (remainder != 0 && (remainder < 0) != (divisor < 0)) remainder + divisor else remainder;
+}
+
+/// 'base' multiplied with itself. This is exact, and traps if it does not fit.
+pub I integerPowerOf<I : Integer>(I base, uint32 exponent)
+{
+    var I result = 1;
+    var factor = base;
+    var remaining = exponent;
+    while (remaining != 0)
+    {
+        if (remaining % 2 == 1)
+        {
+            result *= factor;
+        }
+        remaining /= 2;
+        if (remaining != 0)
+        {
+            factor *= factor;
+        }
+    }
+    return result;
+}
+
+/// The largest number that divides both. It is 0 only if both are.
+pub I greatestCommonDivisor<I : Integer>(I first, I second)
+{
+    var larger = first;
+    var smaller = second;
+    while (smaller != 0)
+    {
+        val remainder = larger % smaller;
+        larger = smaller;
+        smaller = remainder;
+    }
+    return absoluteValueOf(larger);
+}
+
+/// How many bits of the number are 1.
+pub uint32 countOneBits<I : Integer>(I value)
+{
+    var uint32 count = 0;
+    var rest = value;
+    while (rest != 0)
+    {
+        rest &= rest -% 1;
+        count += 1;
+    }
+    return count;
+}
+
+/// How many bits are 0 in front of the highest one that is 1.
+pub uint32 countLeadingZeroBits<I : Integer>(I value)
+{
+    val width = cast<uint32>(sizeOf<I>() * 8);
+    if (value < 0)
+    {
+        return 0;
+    }
+    var uint32 count = width;
+    var rest = value;
+    while (rest != 0)
+    {
+        rest >>= 1;
+        count -= 1;
+    }
+    return count;
+}
+
+/// How many bits are 0 behind the lowest one that is 1.
+pub uint32 countTrailingZeroBits<I : Integer>(I value)
+{
+    return if (value == 0) cast<uint32>(sizeOf<I>() * 8) else countOneBits((value & (0 -% value)) -% 1);
+}
+
+// ------------------------------------------------------------ with a fraction
+
+/// Larger than every other number.
+pub R infinity<R : Real>()
+{
+    return cast<R>(1) / cast<R>(0);
+}
+
+/// The result of a calculation that has none, such as 0.0 / 0.0.
+pub R notANumber<R : Real>()
+{
+    return infinity<R>() - infinity<R>();
+}
+
+/// Such a value is not even equal to itself.
+pub bool isNotANumber<R : Real>(R value)
+{
+    return value != value;
+}
+
+/// Whether this is a number, and not infinite.
+pub bool isFinite<R : Real>(R value)
+{
+    return value - value == 0;
+}
+
+pub R squareRootOf<R : Real>(R value)
+{
+    return cast<R>(sqrt(cast<float64>(value)));
+}
+
+pub R cubeRootOf<R : Real>(R value)
+{
+    return cast<R>(cbrt(cast<float64>(value)));
+}
+
+pub R powerOf<R : Real>(R base, R exponent)
+{
+    return cast<R>(pow(cast<float64>(base), cast<float64>(exponent)));
+}
+
+/// 'eulerNumber' to the power of the value.
+pub R exponentialOf<R : Real>(R value)
+{
+    return cast<R>(exp(cast<float64>(value)));
+}
+
+pub R naturalLogarithmOf<R : Real>(R value)
+{
+    return cast<R>(log(cast<float64>(value)));
+}
+
+/// The logarithm to base 2.
+pub R binaryLogarithmOf<R : Real>(R value)
+{
+    return cast<R>(log2(cast<float64>(value)));
+}
+
+/// The logarithm to base 10.
+pub R decimalLogarithmOf<R : Real>(R value)
+{
+    return cast<R>(log10(cast<float64>(value)));
+}
+
+pub R sineOf<R : Real>(R angle)
+{
+    return cast<R>(sin(cast<float64>(angle)));
+}
+
+pub R cosineOf<R : Real>(R angle)
+{
+    return cast<R>(cos(cast<float64>(angle)));
+}
+
+pub R tangentOf<R : Real>(R angle)
+{
+    return cast<R>(tan(cast<float64>(angle)));
+}
+
+pub R arcSineOf<R : Real>(R value)
+{
+    return cast<R>(asin(cast<float64>(value)));
+}
+
+pub R arcCosineOf<R : Real>(R value)
+{
+    return cast<R>(acos(cast<float64>(value)));
+}
+
+pub R arcTangentOf<R : Real>(R value)
+{
+    return cast<R>(atan(cast<float64>(value)));
+}
+
+/// The angle from the positive x axis to a point, from -pi to pi.
+pub R angleOfPoint<R : Real>(R x, R y)
+{
+    return cast<R>(atan2(cast<float64>(y), cast<float64>(x)));
+}
+
+/// How far a point is from zero, without an overflow on the way.
+pub R distanceOfPoint<R : Real>(R x, R y)
+{
+    return cast<R>(hypot(cast<float64>(x), cast<float64>(y)));
+}
+
+pub R roundDown<R : Real>(R value)
+{
+    return cast<R>(floor(cast<float64>(value)));
+}
+
+pub R roundUp<R : Real>(R value)
+{
+    return cast<R>(ceil(cast<float64>(value)));
+}
+
+pub R roundTowardZero<R : Real>(R value)
+{
+    return cast<R>(trunc(cast<float64>(value)));
+}
+
+/// To the nearest whole number. A half goes away from zero.
+pub R roundToNearest<R : Real>(R value)
+{
+    return cast<R>(round(cast<float64>(value)));
+}
+
+pub float64 radiansFromDegrees(float64 degrees)
+{
+    return degrees * (pi / 180.0);
+}
+
+pub float64 degreesFromRadians(float64 radians)
+{
+    return radians * (180.0 / pi);
+}
