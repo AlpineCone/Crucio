@@ -67,7 +67,7 @@ if(LLVMClangStatic_FOUND)
     target_link_libraries(${library} PUBLIC crucioCompiler LLVMClangStatic::LLVMClangStatic)
     # As LLVM itself is built.
     if(MSVC)
-      target_compile_options(${library} PRIVATE /GR- /Zc:preprocessor /external:W0 /wd4244) # 4244 is about Clang.
+      target_compile_options(${library} PRIVATE /GR- /Zc:preprocessor /external:W0 /wd4244 /wd4702) # Those two are about LLVM.
       target_compile_definitions(${library} PRIVATE _CRT_SECURE_NO_WARNINGS)
     else()
       target_compile_options(${library} PRIVATE -fno-rtti)
