@@ -1,9 +1,14 @@
 #include "semantic/Checker.h"
 
+#include "comptime/Interpreter.h"
 #include "semantic/Core.h"
 
 #include <llvm/ADT/SmallString.h>
+#include <llvm/ADT/StringExtras.h>
 #include <llvm/Support/Error.h>
+#include <llvm/Support/MemoryBuffer.h>
+#include <llvm/Support/Path.h>
+#include <llvm/Support/thread.h>
 
 #include <algorithm>
 #include <format>
@@ -111,6 +116,10 @@ public:
                 }
             }
         } while (known != declarationCount());
+        for (const auto& [place, block] : blocks) {
+            const Visit visit(*this, place, nullptr);
+            runBlock(*block);
+        }
         module = &set.modules[0];
         checkMain();
         reportUnusedImports();
@@ -134,6 +143,10 @@ private:
     std::deque<Template> templates;
     std::map<const Function*, std::map<std::string, Function*>> functionInstances;
     std::set<const Function*> withIdentity;
+    std::vector<std::pair<Module*, const Block*>> blocks; ///< Those outside of functions.
+    std::deque<Function> comptimeBlocks;
+    size_t errorsFound = 0; ///< Even those that are not shown.
+    std::deque<Global> abstractGlobals; ///< With values that depend on a parameter.
     uint64_t unknownValues = 0; ///< How many value parameters have been given a number.
     std::map<std::pair<const TypeInfo*, const TypeInfo*>, MethodTable*> methodTables;
 
@@ -156,19 +169,55 @@ private:
     Module* module = nullptr; ///< Where the code being checked is.
     Symbols& symbols() { return symbolsOf[module]; }
 
+    struct Loop {
+        Stmt* stmt;
+        std::string_view label;
+        bool hasBreak = false;
+        /// What was known at each `break`, reduced to what they agree on.
+        std::vector<const Local*> atBreak;
+    };
+
+    /// The state while checking one function.
+    struct Body {
+        Function* function = nullptr;
+        std::vector<Local*> locals;
+        std::vector<Loop> loops;
+        /// Immutable optional locals that are known not to be null here.
+        std::vector<const Local*> present;
+        bool isReachable = true;
+        bool reportedUnreachable = false;
+        bool inUnsafe = false;
+        /// Whether a `comptime if` could not be decided, because the code is
+        /// generic. Then it is not known what comes after it.
+        bool isUncertain = false;
+        /// Whether a `comptime if` is why this place is not reachable. Then what
+        /// follows is left out.
+        bool isCutOff = false;
+        /// How many of `locals` belong to the function around code that runs while
+        /// compiling. Only their constants can be used.
+        size_t outerLocals = 0;
+        /// Inside `defer`, the number of loops outside of it, or -1.
+        int deferLoops = -1;
+        /// Locals that a pointer in an arm of a `switch` points into.
+        std::vector<const Local*> locked;
+    };
+    Body body;
+
     /// Moves to the place of a declaration, and back at the end of the scope.
     class Visit {
     public:
         Visit(Checker& checker, Module* module, TypeInfo* type, const GenericArguments* arguments = nullptr)
             : checker(checker), outerModule(std::exchange(checker.module, module)),
               outerType(std::exchange(checker.currentType, type)),
-              outerArguments(std::exchange(checker.currentArguments, arguments)) {}
+              outerArguments(std::exchange(checker.currentArguments, arguments)),
+              outerBody(std::exchange(checker.body, Body{})) {}
         Visit(const Visit&) = delete;
         Visit& operator=(const Visit&) = delete;
         ~Visit() {
             checker.module = outerModule;
             checker.currentType = outerType;
             checker.currentArguments = outerArguments;
+            checker.body = std::move(outerBody);
         }
 
     private:
@@ -176,6 +225,7 @@ private:
         Module* outerModule;
         TypeInfo* outerType;
         const GenericArguments* outerArguments;
+        Body outerBody;
     };
 
     struct PendingArray {
@@ -216,6 +266,7 @@ private:
         errorWithHint(range, std::format(message, std::forward<Parts>(parts)...), {});
     }
     void errorWithHint(SourceRange range, std::string message, std::string hint) {
+        ++errorsFound;
         const std::string place = instanceName();
         if (!place.empty()) {
             // The same mistake shows up again for each set of arguments.
@@ -319,8 +370,11 @@ private:
         }
     }
 
-    void checkModifiers(const Modifiers& modifiers) {
+    void checkModifiers(const Modifiers& modifiers, bool isFunction = false) {
         for (const Attribute& attribute : modifiers.attributes) {
+            if (isFunction && attribute.name.text == "@stepLimit") {
+                continue; // resolveSignature() reads it.
+            }
             errorWithHint(rangeOf(attribute.name),
                           std::format("'{}' is not supported by the compiler yet", attribute.name.text),
                           "remove it for now");
@@ -415,7 +469,7 @@ private:
             break;
         }
         case NodeKind::TestDecl: unsupported(item, "tests are"); break;
-        default: unsupported(item, "compile-time blocks are"); break;
+        default: blocks.emplace_back(module, as<ComptimeDecl>(item)->body); break;
         }
     }
 
@@ -429,7 +483,10 @@ private:
     /// Reads the interfaces that all modules know.
     void loadCore() {
         set.core.name = "core";
-        set.core.file = std::make_unique<SourceFile>("core.cru", coreSource);
+        const TargetNames& target = program.target;
+        set.core.file = std::make_unique<SourceFile>(
+            "core.cru", std::format("{}pub Target target = Target {{ os = .{}, arch = .{}, mode = .{} }};\n", coreSource,
+                                    target.os, target.arch, target.mode));
         parse(*set.core.file, set.core.diagnostics, set.core.tree);
         module = &set.core;
         for (const Node* node : set.core.tree.items) {
@@ -1455,7 +1512,7 @@ private:
     }
 
     Function* declareFunction(const FunctionDecl& declaration, TypeInfo* owner, bool isExtern) {
-        checkModifiers(declaration.modifiers);
+        checkModifiers(declaration.modifiers, true);
         Function& function = program.functions.emplace_back();
         function.name = declaration.name.text;
         function.declaration = &declaration;
@@ -1738,6 +1795,14 @@ private:
         const Name& name = named.path[0];
         if (!name) {
             return types.error;
+        }
+        if (const Local* field = named.path.size() == 2 ? findFieldInfo(name.text) : nullptr) {
+            if (named.path[1].text != "Type") {
+                error(rangeOf(named.path[1]), "a field has no type '{}', only 'Type'", named.path[1].text);
+                return types.error;
+            }
+            const auto [type, index] = describedField(field, rangeOf(&named));
+            return type != nullptr ? type->structure->fields[index].type : types.error;
         }
         if (named.path.size() > 1) {
             return resolvePath(named);
@@ -2129,6 +2194,17 @@ private:
         const FunctionDecl& declaration = *function.declaration;
         const Visit visit(*this, function.module, function.owner, &function.arguments);
         function.isUnsafe = declaration.isUnsafe;
+        for (const Attribute& attribute : declaration.modifiers.attributes) {
+            if (attribute.name.text != "@stepLimit") {
+                continue;
+            }
+            if (attribute.arguments.size() != 1) {
+                error(rangeOf(attribute.name), "write the number of steps, as in '@stepLimit(1000000000)'");
+                continue;
+            }
+            const Expr* limit = checkConstant(attribute.arguments[0], types.usize, "a step limit");
+            function.stepLimit = limit->kind == ExprKind::Integer ? limit->integer->getZExtValue() : 0;
+        }
         if (const auto* result = as<ResultType>(declaration.result)) {
             function.isFallible = true;
             function.success = resolveType(result->value);
@@ -2340,9 +2416,21 @@ private:
         case ExprKind::Array:
             return std::ranges::all_of(expr->items, [](const Expr* item) { return item == nullptr || isConstant(item); });
         case ExprKind::Fill: return isConstant(expr->a);
+        case ExprKind::Address: return isConstantPlace(expr->a);
+        case ExprKind::MakeSlice: return isConstant(expr->a) && isConstant(expr->b);
         case ExprKind::Convert:
             return (expr->conversion == Conversion::Wrap || expr->conversion == Conversion::Relax) &&
                    isConstant(expr->a);
+        default: return false;
+        }
+    }
+
+    /// Whether the address of a place is known before the program runs.
+    static bool isConstantPlace(const Expr* expr) {
+        switch (expr->kind) {
+        case ExprKind::Global: return !expr->global->isThreadLocal;
+        case ExprKind::Field: return isConstantPlace(expr->a);
+        case ExprKind::Element: return expr->b->kind == ExprKind::Integer && isConstantPlace(expr->a);
         default: return false;
         }
     }
@@ -2373,57 +2461,93 @@ private:
 
     /// Checks a value that must be known while compiling. `wanted` may be null.
     Expr* checkConstant(const Node* node, const Type* wanted, std::string_view what) {
-        // Such a value stands outside every function.
-        const auto saved = std::exchange(body, Body{});
+        const Body outer = enterComptime();
         Expr* value = checkValue(node, wanted);
         value = wanted != nullptr ? coerce(value, wanted) : settle(value);
-        body = saved;
+        body = outer;
+        return computeConstant(value, node, what);
+    }
+
+    /// Code that runs while compiling stands outside of the function around it,
+    /// but it can use constants from there.
+    Body enterComptime() {
+        Body inner;
+        inner.locals = body.locals;
+        inner.outerLocals = body.locals.size();
+        return std::exchange(body, std::move(inner));
+    }
+
+    Expr* computeConstant(Expr* value, const Node* node, std::string_view what) {
+        const SourceRange range = rangeOf(node);
         if (value->kind == ExprKind::Error || value->type->isError()) {
-            return errorExpr(rangeOf(node));
-        }
-        if (isHugeConstant(value)) {
-            errorWithHint(rangeOf(node), "this constant would make the program very large",
-                          "only an array of zeros may be this long");
-            return errorExpr(rangeOf(node));
+            return errorExpr(range);
         }
         if (!isConstant(value) && hasUnknown(value)) {
             // Checked again when the arguments are known.
             return make(ExprKind::Unknown, value->type, value->range);
         }
         if (!isConstant(value)) {
-            errorWithHint(rangeOf(node), std::format("{} must be a constant", what),
-                          "the compiler cannot run functions while compiling yet");
-            return errorExpr(rangeOf(node));
+            const Evaluation result = evaluate(program, *value, [&](Function& function) { return prepareToRun(function); });
+            if (!isGood(result, range, what)) {
+                return result.status == Evaluation::Status::Unknown ? make(ExprKind::Unknown, value->type, range)
+                                                                    : errorExpr(range);
+            }
+            value = result.value;
+        }
+        if (isHugeConstant(value)) {
+            errorWithHint(range, "this constant would make the program very large",
+                          "only an array of zeros may be this long");
+            return errorExpr(range);
         }
         return value;
     }
 
+    /// Reports why code could not run while compiling.
+    bool isGood(const Evaluation& result, SourceRange range, std::string_view what) {
+        if (result.status == Evaluation::Status::Failed) {
+            errorWithHint(range, std::format("{} must be a constant: {}", what, result.problem), result.trace);
+        }
+        return result.status == Evaluation::Status::Done;
+    }
+
+    bool prepareToRun(Function& function) {
+        checkBody(function);
+        return function.check == State::Done && !function.isBroken;
+    }
+
+    /// `comptime { ... }`
+    void runBlock(const Block& block) {
+        const SourceRange range = rangeOf(&block);
+        const Body outer = enterComptime();
+        Function& function = comptimeBlocks.emplace_back();
+        function.name = "comptime";
+        function.module = module;
+        function.file = module->file.get();
+        function.result = function.success = types.voidType;
+        function.type = types.function(types.voidType, {});
+        body.function = &function;
+        const size_t errorCount = errorsFound;
+        function.body = checkBlock(block);
+        body = outer;
+        if (errorsFound == errorCount) {
+            isGood(execute(program, function, [&](Function& other) { return &other == &function || prepareToRun(other); }),
+                   range, "this block");
+        }
+    }
+
+    /// Gives a constant a place, so its address can be taken.
+    Global* makeGlobal(std::string_view name, Expr* value) {
+        const bool isKept = !isAbstract(value->type) && value->kind != ExprKind::Unknown;
+        Global& global = (isKept ? program.globals : abstractGlobals).emplace_back();
+        global.name = name;
+        global.type = value->type;
+        global.value = value;
+        global.module = module;
+        global.state = State::Done;
+        return &global;
+    }
+
     // ------------------------------------------------------------ scopes and flow
-
-    struct Loop {
-        Stmt* stmt;
-        std::string_view label;
-        bool hasBreak = false;
-        /// What was known at each `break`, reduced to what they agree on.
-        std::vector<const Local*> atBreak;
-    };
-
-    /// The state while checking one function.
-    struct Body {
-        Function* function = nullptr;
-        std::vector<Local*> locals;
-        std::vector<Loop> loops;
-        /// Immutable optional locals that are known not to be null here.
-        std::vector<const Local*> present;
-        bool isReachable = true;
-        bool reportedUnreachable = false;
-        bool inUnsafe = false;
-        /// Inside `defer`, the number of loops outside of it, or -1.
-        int deferLoops = -1;
-        /// Locals that a pointer in an arm of a `switch` points into.
-        std::vector<const Local*> locked;
-    };
-    Body body;
 
     using Facts = std::vector<const Local*>;
 
@@ -2534,8 +2658,7 @@ private:
             return;
         }
         function.check = State::Busy;
-        // This may happen in the middle of another body.
-        const Body outerBody = std::exchange(body, Body{});
+        // This may happen in the middle of another body, which `visit` keeps.
         const Visit visit(*this, function.module, function.owner, &function.arguments);
         const Node* const outerCalled = std::exchange(calledNode, nullptr);
         ++bodyDepth;
@@ -2545,10 +2668,11 @@ private:
                 body.locals.push_back(parameter);
             }
         }
+        const size_t errorCount = errorsFound;
         function.body = checkBlock(*function.declaration->body);
         const SourceRange name = rangeOf(function.declaration->name);
         const Type* success = function.success;
-        if (body.isReachable && !success->isError()) {
+        if (body.isReachable && !body.isUncertain && !success->isError()) {
             if (success->is(TypeKind::Never)) {
                 error(name, "'{}' returns never, but its end can be reached", function.name);
             } else if (!success->is(TypeKind::Void)) {
@@ -2563,9 +2687,9 @@ private:
             }
             function.type = types.function(function.result, parameters);
         }
+        function.isBroken = errorsFound != errorCount;
         function.check = State::Done;
         --bodyDepth;
-        body = outerBody;
         calledNode = outerCalled;
     }
 
@@ -2574,6 +2698,11 @@ private:
         const size_t scope = body.locals.size();
         std::vector<Stmt*> statements;
         for (const Node* node : block.statements) {
+            if (body.isReachable) {
+                body.isCutOff = false;
+            } else if (body.isCutOff) {
+                break;
+            }
             if (!body.isReachable && !body.reportedUnreachable && node->kind != NodeKind::ErrorNode) {
                 error(rangeOf(node), "this code can never run");
                 body.reportedUnreachable = true;
@@ -2610,11 +2739,11 @@ private:
             stmt->onErrorOnly = defer.onErrorOnly;
             const int outer = std::exchange(body.deferLoops, static_cast<int>(body.loops.size()));
             const Facts before = body.present;
-            const size_t errorCount = module->diagnostics.all().size();
+            const size_t errorCount = errorsFound;
             stmt->body = checkStatement(defer.body);
             if (!body.isReachable) {
                 // A jump out of it was reported already.
-                if (module->diagnostics.all().size() == errorCount) {
+                if (errorsFound == errorCount) {
                     error(range, "a 'defer' must reach its end");
                 }
                 body.isReachable = true;
@@ -2643,8 +2772,305 @@ private:
             return stmt;
         }
         case NodeKind::AsmStmt: unsupported(node, "inline assembly is"); return nullptr;
-        default: unsupported(node, "'comptime' is"); return nullptr;
+        default: return checkComptime(*as<ComptimeStmt>(node));
         }
+    }
+
+    Stmt* checkComptime(const ComptimeStmt& node) {
+        const SourceRange range = rangeOf(&node);
+        if (const auto* block = as<Block>(node.body)) {
+            runBlock(*block);
+            return nullptr;
+        }
+        if (const auto* local = as<LocalStmt>(node.body)) {
+            if (local->isMutable) {
+                errorWithHint(range, "a compile-time variable cannot change", "use 'comptime val'");
+            }
+            const Type* wanted = local->type != nullptr ? resolveValueType(local->type, "a variable is") : nullptr;
+            Expr* value = checkConstant(local->value, wanted, "this value");
+            if (value->type->is(TypeKind::Void) || value->type->is(TypeKind::Never)) {
+                error(value->range, "this gives no value");
+                value = errorExpr(value->range);
+            } else if (value->kind == ExprKind::Null && wanted == nullptr) {
+                error(value->range, "the type of 'null' is not known here");
+                value = errorExpr(value->range);
+            }
+            Local* made = declareLocal(local->name, value->type, false);
+            made->constant = makeGlobal(local->name.text, value);
+            return nullptr;
+        }
+        if (const auto* choice = as<IfStmt>(node.body)) {
+            return checkComptimeIf(*choice);
+        }
+        if (const auto* loop = as<ForStmt>(node.body)) {
+            return checkComptimeFor(*loop);
+        }
+        errorWithHint(range, "a loop that runs while compiling is 'comptime for'",
+                      "put other loops in a function, and call it with 'comptime'");
+        return nullptr;
+    }
+
+    /// Repeats the body for each element. The element is a constant, so the
+    /// body can do something else for each, even with other types.
+    Stmt* checkComptimeFor(const ForStmt& node) {
+        const SourceRange range = rangeOf(&node);
+        std::vector<Expr*> elements;
+        if (node.item.kind != BindingKind::Value) {
+            error(rangeOf(node.item.name), "the elements of a compile-time loop are constants without an address");
+        }
+        if (!listElements(node, elements)) {
+            return nullptr;
+        }
+        std::vector<Stmt*> rounds;
+        const size_t scope = body.locals.size();
+        const Facts before = body.present;
+        body.loops.push_back({nullptr, node.label.text, false, {}});
+        for (size_t i = 0; i < elements.size() && !body.isCutOff; ++i) {
+            if (node.index) {
+                declareConstant(node.index, typedInteger(APSInt(APInt(64, i), true), types.usize, range));
+            }
+            declareConstant(node.item.name, elements[i]);
+            rounds.push_back(checkBlock(*node.body));
+            body.locals.resize(scope);
+            body.isCutOff = !body.isReachable;
+        }
+        body.loops.pop_back();
+        body.present = before;
+        Stmt* stmt = makeStmt(StmtKind::Block, range);
+        stmt->statements = program.arena.copy(rounds);
+        return stmt;
+    }
+
+    void declareConstant(const Name& name, Expr* value) {
+        declareLocal(name, value->type, false)->constant = makeGlobal(name.text, value);
+    }
+
+    /// Finds out what a compile-time loop goes over. Returns false if that is
+    /// not known, because of an error or because the code is generic.
+    bool listElements(const ForStmt& node, std::vector<Expr*>& elements) {
+        constexpr uint64_t most = 10'000;
+        const SourceRange range = rangeOf(node.sequence);
+        const auto tooMany = [&] {
+            error(range, "a compile-time loop has at most {} elements", most);
+            return false;
+        };
+        if (node.isRange) {
+            const Body outer = enterComptime();
+            Expr* low = checkValue(node.sequence, nullptr);
+            Expr* high = checkValue(node.rangeEnd, nullptr);
+            const bool isGood = unify(low, high);
+            body = outer;
+            low = isGood ? computeConstant(low, node.sequence, "the start of this loop") : low;
+            high = isGood ? computeConstant(high, node.rangeEnd, "the end of this loop") : high;
+            body.isUncertain |= low->kind == ExprKind::Unknown || high->kind == ExprKind::Unknown;
+            if (!isGood || low->kind != ExprKind::Integer || high->kind != ExprKind::Integer) {
+                return false;
+            }
+            const APSInt end = widened(*high->integer);
+            for (APSInt i = widened(*low->integer); node.isInclusive ? i <= end : i < end; ++i) {
+                if (elements.size() == most) {
+                    return tooMany();
+                }
+                elements.push_back(typedInteger(i, low->type, range));
+            }
+            return true;
+        }
+        Expr* sequence = checkConstant(node.sequence, nullptr, "what this loop goes over");
+        const Type* type = sequence->type;
+        if (type->isError()) {
+            return false;
+        }
+        if (!type->is(TypeKind::Array) && !type->is(TypeKind::Slice)) {
+            error(range, "a loop goes over a range, an array or a slice, not {}", quoted(type));
+            return false;
+        }
+        if (sequence->kind == ExprKind::Unknown) {
+            body.isUncertain = true;
+            return false;
+        }
+        Expr* place = make(ExprKind::Global, type, range);
+        place->global = makeGlobal("elements", sequence);
+        const bool isArray = type->is(TypeKind::Array);
+        const uint64_t length = isArray                                ? type->length
+                                : sequence->kind == ExprKind::String   ? sequence->text.size()
+                                : sequence->kind == ExprKind::MakeSlice ? sequence->b->integer->getZExtValue()
+                                                                       : 0;
+        if (length > most) {
+            return tooMany();
+        }
+        for (uint64_t i = 0; i < length; ++i) {
+            Expr* element = make(isArray ? ExprKind::Element : ExprKind::SliceElement, type->element, range, place);
+            element->b = typedInteger(APSInt(APInt(64, i), true), types.usize, range);
+            elements.push_back(computeConstant(element, node.sequence, "an element of this loop"));
+        }
+        return true;
+    }
+
+    // ------------------------------------------------------------ reflection
+
+    std::vector<const Type*> reflected; ///< The structs that a FieldInfo can belong to.
+    std::map<const Type*, Global*> infos;
+
+    const Type* coreType(std::string_view name) { return symbolsOf[&set.core].at(name).type; }
+
+    Expr* numberExpr(uint64_t value, const Type* type) { return typedInteger(APSInt(APInt(64, value), true), type, {}); }
+    Expr* structExpr(const Type* type, const std::vector<Expr*>& items) {
+        Expr* expr = make(ExprKind::Struct, type, {});
+        expr->items = program.arena.copy(items);
+        return expr;
+    }
+    /// A slice of constants that stay in the program.
+    Expr* listExpr(const Type* element, const std::vector<Expr*>& items) {
+        const Type* type = types.array(element, items.size());
+        Expr* array = make(ExprKind::Array, type, {});
+        array->items = program.arena.copy(items);
+        Expr* place = make(ExprKind::Global, type, {});
+        place->global = makeGlobal("info", array);
+        Expr* first = make(ExprKind::Element, element, {}, place);
+        first->b = numberExpr(0, types.usize);
+        Expr* slice = make(ExprKind::MakeSlice, types.slice(element, false), {},
+                           make(ExprKind::Address, types.pointer(element, false), {}, first));
+        slice->b = numberExpr(items.size(), types.usize);
+        return slice;
+    }
+
+    /// `typeInfo<T>()`
+    Expr* describeType(const Type* type, SourceRange range) {
+        Global*& known = infos[type];
+        if (known == nullptr) {
+            const Type* fieldType = coreType("FieldInfo");
+            const Type* variantType = coreType("VariantInfo");
+            std::vector<Expr*> fields;
+            std::vector<Expr*> variants;
+            infoOf(type);
+            if (type->is(TypeKind::Struct)) {
+                Layout whole{0, 1};
+                const List<Field> all = type->structure->fields;
+                for (size_t i = 0; i < all.size(); ++i) {
+                    const Layout one = layoutOf(all[i].type);
+                    const uint64_t offset = type->structure->isForeign ? all[i].offset
+                                                                       : (whole.size + one.alignment - 1) / one.alignment * one.alignment;
+                    whole.size = offset + one.size;
+                    fields.push_back(structExpr(fieldType, {textExpr(std::string(all[i].name), types.string, {}),
+                                                            textExpr(toString(all[i].type), types.string, {}),
+                                                            numberExpr(offset, types.usize),
+                                                            booleanExpr(all[i].isPublic || type->structure->isForeign, {}),
+                                                            numberExpr(reflected.size(), types.usize),
+                                                            numberExpr(i, types.usize)}));
+                }
+                reflected.push_back(type);
+            } else if (type->is(TypeKind::Enum)) {
+                for (const Variant& variant : type->enumeration->variants) {
+                    variants.push_back(structExpr(
+                        variantType, {textExpr(std::string(variant.name), types.string, {}),
+                                      typedInteger(widened(*variant.value), types.find("int128"), {}),
+                                      numberExpr(variant.payload.size(), types.usize)}));
+                }
+            }
+            Expr* kind = make(ExprKind::Variant, coreType("TypeKind"), {});
+            kind->index = kindOf(type);
+            const Layout layout = layoutOf(type);
+            known = makeGlobal("typeInfo", structExpr(coreType("TypeInfo"),
+                                                      {kind, textExpr(toString(type), types.string, {}),
+                                                       numberExpr(layout.size, types.usize),
+                                                       numberExpr(layout.alignment, types.usize),
+                                                       listExpr(fieldType, fields), listExpr(variantType, variants)}));
+        }
+        Expr* expr = make(ExprKind::Global, known->type, range);
+        expr->global = known;
+        return expr;
+    }
+
+    /// The place of a kind in the enum of `Core.h`.
+    static uint64_t kindOf(const Type* type) {
+        switch (type->kind) {
+        case TypeKind::Bool: return 0;
+        case TypeKind::Integer: return 1;
+        case TypeKind::Float: return 2;
+        case TypeKind::Character: return 3;
+        case TypeKind::Struct: return 4;
+        case TypeKind::Enum: return 5;
+        case TypeKind::Pointer: return 6;
+        case TypeKind::Slice: return 7;
+        case TypeKind::Array: return 8;
+        case TypeKind::Optional: return 9;
+        case TypeKind::Function: return 10;
+        case TypeKind::InterfacePointer: return 11;
+        default: return 12;
+        }
+    }
+
+    /// The struct and the field that a constant of type FieldInfo describes.
+    /// The struct is null after an error, or if they are not known.
+    std::pair<const Type*, size_t> describedField(const Local* local, SourceRange range) {
+        const Expr* value = local->constant != nullptr ? local->constant->value : nullptr;
+        if (value == nullptr) {
+            errorWithHint(range, "the field must be known while compiling", "use 'comptime for' or 'comptime val'");
+            return {};
+        }
+        if (value->kind != ExprKind::Struct) {
+            return {};
+        }
+        return {reflected.at(value->items[4]->integer->getZExtValue()), value->items[5]->integer->getZExtValue()};
+    }
+    /// The local constant with this name, if it is a FieldInfo.
+    const Local* findFieldInfo(std::string_view name) {
+        const Local* local = findLocal(name);
+        return local != nullptr && local->type == coreType("FieldInfo") ? local : nullptr;
+    }
+
+    /// `field.of(pointer)`
+    Expr* checkFieldOf(const CallExpr& node, const Local* local) {
+        const SourceRange range = rangeOf(&node);
+        const auto [type, index] = describedField(local, range);
+        Expr* pointer = node.arguments.size() == 1 ? settle(checkValue(node.arguments[0], nullptr)) : nullptr;
+        if (pointer == nullptr) {
+            error(range, "'of' takes one argument, a pointer to the struct");
+        }
+        if (type == nullptr || pointer == nullptr || pointer->type->isError()) {
+            return errorExpr(range);
+        }
+        if (!pointer->type->is(TypeKind::Pointer) || pointer->type->element != type) {
+            error(pointer->range, "this is a field of '{}', and {} is no pointer to one", toString(type), quoted(pointer->type));
+            return errorExpr(range);
+        }
+        const Field& field = type->structure->fields[index];
+        if (field.isShared && !body.inUnsafe) {
+            errorWithHint(range, "a field of a union is unsafe to use", "write 'unsafe' before it");
+        }
+        Expr* place = make(ExprKind::Field, field.type, range, make(ExprKind::Dereference, type, range, pointer));
+        place->index = index;
+        if (!requireAligned(place)) {
+            return errorExpr(range);
+        }
+        return make(ExprKind::Address, types.pointer(field.type, pointer->type->isMutable), range, place);
+    }
+
+    /// Only the branch that is taken is checked, so the other one may use what
+    /// does not exist on this system or for this type.
+    Stmt* checkComptimeIf(const IfStmt& first) {
+        const Node* node = &first;
+        while (const auto* branch = as<IfStmt>(node)) {
+            const Expr* condition = checkConstant(branch->condition, types.boolean, "the condition");
+            if (condition->kind == ExprKind::Unknown) {
+                body.isUncertain = true;
+                return nullptr;
+            }
+            if (condition->kind != ExprKind::Integer) {
+                return nullptr;
+            }
+            if (!condition->integer->isZero()) {
+                node = branch->thenBody;
+                break;
+            }
+            node = branch->elseBody;
+        }
+        if (node == nullptr) {
+            return nullptr;
+        }
+        Stmt* stmt = checkBlock(*as<Block>(node));
+        body.isCutOff = !body.isReachable;
+        return stmt;
     }
 
     Stmt* checkLocal(const LocalStmt& node) {
@@ -3031,6 +3457,10 @@ private:
             Loop& loop = body.loops[i];
             if (node.label && loop.label != node.label.text) {
                 continue;
+            }
+            if (loop.stmt == nullptr) {
+                errorWithHint(range, std::format("'{}' cannot leave a compile-time loop", word), "use 'comptime if' to skip code");
+                return nullptr;
             }
             if (static_cast<int>(i) < body.deferLoops) {
                 error(range, "'{}' cannot leave a 'defer'", word);
@@ -3486,6 +3916,13 @@ private:
             }
             return value;
         }
+        if (const auto* name = as<NameExpr>(node)) {
+            if (const Local* local = findLocal(name->name.text); local != nullptr && local->constant != nullptr) {
+                Expr* value = make(ExprKind::Global, local->constant->type, rangeOf(node));
+                value->global = local->constant;
+                return value;
+            }
+        }
         Expr* value = checkValue(node, nullptr);
         return value->kind == ExprKind::Convert && value->conversion == Conversion::Unwrap ? value->a : value;
     }
@@ -3515,6 +3952,9 @@ private:
         case NodeKind::NameExpr: return checkName(*as<NameExpr>(node));
         case NodeKind::SelfExpr:
             if (Local* self = findLocal("self")) {
+                if (!isUsable(self, range)) {
+                    return errorExpr(range);
+                }
                 Expr* value = make(ExprKind::Local, self->type, range);
                 value->local = self;
                 return value;
@@ -4144,6 +4584,17 @@ private:
         }
     }
 
+    /// Reports the use of a variable by code that runs while compiling.
+    bool isUsable(const Local* local, SourceRange range) {
+        const auto end = body.locals.begin() + static_cast<ptrdiff_t>(body.outerLocals);
+        if (std::find(body.locals.begin(), end, local) == end) {
+            return true;
+        }
+        errorWithHint(range, std::format("'{}' is known only when the program runs", local->name),
+                      "a constant can use what is declared with 'comptime val'");
+        return false;
+    }
+
     Expr* checkName(const NameExpr& node) {
         const SourceRange range = rangeOf(&node);
         const std::string_view name = node.name.text;
@@ -4155,6 +4606,12 @@ private:
             return errorExpr(range);
         }
         if (Local* local = findLocal(name)) {
+            if (local->constant != nullptr) {
+                return globalValue(*local->constant, range);
+            }
+            if (!isUsable(local, range)) {
+                return errorExpr(range);
+            }
             Expr* value = make(ExprKind::Local, local->type, range);
             value->local = local;
             if (std::ranges::contains(body.present, local)) {
@@ -4177,6 +4634,10 @@ private:
         }
         const auto found = symbols().find(name);
         if (found == symbols().end()) {
+            Symbols& core = symbolsOf[&set.core];
+            if (const auto common = core.find(name); common != core.end()) {
+                return symbolValue(common->second, node.name, &node, node.arguments);
+            }
             error(range, "there is no '{}' here", name);
             return errorExpr(range);
         }
@@ -4266,7 +4727,7 @@ private:
             copy->range = range;
             return copy;
         }
-        if (body.function == nullptr && !global.isMutable && isConstant(value)) {
+        if (value->kind == ExprKind::Unknown) {
             Expr* copy = program.arena.create<Expr>(*value);
             copy->range = range;
             return copy;
@@ -4512,6 +4973,13 @@ private:
             name != nullptr && isBuiltinFunction(name->name.text) && findLocal(name->name.text) == nullptr) {
             return checkBuiltinCall(node, *name);
         }
+        if (const auto* member = as<MemberExpr>(node.callee); member != nullptr && member->name.text == "of") {
+            if (const auto* name = as<NameExpr>(member->base)) {
+                if (const Local* field = findFieldInfo(name->name.text)) {
+                    return checkFieldOf(node, field);
+                }
+            }
+        }
         Expr* self = nullptr;
         Expr* callee = nullptr;
         std::vector<Expr*> ready;
@@ -4694,6 +5162,9 @@ private:
         if (name == "offset" || name == "sliceFrom") {
             return checkPointerCall(node, name);
         }
+        if (name == "typeName" || name == "typeInfo" || name == "embed" || name == "compileError") {
+            return checkComptimeCall(node, callee, name);
+        }
         if (!isSize && !isCast && name != "bitCast") {
             error(rangeOf(&callee), "'{}' is not supported by the compiler yet", name);
             return errorExpr(range);
@@ -4792,6 +5263,64 @@ private:
             return typedInteger(number, type, range);
         }
         return place(convert(value, Conversion::Cast, type), range);
+    }
+
+    Expr* textExpr(std::string text, const Type* type, SourceRange range) {
+        Expr* expr = make(ExprKind::String, type, range);
+        expr->text = program.texts.emplace_back(std::move(text));
+        return expr;
+    }
+
+    Expr* checkComptimeCall(const CallExpr& node, const NameExpr& callee, std::string_view name) {
+        const SourceRange range = rangeOf(&node);
+        const bool isTypeName = name == "typeName" || name == "typeInfo";
+        if (callee.arguments.size() != (isTypeName ? 1u : 0u) || node.arguments.size() != (isTypeName ? 0u : 1u)) {
+            errorWithHint(range, std::format("'{}' takes {}", name, isTypeName ? "a type" : "one text"),
+                          std::format("write it as in '{}{}'", name, isTypeName ? "<int32>()" : "(\"text\")"));
+            return errorExpr(range);
+        }
+        if (isTypeName) {
+            const Type* type = resolveType(callee.arguments[0]);
+            if (type->isError()) {
+                return errorExpr(range);
+            }
+            if (name == "typeInfo") {
+                return isAbstract(type) ? make(ExprKind::Unknown, coreType("TypeInfo"), range) : describeType(type, range);
+            }
+            return isAbstract(type) ? make(ExprKind::Unknown, types.string, range)
+                                    : textExpr(toString(type), types.string, range);
+        }
+        const Expr* text = checkConstant(node.arguments[0], types.string, "this text");
+        if (text->kind == ExprKind::Unknown) {
+            return make(ExprKind::Unknown, name == "embed" ? types.slice(types.find("uint8"), false) : types.never, range);
+        }
+        if (text->kind != ExprKind::String) {
+            return errorExpr(range);
+        }
+        if (name == "compileError") {
+            const bool isGeneric = (currentType != nullptr && currentType->isAbstract) ||
+                                   (body.function != nullptr && body.function->isAbstract);
+            if (!isGeneric) {
+                error(range, "{}", text->text);
+            }
+            body.isCutOff = true;
+            return make(ExprKind::Unknown, types.never, range);
+        }
+        const llvm::StringRef wanted(text->text);
+        if (wanted.empty() || wanted.starts_with("/") || wanted.contains('\\') || wanted.contains(':') ||
+            llvm::is_contained(llvm::split(wanted, '/'), "..")) {
+            errorWithHint(rangeOf(node.arguments[0]), "this is not the path of a file of the program",
+                          "write it from the folder of the first file, with '/' between the names");
+            return errorExpr(range);
+        }
+        llvm::SmallString<256> path = llvm::sys::path::parent_path(set.modules[0].file->path());
+        llvm::sys::path::append(path, wanted);
+        const auto file = llvm::MemoryBuffer::getFile(path, false, false);
+        if (!file) {
+            error(rangeOf(node.arguments[0]), "'{}' cannot be read: {}", std::string_view(path), file.getError().message());
+            return errorExpr(range);
+        }
+        return textExpr((*file)->getBuffer().str(), types.slice(types.find("uint8"), false), range);
     }
 
     void requireUnsafe(SourceRange range, std::string_view name) {
@@ -4937,7 +5466,26 @@ private:
         const SourceRange range = rangeOf(&node);
         switch (node.op) {
         case UnaryOperator::Try: return checkTry(node, wanted);
-        case UnaryOperator::Comptime: unsupported(&node, "'comptime' is"); return errorExpr(range);
+        case UnaryOperator::Comptime: {
+            const Body outer = enterComptime();
+            Expr* value = checkValue(node.operand, wanted);
+            if (wanted != nullptr && value->isUntyped) {
+                if (Expr* literal = tryCoerce(value, wanted)) {
+                    value = literal;
+                }
+            }
+            value = settle(value);
+            body = outer;
+            value = computeConstant(value, node.operand, "this value");
+            if (body.function == nullptr || value->type->isNumber() || value->kind == ExprKind::Error ||
+                value->kind == ExprKind::Unknown || value->kind == ExprKind::String) {
+                return value;
+            }
+            // Not every use of it repeats a large value then.
+            Expr* place = make(ExprKind::Global, value->type, range);
+            place->global = makeGlobal("comptime", value);
+            return place;
+        }
         case UnaryOperator::Unsafe: {
             const bool outer = std::exchange(body.inUnsafe, true);
             Expr* value = checkValue(node.operand, wanted);
@@ -5578,7 +6126,15 @@ private:
 } // namespace
 
 void check(ModuleSet& set, Headers& headers, Program& program) {
-    Checker(set, headers, program).run();
+    // Code that runs while compiling may call functions much deeper than the
+    // stack of the main thread allows. The rest is for the checker itself.
+    constexpr unsigned size = 256u << 20;
+    llvm::thread thread(std::optional<unsigned>(size), [&] {
+        program.stackStart = stackAddress();
+        program.stackSize = size / 4 * 3;
+        Checker(set, headers, program).run();
+    });
+    thread.join();
 }
 
 } // namespace crucio

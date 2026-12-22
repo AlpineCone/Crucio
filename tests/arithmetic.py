@@ -6,12 +6,14 @@ usage: arithmetic.py <crucio> [cases per type] [seed]
 
 Every case runs in a function of its own. A case that must trap runs in a child
 process, so one program can hold thousands of them. Needs a Unix system.
+The same cases are computed while compiling as well, where a trap is an error.
 """
 
 import concurrent.futures
 import os
 import pathlib
 import random
+import re
 import subprocess
 import sys
 import tempfile
@@ -141,16 +143,38 @@ def run(found, mode):
     return problems
 
 
+def compute(found):
+    """Computes the cases while compiling."""
+    lines = ["void differs() { val zero = 0; _ = 1 / zero; }"]
+    for i, (code, first, a, second, b, result, value) in enumerate(found):
+        lines.append(f"{result} f{i}({first} a, {second} b) {{ return {code}; }} comptime {{ "
+                     + (f"_ = f{i}({a}, {b});" if value is None else f"if (f{i}({a}, {b}) != {value}) {{ differs(); }}") + " }")
+    with tempfile.TemporaryDirectory() as folder:
+        path = os.path.join(folder, "arithmetic.cru")
+        with open(path, "w") as file:
+            file.write("\n".join(lines))
+        result = subprocess.run([compiler, "check", path], capture_output=True, text=True)
+    failed = {int(line) - 2 for line in re.findall(r"arithmetic\.cru:(\d+):\d+: error: this block must be", result.stderr)}
+    expected = {i for i, case in enumerate(found) if case[-1] is None}
+    problems = [f"while compiling: {found[i]}" for i in sorted(failed ^ expected)]
+    if result.stderr.count(": error: ") != len(failed):
+        problems.append(f"while compiling: other errors\n{result.stderr[:1000]}")
+    return problems
+
+
 def main():
     found = list(cases(random.Random(seed)))
     parts = [found[i:i + 1500] for i in range(0, len(found), 1500)]
     jobs = [(part, mode) for part in parts for mode in ("debug", "release-safe", "release-fast")]
     with concurrent.futures.ThreadPoolExecutor(os.cpu_count()) as pool:
         problems = [problem for result in pool.map(lambda job: run(*job), jobs) for problem in result]
+        # The compiler shows the first 200 errors.
+        parts = [found[i:i + 400] for i in range(0, len(found), 400)]
+        problems += [problem for result in pool.map(compute, parts) for problem in result]
     for problem in problems[:10]:
         print(problem)
     traps = sum(case[-1] is None for case in found)
-    print(f"{len(found)} cases ({traps} traps) in 3 modes, {len(problems)} wrong, seed {seed}")
+    print(f"{len(found)} cases ({traps} traps) in 3 modes and while compiling, {len(problems)} wrong, seed {seed}")
     return bool(problems)
 
 

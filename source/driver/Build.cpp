@@ -144,6 +144,11 @@ bool analyze(const Options& options, Analysis& analysis) {
     }
     const llvm::Triple triple(tripleOf(options));
     analysis.program.hasFloat128 = !triple.isOSDarwin() && !triple.isOSWindows();
+    analysis.program.target = {.os = triple.isOSDarwin() ? "MacOs" : triple.isOSWindows() ? "Windows" : "Linux",
+                               .arch = triple.isAArch64() ? "Arm64" : "X64",
+                               .mode = options.target.mode == BuildMode::Debug         ? "Debug"
+                                       : options.target.mode == BuildMode::ReleaseSafe ? "ReleaseSafe"
+                                                                                       : "ReleaseFast"};
     analysis.headers = std::make_unique<Headers>(cOptions(options), analysis.program);
     // Broken syntax would only lead to more errors about the same places.
     if (!analysis.set.hasSyntaxErrors()) {

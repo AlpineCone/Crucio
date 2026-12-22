@@ -582,25 +582,30 @@ comptime if (target.os == .Windows) {
 }
 
 comptime for (field in typeInfo<T>().fields) {
-    io.print("{field.name}");
+    io.print("{field.name} = {*field.of(&value)}");
 }
 ```
 
-- `comptime` forces evaluation while compiling. Globals, array sizes, enum values and generic arguments are always evaluated this way.
+- `comptime` before a value forces evaluation while compiling. Globals, array sizes, enum values and generic arguments are always evaluated this way.
 - Any function can run at compile time if it does not call C, use `unsafe`, or touch the outside world. Loops, recursion, pointers and heap memory all work. Memory allocated at compile time may stay in the program as constant data.
 - A trap at compile time is an error with the call trace.
-- `comptime if` drops the branch that is not taken. It must parse, and its names are not checked.
-- `comptime for` repeats its body for each element, and the element may have a different type each time.
+- `comptime val` names a value for the rest of the block, and other compile-time code there can use it. A `comptime { ... }` block runs while compiling, inside a function or outside of all functions.
+- `comptime if` drops the branch that is not taken. It must parse, and its names are not checked. If the branch that is taken leaves the block, the rest of the block is dropped as well.
+- `comptime for` repeats its body for each element of a range, array or slice. The element is a constant, so the body can use other types each time. `break` and `continue` do not work in it.
 - The sizes, layouts and arithmetic are those of the target, so building for another system gives the same result.
 - There is no access to the network, clock, environment or files, except `embed("path")` for files inside the project. A step limit stops endless loops, and `@stepLimit(n)` raises it.
 
 | Function | Gives |
 | --- | --- |
 | `sizeOf<T>()`, `alignOf<T>()` | Size and alignment in bytes, as `usize` |
-| `typeInfo<T>()` | Fields, methods, variants and attributes |
+| `typeInfo<T>()` | A `TypeInfo` with `kind`, `name`, `size`, `alignment`, the `fields` of a struct and the `variants` of an enum |
 | `typeName<T>()` | The name as a `string` |
 | `embed("path")` | A file's bytes |
-| `compileError("text")` | Stops compilation with a message |
+| `compileError("text")` | Stops compilation with a message, if this code is not dropped |
+
+`target.os`, `target.arch` and `target.mode` tell what the program is built for: `.Linux`, `.MacOs` or `.Windows`; `.X64` or `.Arm64`; `.Debug`, `.ReleaseSafe` or `.ReleaseFast`.
+
+Each of the `fields` has a `name`, `typeName`, `offset` and `isPublic`. In a `comptime for`, `field.Type` is its type, and `field.of(&value)` is a pointer to that field of `value`. Each of the `variants` has a `name`, `number` and `dataCount`.
 
 A compile-time function can also build a type. Its return type is `Type`, which exists only at compile time.
 

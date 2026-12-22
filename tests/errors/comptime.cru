@@ -1,0 +1,53 @@
+extern "C" int32 getchar();
+int32 forever() { var int32 n = 0; while (true) { n +%= 1; } }
+int32 deep(int32 n) { return deep(n +% 1) + 1; }
+int32 divide(int32 a, int32 b) { return a / b; }
+int32 at(usize i) { val list = [1, 2, 3]; return list[i]; }
+var int32 changing = 1;
+int32 reads() { return changing; }
+int32 wrong() { return "text"; }                  // error: expected an int32, found a string
+*int32 gone() { val x = 1; return &x; }
+int32 gonePointer() { return *gone(); }
+enum Problem { Bad }
+!int32 failing() { fail Problem.Bad; }
+int32 narrow(int64 x) { return cast<int32>(x); }
+
+int32 aa = forever();                              // error: the value of a global must be a constant: it takes too many steps
+int32 bb = deep(1);                                // error: the calls are nested too deeply
+int32 cc = divide(1, 0);                           // error: division by zero
+int32 dd = at(3);                                  // error: index out of bounds
+int32 ee = reads();                                // error: 'changing' can change while the program runs
+int32 ff = unsafe getchar();                       // error: 'getchar' belongs to C, which cannot run while compiling
+int32 gg = wrong();
+int32 hh = gonePointer();                          // error: the pointer leads to a variable that is gone
+int32 ii = try failing();                          // error: allowed only inside a function
+int32 jj = narrow(1 << 40);                        // error: value does not fit in int32
+int32 kk = divide(-2147483648, -1);                // error: the result does not fit in int32
+int32 ll = itself();                               
+int32 itself() { return ll; }                     // error: the value of 'll' depends on itself
+*int32 mm = gone();                                // error: the result points to a variable that is gone
+[itself2()]int32 nn = [1];
+usize itself2() { return nn.length; }             // error: the value of 'nn' depends on itself
+
+int32 generic<T>() {
+    comptime if (sizeOf<T>() > 4) { compileError("too large"); } // error: too large
+    return 1;
+}
+
+comptime { _ = divide(1, 0); }                    // error: this block must be a constant: division by zero
+comptime { missing(); }                           // error: there is no 'missing' here
+
+int32 main() {
+    val run = 5;
+    comptime val x = run;                         // error: 'run' is known only when the program runs
+    comptime var y = 1;                           // error: a compile-time variable cannot change
+    val z = comptime divide(run, 1);              // error: 'run' is known only when the program runs
+    _ = embed("nothing.txt");                     // error: nothing.txt' cannot be read
+    _ = embed("../programs/headers.cru");         // error: this is not the path of a file of the program
+    _ = generic<int32>() + generic<int64>() + generic<float64>();
+    comptime if (true) { return 1; } else { nonsense(); }
+}
+void stops() {
+    compileError("stop here");                    // error: stop here
+    nonsense();
+}

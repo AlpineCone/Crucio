@@ -11,6 +11,7 @@ The compiler builds and runs programs. What works so far:
 
 - Modules with `import` and `pub`
 - Generic functions and types, and interfaces, both in generic code and through pointers such as `*Writer`
+- Code that runs while compiling: `comptime` values, `comptime if` and `comptime for`, `typeInfo`, and any function in a constant
 - `import c` for C headers, read by the built-in Clang, and C and C++ files in the same program: `crucio run table.cpp main.cru`
 - Functions, globals, structs and enums with methods, and calls to and from C
 - All numbers, characters, `bool`, strings, pointers, arrays, slices and optionals
@@ -20,7 +21,7 @@ The compiler builds and runs programs. What works so far:
 - `float128` on Linux only, because other systems lack the functions it needs
 - Executables for the system it runs on, and object files for Linux, macOS and Windows on x86-64 and ARM64
 
-Everything else in the reference gives an error that says it is not supported yet: resources, inline functions, vectors, compile-time code, text formatting and the standard library.
+Everything else in the reference gives an error that says it is not supported yet: resources, inline functions, vectors, functions that build types, text formatting and the standard library.
 
 From C headers, bit-fields, vector types, `long double` on x86-64 and function pointers that take structs cannot be used yet.
 

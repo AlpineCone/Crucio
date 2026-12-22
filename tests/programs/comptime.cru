@@ -1,0 +1,170 @@
+// Code that runs while compiling.
+extern "C" int32 printf(*char8 format, ...);
+void number(int64 n) { _ = unsafe printf("%lld\n", n); }
+void text(string s) { _ = unsafe printf("%.*s\n", cast<int32>(s.length), s.pointer); }
+
+int64 factorial(int64 n) { return if (n <= 1) 1 else n * factorial(n - 1); }
+[10]int32 squares() {
+    var [10]int32 result = [0; 10];
+    for (i in 0..10) { result[i] = cast<int32>(i * i); }
+    return result;
+}
+/// A sieve, which uses loops, labels and a lot of steps.
+[primes]int32 findPrimes<usize primes>() {
+    var [primes]int32 found = [0; primes];
+    var usize count = 0;
+    var int32 candidate = 2;
+    while (count < primes) {
+        var isPrime = true;
+        for (p in found[0..count]) {
+            if (p * p > candidate) { break; }
+            if (candidate % p == 0) { isPrime = false; break; }
+        }
+        if (isPrime) { found[count] = candidate; count += 1; }
+        candidate += 1;
+    }
+    return found;
+}
+[256]uint32 makeTable() {
+    var [256]uint32 table = [0; 256];
+    for (i in 0..256) {
+        var c = cast<uint32>(i);
+        for (_ in 0..8) { c = if (c & 1 != 0) 0xEDB88320 ^ (c >> 1) else c >> 1; }
+        table[i] = c;
+    }
+    return table;
+}
+[256]uint32 crcTable = makeTable();
+uint32 crc(string data) {
+    var uint32 c = 0xFFFFFFFF;
+    for (byte in data) { c = crcTable[(c ^ cast<uint32>(byte)) & 0xFF] ^ (c >> 8); }
+    return ~c;
+}
+
+enum ParseError { Empty, Bad(usize place) }
+ParseError!int32 parse(string s) {
+    if (s.length == 0) { fail .Empty; }
+    var int32 value = 0;
+    for (i, c in s) {
+        if (c < '0' || c > '9') { fail .Bad(i); }
+        value = value * 10 + cast<int32>(c - '0');
+    }
+    return value;
+}
+!int32 sum(string a, string b) { return try parse(a) + try parse(b); }
+int32 placeOf(string s) {
+    _ = parse(s) catch (e) { return switch (e) { .Empty => -1, .Bad(i) => cast<int32>(i), }; };
+    return 100;
+}
+
+struct Point { int32 x; int32 y = 7; Point moved(*self, int32 by) { return Point { x = self.x + by, y = self.y }; }
+    void grow(*var self) { self.x *= 2; self.y *= 2; } }
+enum Shape { Circle(float64 r), Box(int32 w, int32 h), None }
+interface Area { int32 area(*self); }
+struct Room : Area { int32 w; int32 h; int32 area(*self) { return self.w * self.h; } }
+int32 dynamic(*Area a) { return a.area(); }
+int32 viaPointer() {
+    var p = Point { x = 1 };
+    val q = &var p;
+    q.x = 5;
+    p.grow();
+    p = p.moved(1);
+    val inner = &var p.y;
+    *inner += 1;
+    return p.x * 100 + p.y;
+}
+int32 defers() {
+    var int32 n = 1;
+    {
+        defer n *= 3;
+        defer { n += 1; }
+        n += 1;
+    }
+    return n;
+}
+struct Pair<A : Copyable, B : Copyable> { A a; B b; }
+Pair<T, T> twice<T : Copyable>(T v) { return Pair<T, T> { a = v, b = v }; }
+string pick(int32 n) { return switch (n) { 1 => "one", 2..=5 => "some", else => "many", }; }
+?int32 maybe(bool b) { return if (b) 5 else null; }
+int32 apply(int32 x, int32(int32) f) { return f(x); }
+int32 increase(int32 x) { return x + 1; }
+
+int64 large = factorial(20);
+[3]int32 numbers = [parse("12") catch (_) 0, sum("30", "4") catch (_) 0, sum("30", "x") catch (_) -5];
+Point moved = Point { x = 3 }.moved(4);
+Shape shape = Shape.Box(factorialOf(3), 2);
+int32 factorialOf(int32 n) { return cast<int32>(factorial(cast<int64>(n))); }
+*Point here = &moved;
+[]int32 some = numbers[1..];
+*int32 inside = &numbers[2];
+string name = pick(4);
+int32(int32) function = increase;
+enum Sized { A = factorialOfSized(3), B }
+int64 factorialOfSized(int64 n) { return factorial(n) + 1; }
+[]uint8 words = embed("parts/words.txt");
+float64 real = 1.5 * cast<float64>(factorial(3));
+
+int32 systemNumber() {
+    comptime if (target.os == .Windows) { return 1; }
+    else if (target.os == .MacOs || target.os == .Linux) { return 2; }
+    else { return doesNotExist(5); }
+}
+usize sizeClass<T>() {
+    comptime if (sizeOf<T>() > 8) { return 2; } else { return 1; }
+}
+int32 sizeName<T : Copyable>(T value) {
+    comptime if (typeName<T>() == "Point") { return value.x; }
+    return cast<int32>(typeName<T>().length);
+}
+
+comptime {
+    if (factorial(5) != 120) { compileErrorLater(); }
+    var total = 0;
+    for (p in findPrimes<20>()) { total += p; }
+    if (total != 639) { compileErrorLater(); }
+}
+void compileErrorLater() { val zero = 0; _ = 1 / zero; }
+
+int32 main() {
+    number(large);                                   // output: 2432902008176640000
+    val list = comptime squares();
+    number(list[9]);                                 // output: 81
+    comptime val primes = findPrimes<100>();
+    number(primes[99]);                              // output: 541
+    comptime val length = primes.length / 25;
+    [length]int32 four = [1; length];
+    number(cast<int64>(four.length));                // output: 4
+    number(crc("123456789"));                        // output: 3421780262
+    number(numbers[0] + numbers[1] + numbers[2]);    // output: 41
+    number(moved.x + moved.y);                       // output: 14
+    number(switch (shape) { .Box(w, h) => w * h, else => 0, }); // output: 12
+    number(here.x + some[0] + *inside);              // output: 36
+    number(cast<int64>(some.length));                // output: 2
+    text(name);                                      // output: some
+    number(function(1));                             // output: 2
+    number(cast<int64>(Sized.B));                    // output: 8
+    number(cast<int64>(words.length) + words[0]);    // output: 115
+    number(if (real == 9) 1 else 0);                 // output: 1
+    number(comptime viaPointer());                   // output: 1115
+    number(viaPointer());                            // output: 1115
+    number(comptime defers());                       // output: 9
+    number(defers());                                // output: 9
+    number(comptime twice(21).a + twice(1).b);       // output: 22
+    number(comptime maybe(true) ?? 1);               // output: 5
+    number(comptime maybe(false) ?? 1);              // output: 1
+    number(comptime placeOf("12x4"));                // output: 2
+    number(comptime placeOf(""));                    // output: -1
+    number(comptime apply(4, increase));             // output: 5
+    val room = Room { w = 2, h = 5 };
+    number(dynamic(&room));                          // output: 10
+    number(comptime roomArea());                     // output: 12
+    number(if (systemNumber() == 0) 1 else 0);       // output: 0
+    number(cast<int64>(sizeClass<Point>() * 10 + sizeClass<[4]int64>())); // output: 12
+    number(sizeName(Point { x = 9 }));               // output: 9
+    number(sizeName(cast<uint16>(1)));               // output: 6
+    text(typeName<Pair<int32, ?*Point>>());          // output: Pair<int32, ?*Point>
+    val pointer = &primes[1];
+    number(*pointer);                                // output: 3
+    return 0;
+}
+int32 roomArea() { val room = Room { w = 3, h = 4 }; return dynamic(&room); }

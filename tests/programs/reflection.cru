@@ -1,0 +1,70 @@
+// Types as data: 'typeInfo' and 'comptime for'.
+extern "C" int32 printf(*char8 format, ...);
+void number(int64 n) { _ = unsafe printf("%lld\n", n); }
+void text(string s) { _ = unsafe printf("%.*s\n", cast<int32>(s.length), s.pointer); }
+
+struct Point { int32 x; int32 y; }
+struct Player { pub string name; bool isAlive; Point place; int64 score; }
+enum Color { Red = 1, Green, Blue = 40 }
+enum Shape { Circle(float64 r), Box(int32 w, int32 h), None }
+
+/// Adds up everything in a value that is a number.
+int64 total<T>(*T value) {
+    comptime val info = typeInfo<T>();
+    var int64 sum = 0;
+    comptime if (info.kind == .Integer) {
+        sum = cast<int64>(*value);
+    } else if (info.kind == .Struct) {
+        comptime for (field in info.fields) {
+            sum += total(field.of(value));
+        }
+    } else if (info.kind == .Bool) {
+        sum = if (*value) 1 else 0;
+    }
+    return sum;
+}
+void clear<T : Copyable>(*var T value) {
+    comptime for (field in typeInfo<T>().fields) {
+        comptime if (typeInfo<field.Type>().kind == .Integer) { *field.of(value) = 0; }
+    }
+}
+string nameOf<E : Copyable>(E value) {
+    comptime for (i, variant in typeInfo<E>().variants) {
+        if (cast<int128>(value) == variant.number) { return variant.name; }
+    }
+    return "?";
+}
+usize longest<T>() {
+    var usize most = 0;
+    for (field in typeInfo<T>().fields) { if (field.name.length > most) { most = field.name.length; } }
+    return most;
+}
+@stepLimit(400000000) int32 slow() {
+    var int32 n = 0;
+    for (i in 0..2000000) { n = n +% i; }
+    return n;
+}
+int32 slowResult = slow();
+
+int32 main() {
+    var player = Player { name = "Ann", isAlive = true, place = Point { x = 3, y = 4 }, score = 100 };
+    number(total(&player));                          // output: 108
+    comptime for (i, field in typeInfo<Player>().fields) {
+        text(field.name);                            // output: name string 0 isAlive bool 161 place Point 202 score int64 323
+        text(field.typeName);
+        number(cast<int64>(field.offset * 10 + i));
+    }
+    clear(&var player);
+    number(total(&player));                          // output: 8
+    text(nameOf(Color.Green));                   // output: Green
+    text(nameOf(Color.Blue));                    // output: Blue
+    number(cast<int64>(longest<Player>()));      // output: 7
+    number(cast<int64>(comptime longest<Point>())); // output: 1
+    comptime for (n in 1..=3) { number(n * n); } // output: 1 4 9
+    comptime for (word in ["one", "two"]) { text(word); } // output: one two
+    comptime for (letter in "ab") { number(cast<int64>(letter)); } // output: 97 98
+    number(cast<int64>(typeInfo<Shape>().variants[1].dataCount)); // output: 2
+    number(cast<int64>(typeInfo<[4]Point>().size)); // output: 32
+    number(slowResult);                          // output: -1455759936
+    return 0;
+}

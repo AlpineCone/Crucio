@@ -55,6 +55,7 @@ if(LLVMClangStatic_FOUND)
     source/c/Clang.cpp
     source/c/Compile.cpp
     source/c/Headers.cpp
+    source/comptime/Interpreter.cpp
     source/driver/Build.cpp
     source/semantic/Checker.cpp
     source/semantic/Module.cpp
