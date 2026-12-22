@@ -45,6 +45,33 @@ public:
         return std::move(result);
     }
 
+    uint32_t runInText(uint32_t begin, uint32_t end, std::vector<Token>& tokens) {
+        text = text.substr(0, end);
+        position = begin;
+        int depth = 0;
+        while (skipSpaceAndComments(), position < text.size()) {
+            const uint32_t start = position;
+            isBroken = false;
+            if (peek() == '\\') {
+                ++position;
+                error(start, "an expression in a text cannot have quotes or escapes", "put it in a variable first");
+                return end;
+            }
+            const TokenKind kind = next();
+            tokens.push_back({kind, {start, position}, isBroken});
+            if (depth <= 0 && (kind == TokenKind::RightBrace || kind == TokenKind::Colon)) {
+                tokens.push_back({TokenKind::EndOfFile, {position, position}});
+                return start;
+            }
+            if (kind == TokenKind::LeftBrace || kind == TokenKind::LeftParen || kind == TokenKind::LeftBracket) {
+                ++depth;
+            } else if (kind == TokenKind::RightBrace || kind == TokenKind::RightParen || kind == TokenKind::RightBracket) {
+                --depth;
+            }
+        }
+        return end;
+    }
+
 private:
     std::string_view text;
     Diagnostics& diagnostics;
@@ -345,6 +372,11 @@ private:
 
 TokenList lex(const SourceFile& file, Diagnostics& diagnostics) {
     return Lexer(file, diagnostics).run();
+}
+
+uint32_t lexInText(const SourceFile& file, Diagnostics& diagnostics, uint32_t begin, uint32_t end,
+                   std::vector<Token>& tokens) {
+    return Lexer(file, diagnostics).runInText(begin, end, tokens);
 }
 
 } // namespace crucio

@@ -6,7 +6,7 @@ extern "C" int32 getchar();
 @stepLimit(1) struct Bad { int32 x; }              // error: stepLimit
 int32 perField<T>(*T value) {
     comptime for (field in typeInfo<T>().fields) {
-        int32 x = *field.of(value);            // error: expected an int32, found a float64
+        int32 x = *field.pointerIn(value);            // error: expected an int32, found a float64
     }
     return 0;
 }
@@ -23,14 +23,14 @@ int32 main() {
     comptime for (i in 0..3) { if (i == limit) { continue; } }   // error: 'continue' cannot leave a compile-time loop
     comptime while (true) { }                      // error: comptime for
     comptime for (field in typeInfo<Point>().fields) {
-        _ = field.of(&other);                      // error: is no pointer to one
-        _ = field.of();                            // error: 'of' takes one argument
-        field.Type copy = *field.of(&point);
+        _ = field.pointerIn(&other);                      // error: is no pointer to one
+        _ = field.pointerIn();                            // error: 'pointerIn' takes one argument
+        field.Type copy = *field.pointerIn(&point);
         field.Nothing wrong = 1;               // error: a field has no type 'Nothing'
-        *field.of(&point) = 3;                     // error: cannot
+        *field.pointerIn(&point) = 3;                     // error: cannot
     }
     for (field in typeInfo<Point>().fields) {
-        val x = *field.of(&point);                 // error: the field must be known while compiling
+        val x = *field.pointerIn(&point);                 // error: the field must be known while compiling
         field.Type y = 1;                      // error: the field must be known while compiling
     }
     comptime for (x in [1, 2]) { x = 3; }          // error: x

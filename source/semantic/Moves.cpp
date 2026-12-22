@@ -334,7 +334,7 @@ private:
                                           ? "an array"
                                           : "a pointer";
             report(place->range, std::format("a resource cannot be moved out of {}", where),
-                   "use a pointer to it, or 'replace' to put another value there");
+                   "use a pointer to it, or 'replaceValue' to put another value there");
         }
     }
 
@@ -353,6 +353,7 @@ private:
             return;
         }
         switch (expr->kind) {
+        case ExprKind::Temporary: visit(expr->a, Use::Move); break;
         case ExprKind::Field:
         case ExprKind::Element:
         case ExprKind::Address:
@@ -593,7 +594,7 @@ private:
         }
         look(stmt->target);
         if (!stmt->inUnsafe) {
-            report(stmt->range, "the resource that was here would be lost", "use 'replace', which returns it");
+            report(stmt->range, "the resource that was here would be lost", "use 'replaceValue', which returns it");
         }
     }
 

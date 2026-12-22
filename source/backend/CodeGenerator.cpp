@@ -1,5 +1,7 @@
 #include "backend/CodeGenerator.h"
 
+#include "semantic/Module.h"
+
 #include <llvm/Analysis/CGSCCPassManager.h>
 #include <llvm/ADT/StringSet.h>
 #include <llvm/Analysis/LoopAnalysisManager.h>
@@ -75,21 +77,19 @@ public:
         for (const bool hasBody : {true, false}) {
             for (const Function& function : program.functions) {
                 const bool isReal = !function.isTemplate && !function.isAbstract;
-                if (isReal && (function.body != nullptr) == hasBody) {
-                    functions[&function] = declare(function);
+                if (isReal && !function.module->isLibrary && (function.body != nullptr) == hasBody) {
+                    codeOf(function);
                 }
             }
         }
         for (const Global& global : program.globals) {
-            defineGlobal(global);
-        }
-        for (const MethodTable& table : program.tables) {
-            defineTable(table);
-        }
-        for (const Function& function : program.functions) {
-            if (function.body != nullptr && !function.isAbstract) {
-                define(function);
+            if (global.module == nullptr || !global.module->isLibrary) {
+                defineGlobal(global);
             }
+        }
+        // This finds the functions of the library that the program needs.
+        for (size_t i = 0; i < pendingFunctions.size(); ++i) {
+            define(*pendingFunctions[i]);
         }
         // Comparing one type can need the comparison of another.
         while (!pendingComparisons.empty()) {
@@ -118,6 +118,7 @@ private:
     llvm::StructType* sliceType = nullptr;
     std::unordered_map<const Type*, llvm::Type*> lowered;
     std::unordered_map<const Function*, llvm::Function*> functions;
+    std::vector<const Function*> pendingFunctions; ///< The ones whose bodies the program needs.
     std::unordered_map<const Global*, llvm::GlobalVariable*> globals;
     /// Places in packed structs from C.
     std::unordered_map<const Value*, llvm::Align> lessAligned;
@@ -302,6 +303,18 @@ private:
         return list;
     }
 
+    /// A function as code can use it. Its body is made later.
+    llvm::Function* codeOf(const Function& function) {
+        llvm::Function*& known = functions[&function];
+        if (known == nullptr) {
+            known = declare(function);
+            if (function.body != nullptr) {
+                pendingFunctions.push_back(&function);
+            }
+        }
+        return known;
+    }
+
     llvm::Function* declare(const Function& function) {
         const bool isVisible = function.isExtern || function.isExported;
         if (function.isExtern) {
@@ -362,17 +375,20 @@ private:
         return llvm::ConstantExpr::getInBoundsGetElementPtr(builder.getInt8Ty(), constantAddress(place->a), size(offset));
     }
 
-    void defineTable(const MethodTable& table) {
+    llvm::GlobalVariable* defineTable(const MethodTable& table) {
+        if (const auto known = tables.find(&table); known != tables.end()) {
+            return known->second;
+        }
         std::vector<llvm::Constant*> methods;
         for (const Function* method : table.methods) {
-            methods.push_back(method != nullptr ? static_cast<llvm::Constant*>(functions.at(method))
+            methods.push_back(method != nullptr ? static_cast<llvm::Constant*>(codeOf(*method))
                                                 : llvm::ConstantPointerNull::get(pointerType));
         }
         llvm::Constant* value = llvm::ConstantArray::get(llvm::ArrayType::get(pointerType, methods.size()), methods);
         llvm::GlobalVariable* global = new llvm::GlobalVariable(*module, value->getType(), true,
                                                                 llvm::GlobalValue::InternalLinkage, value, table.name);
         global->setUnnamedAddr(llvm::GlobalValue::UnnamedAddr::Global);
-        tables[&table] = global;
+        return tables[&table] = global;
     }
 
     /// Attributes of every function whose code is made here.
@@ -675,7 +691,7 @@ private:
                        ? llvm::ConstantStruct::get(sliceType, {data, size(expr->text.size())})
                        : data;
         }
-        case ExprKind::Function: return functions.at(expr->function);
+        case ExprKind::Function: return codeOf(*expr->function);
         case ExprKind::Address: return constantAddress(expr->a);
         case ExprKind::MakeSlice: return llvm::ConstantStruct::get(sliceType, {constant(expr->a), constant(expr->b)});
         case ExprKind::Variant: {
@@ -804,7 +820,13 @@ private:
     Value* address(const Expr* expr) {
         switch (expr->kind) {
         case ExprKind::Local: return locals.at(expr->local);
-        case ExprKind::Global: return globals.at(expr->global);
+        case ExprKind::Global: return defineGlobal(*expr->global);
+        case ExprKind::Temporary: {
+            Value* slot = allocate(expr->type);
+            into(expr->a, slot);
+            locals[expr->local] = slot;
+            return slot;
+        }
         case ExprKind::Dereference: return value(expr->a);
         case ExprKind::Field:
             return member(expr->a->type, address(expr->a), static_cast<unsigned>(expr->index));
@@ -908,7 +930,8 @@ private:
         case ExprKind::Dereference:
         case ExprKind::Field:
         case ExprKind::Element:
-        case ExprKind::SliceElement: copy(to, address(expr), type); return;
+        case ExprKind::SliceElement:
+        case ExprKind::Temporary: copy(to, address(expr), type); return;
         case ExprKind::Null: builder.CreateStore(builder.getFalse(), member(type, to, 1)); return;
         case ExprKind::Convert:
             if (expr->conversion == Conversion::Wrap) {
@@ -1090,7 +1113,8 @@ private:
         case ExprKind::Dereference:
         case ExprKind::Field:
         case ExprKind::Element:
-        case ExprKind::SliceElement: {
+        case ExprKind::SliceElement:
+        case ExprKind::Temporary: {
             Value* place = address(expr);
             return load(type, place);
         }
@@ -1768,7 +1792,7 @@ private:
         case Conversion::Relax: return value;
         case Conversion::Implement: {
             Value* pointer = builder.CreateInsertValue(llvm::PoisonValue::get(type), value, 0);
-            return builder.CreateInsertValue(pointer, tables.at(expr->table), 1);
+            return builder.CreateInsertValue(pointer, defineTable(*expr->table), 1);
         }
         case Conversion::Reinterpret: return builder.CreateBitOrPointerCast(value, type);
         case Conversion::Unwrap: return unwrap(value, from);

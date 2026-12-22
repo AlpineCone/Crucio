@@ -124,6 +124,7 @@ private:
         Frame* caller = nullptr;
         SourceRange callRange;
         std::unordered_map<const Local*, std::shared_ptr<Object>> locals;
+        std::vector<const Local*> temporaries; ///< Those that end with the blocks around here.
         const Stmt* target = nullptr; ///< The loop that `break` or `continue` belongs to.
         Value returned;
         bool isFailing = false; ///< Whether `returned` is an error.
@@ -283,6 +284,15 @@ private:
             }
             return pointerTo(found->second);
         }
+        case ExprKind::Temporary: {
+            Value value = eval(expr->a);
+            if (!isRunning()) {
+                return {};
+            }
+            declare(expr->local, std::move(value));
+            frame->temporaries.push_back(expr->local);
+            return pointerTo(frame->locals[expr->local]);
+        }
         case ExprKind::Global: {
             const auto object = objectOf(*expr->global, expr->range);
             return object != nullptr ? pointerTo(object) : Reference{};
@@ -366,7 +376,8 @@ private:
         case ExprKind::Dereference:
         case ExprKind::Field:
         case ExprKind::Element:
-        case ExprKind::SliceElement: {
+        case ExprKind::SliceElement:
+        case ExprKind::Temporary: {
             const Reference from = place(expr);
             return isRunning() ? read(*from.place, expr->range) : Value{};
         }
@@ -784,9 +795,18 @@ private:
                 return {};
             }
             return {.data = InterfaceValue{value.reference(), expr->table}};
-        case Conversion::Reinterpret:
-            fail(expr->range, "bits cannot be read as another type while compiling");
-            return {};
+        case Conversion::Reinterpret: {
+            const auto isPlain = [](const Type* type) { return type->isNumber() || type->is(TypeKind::Character); };
+            if (!isPlain(from) || !isPlain(to)) {
+                fail(expr->range, "a pointer cannot be read as another type while compiling");
+                return {};
+            }
+            const APInt bits = from->is(TypeKind::Float) ? value.real().bitcastToAPInt() : APInt(value.number());
+            if (to->is(TypeKind::Float)) {
+                return {.data = APFloat(semantics(to), bits)};
+            }
+            return integer(APSInt(bits, !to->isSigned));
+        }
         case Conversion::Widen:
         case Conversion::Cast:
         case Conversion::Truncate: break;
@@ -1053,7 +1073,9 @@ private:
         }
         case StmtKind::While:
             while (step(stmt->range)) {
+                const size_t temporaries = frame->temporaries.size();
                 const Value condition = eval(stmt->value);
+                endTemporaries(temporaries);
                 if (!isRunning() || !condition.isTrue()) {
                     break;
                 }
@@ -1105,6 +1127,7 @@ private:
 
     void runBlock(const Stmt* block) {
         std::vector<const Stmt*> defers;
+        const size_t temporaries = frame->temporaries.size();
         for (const Stmt* statement : block->statements) {
             if (statement->kind == StmtKind::Defer) {
                 defers.push_back(statement);
@@ -1132,6 +1155,13 @@ private:
                 endLife(statement->local);
             }
         }
+        endTemporaries(temporaries);
+    }
+    void endTemporaries(size_t first) {
+        for (size_t i = first; i < frame->temporaries.size(); ++i) {
+            endLife(frame->temporaries[i]);
+        }
+        frame->temporaries.resize(first);
     }
 
     void assign(const Stmt* stmt) {

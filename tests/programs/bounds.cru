@@ -4,11 +4,11 @@ void number(int64 n) { _ = unsafe printf("%lld\n", n); }
 interface Comparable<T> { int32 compare(*self, *T other); }
 struct Num : Comparable<Num>, Ordered { int32 v;
   int32 compare(*self, *Num other) { return self.v - other.v; }
-  bool lessThan(*self, *Self other) { return self.v < other.v; } }
+  bool isLessThan(*self, *Self other) { return self.v < other.v; } }
 T best<T : Comparable<T> + Copyable>([]T items) {
   var r = items[0]; for (*i in items) { if (i.compare(&r) > 0) { r = *i; } } return r; }
-struct Wrap<T : Ordered> : Ordered { T in_; bool lessThan(*self, *Self o) { return self.in_.lessThan(&o.in_); } }
-T max<T : Ordered>(T a, T b) { return if (a.lessThan(&b)) b else a; }
+struct Wrap<T : Ordered> : Ordered { T in_; bool isLessThan(*self, *Self o) { return self.in_.isLessThan(&o.in_); } }
+T max<T : Ordered>(T a, T b) { return if (a.isLessThan(&b)) b else a; }
 type Cmp = Comparable<Num>;
 int32 viaDyn(*Cmp c, *Num o) { return c.compare(o); }
 bool isEven<T : Copyable>(T x, int32 n) { return if (n == 0) true else isOdd(x, n - 1); }

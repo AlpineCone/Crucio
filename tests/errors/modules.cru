@@ -1,6 +1,6 @@
 import parts.hidden;
 import parts.missing;                             // error: there is no module 'parts.missing'
-import std.io;                                    // error: the standard library is not there yet
+import std.io;                                    // error: the standard library has no 'std.io'
 import parts.hidden as again;
 import parts.other as hidden;                     // error: 'hidden' is already declared on line 1
 

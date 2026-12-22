@@ -16,7 +16,7 @@ int64 total<T>(*T value) {
         sum = cast<int64>(*value);
     } else if (info.kind == .Struct) {
         comptime for (field in info.fields) {
-            sum += total(field.of(value));
+            sum += total(field.pointerIn(value));
         }
     } else if (info.kind == .Bool) {
         sum = if (*value) 1 else 0;
@@ -25,7 +25,7 @@ int64 total<T>(*T value) {
 }
 void clear<T : Copyable>(*var T value) {
     comptime for (field in typeInfo<T>().fields) {
-        comptime if (typeInfo<field.Type>().kind == .Integer) { *field.of(value) = 0; }
+        comptime if (typeInfo<field.Type>().kind == .Integer) { *field.pointerIn(value) = 0; }
     }
 }
 string nameOf<E : Copyable>(E value) {

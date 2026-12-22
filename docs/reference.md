@@ -219,9 +219,9 @@ Bodies always have braces, except after `else if`. An expression alone is not a 
 
 ```crucio-statements
 for (item in items) { process(item); }
-for (i in 0..10) { io.print("{i}"); }
-for (letter in 'a'..='z') { io.print("{letter}"); }
-for (i, item in items) { io.print("{i}: {item}"); }
+for (i in 0..10) { console.printLine("{i}"); }
+for (letter in 'a'..='z') { console.printLine("{letter}"); }
+for (i, item in items) { console.printLine("{i}: {item}"); }
 for (*var item in &var items) { item.reset(); }
 
 rows: for (row in grid) {
@@ -248,7 +248,7 @@ val price = switch (seat) {
 };
 
 switch (code) {
-    0 => io.print("ok"),
+    0 => console.printLine("ok"),
     1..=9 => {
         log(code);
         retry();
@@ -272,7 +272,7 @@ int32 add(int32 a, int32 b) {
 }
 
 void greet(string name, string greeting = "Hello") {
-    io.print("{greeting}, {name}");
+    console.printLine("{greeting}, {name}");
 }
 
 never crash(string message) {
@@ -400,7 +400,8 @@ These need no import:
 | --- | --- |
 | `Copyable` | All types except resources, without declaring it |
 | `Equatable` | All types that `==` works on, without declaring it |
-| `Ordered` | Numbers and characters, and types that declare it and have `bool lessThan(*self, *Self other)`. It includes `Copyable` |
+| `Ordered` | Numbers and characters, and types that declare it and have `bool isLessThan(*self, *Self other)`. It includes `Copyable` |
+| `Formattable` | Everything that can stand in a text, see [Text formatting](#12-text-formatting) |
 
 ### 7.5 Aliases
 
@@ -483,10 +484,10 @@ A `resource` value is moved and never copied. On every path it must be used up e
 
 Forgetting it, using it after it is gone, or using it up twice is an error. That holds for every way through a function, so also for `return`, `break`, `try` and errors. A struct or enum that contains a resource must be a resource itself, and a generic one is a resource when its arguments make it one. Inside a method that takes `self`, reading the plain fields uses the value up, and each field that is a resource must be used up on its own.
 
-A resource cannot be moved out of a field, an array or a pointer, because that would leave a hole. `replace(&var place, value)` puts another value there and returns the old one:
+A resource cannot be moved out of a field, an array or a pointer, because that would leave a hole. `replaceValue(&var place, value)` puts another value there and returns the old one:
 
 ```crucio-statements
-replace(&var server.log, newLog).close();
+replaceValue(&var server.log, newLog).close();
 ```
 
 A `switch` that gives the data of a variant a name moves it out of the enum. In `unsafe`, resources can be moved from anywhere, and `_ = value` forgets one.
@@ -572,7 +573,7 @@ Errors are the same in every mode.
 
 ```crucio
 T max<T : Ordered>(T a, T b) {
-    return if (a.lessThan(&b)) b else a;
+    return if (a.isLessThan(&b)) b else a;
 }
 
 struct Buffer<T, usize size> {
@@ -602,12 +603,12 @@ Buffer<int32, 64> buffer = createBuffer();
 comptime val table = buildTable();
 val mask = comptime computeMask(12);
 
-comptime if (target.os == .Windows) {
+comptime if (target.operatingSystem == .Windows) {
     useConsoleApi();
 }
 
 comptime for (field in typeInfo<T>().fields) {
-    io.print("{field.name} = {*field.of(&value)}");
+    console.printLine("{field.name} = {*field.pointerIn(&value)}");
 }
 ```
 
@@ -628,9 +629,9 @@ comptime for (field in typeInfo<T>().fields) {
 | `embed("path")` | A file's bytes |
 | `compileError("text")` | Stops compilation with a message, if this code is not dropped |
 
-`target.os`, `target.arch` and `target.mode` tell what the program is built for: `.Linux`, `.MacOs` or `.Windows`; `.X64` or `.Arm64`; `.Debug`, `.ReleaseSafe` or `.ReleaseFast`.
+`target.operatingSystem`, `target.architecture` and `target.buildMode` tell what the program is built for: `.Linux`, `.MacOs` or `.Windows`; `.X64` or `.Arm64`; `.Debug`, `.ReleaseSafe` or `.ReleaseFast`.
 
-Each of the `fields` has a `name`, `typeName`, `offset` and `isPublic`. In a `comptime for`, `field.Type` is its type, and `field.of(&value)` is a pointer to that field of `value`. Each of the `variants` has a `name`, `number` and `dataCount`.
+Each of the `fields` has a `name`, `typeName`, `offset` and `isPublic`. In a `comptime for`, `field.Type` is its type, and `field.pointerIn(&value)` is a pointer to that field of `value`. Each of the `variants` has a `name`, `number` and `dataCount`.
 
 A compile-time function can also build a type. Its return type is `Type`, which exists only at compile time.
 
@@ -647,19 +648,68 @@ There are no text macros.
 ## 12. Text formatting
 
 ```crucio-statements
-io.print("{name} is {age} years old");
-io.print("Total: {price * count:.2}");
-io.print("A literal brace: {{");
+console.printLine("{name} is {age} years old");
+console.printLine("Total: {price * count:.2}");
+console.printLine("A literal brace: {{");
 ```
 
-A string literal passed where the parameter has type `Format` is read as a format. Expressions in braces are checked like any other code. Everywhere else, braces are ordinary characters. A `Format` is a scoped value that writes to its destination without allocating. A type can be formatted if it declares `Formattable`.
+A string literal passed where the type `Format` is wanted is read as a text with values. The expressions in braces are checked like any other code. `{{` and `}}` stand for braces. Everywhere else, braces in a string are ordinary characters.
 
-After `:` come, in order and all optional: `<`, `^` or `>` for alignment, a width, `.` and a precision, and `x`, `b` or `e` for the notation.
+An expression in a text cannot have quotes or escapes, because those would end the string. A string between `"""` can hold them.
+
+After `:` come, in this order and all optional:
+
+| Option | Meaning | For |
+| --- | --- | --- |
+| `<`, `^` or `>` | Left, center or right. Without it, numbers stand on the right and everything else on the left | Everything |
+| A number | The width that is filled with spaces. A longer text is not cut | Everything |
+| `.` and a number | How many digits come after the point | Numbers with a fraction |
+| `x` or `b` | Hexadecimal or binary | Whole numbers |
+| `e` | With an exponent, such as `1.5e+03` | Numbers with a fraction |
+
+Without a precision, a number with a fraction gets as few digits as it takes to read the same number back. With one, it is rounded exactly, and a half goes to the even digit.
+
+These can stand in a text: numbers except `float128`, characters, `bool`, strings, enums without data, other values of type `Format`, which take no options, optionals of all these, which give `null` if they are empty, and types that declare `Formattable`:
+
+```crucio
+struct Point : Formattable {
+    int32 x;
+    int32 y;
+
+    void format(*self, *var TextWriter writer, FormatOptions options) {
+        Format text = "({self.x}, {self.y})";
+        text.writeTo(writer);
+    }
+}
+```
+
+A `Format` holds pointers to the values in it and allocates nothing. It is written when `writeTo` is called, and can be kept as long as those values. A value that the text itself makes, such as `{x + 1}`, lives until the end of the block around the statement. The destination is a `*var TextWriter`, which any type can be that has `void writeText(*var self, string text)`.
+
+`writePadded(writer, text, options, .Left)` applies a width and an alignment, for a `format` method that wants to respect them. `enumValueName(value)` gives the name of an enum value.
+
+### Modules for text
+
+Names in the standard library are whole words that say what something does.
+
+| In `std.console` | |
+| --- | --- |
+| `printLine(text)` | Writes a line to the output of the program |
+| `print(text)` | Writes without starting a new line after it |
+| `printErrorLine(text)` | Writes a line where programs report problems |
+
+| In `std.textBuffers` | |
+| --- | --- |
+| `formatIntoBuffer(buffer, text)` | Puts a text together in a `[]var char8`, and returns it, or `null` if it does not fit |
+| `TextBufferWriter.fromBuffer(buffer)` | A `TextWriter` for such a buffer, with `writtenText()` and `isIncomplete()` |
+
+| In `std.operatingSystem` | |
+| --- | --- |
+| `writeTextToFile(fileNumber, text)` | Writes to an open file, such as `standardOutput` or `standardErrorOutput`. Returns whether that worked |
 
 ## 13. Modules
 
 ```crucio
-import std.io;
+import std.console;
 import std.collections as collections;
 import app.model.user;
 
@@ -725,10 +775,10 @@ test "add works" {
 A program starts at `main`, which takes no parameters and returns `void`, `int32` or `!void`. If `main` ends with an error, its name is printed and the exit code is 1.
 
 ```crucio
-import std.io;
+import std.console;
 
 void main() {
-    io.print("Hello, world");
+    console.printLine("Hello, world");
 }
 ```
 
@@ -820,7 +870,7 @@ void writePort(uint16 port, uint8 value) {
 
 ### 18.3 Without an operating system
 
-The targets `x86_64-none` and `aarch64-none` have no operating system. Only `std.core` is available, there is no default allocator, and the program supplies its own entry point and trap handler:
+The targets `x86_64-none` and `aarch64-none` have no operating system. Only what needs no import is available, there is no default allocator, and the program supplies its own entry point and trap handler:
 
 ```crucio
 @trapHandler never onTrap(TrapInfo info) {

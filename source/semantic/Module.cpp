@@ -1,5 +1,7 @@
 #include "semantic/Module.h"
 
+#include "Library.h"
+
 #include <algorithm>
 #include <filesystem>
 #include <format>
@@ -7,7 +9,8 @@
 namespace crucio {
 
 bool ModuleSet::hasErrors() const {
-    return std::ranges::any_of(modules, [](const Module& module) { return module.diagnostics.hasErrors(); });
+    return core.diagnostics.hasErrors() ||
+           std::ranges::any_of(modules, [](const Module& module) { return module.diagnostics.hasErrors(); });
 }
 
 bool ModuleSet::hasSyntaxErrors() const {
@@ -16,6 +19,9 @@ bool ModuleSet::hasSyntaxErrors() const {
 
 std::string ModuleSet::render() const {
     std::string out;
+    if (core.file != nullptr) {
+        out += core.diagnostics.render(*core.file);
+    }
     for (const Module& module : modules) {
         out += module.diagnostics.render(*module.file);
     }
@@ -31,16 +37,17 @@ public:
 
     Module* load(const std::string& name, const std::string& path) {
         std::string text;
-        if (!read(path, text)) {
-            return nullptr;
-        }
+        return read(path, text) ? &add(name, path, std::move(text)) : nullptr;
+    }
+
+    Module& add(const std::string& name, const std::string& path, std::string text) {
         Module& module = set.modules.emplace_back();
         module.name = name;
         module.file = std::make_unique<SourceFile>(path, std::move(text));
         parse(*module.file, module.diagnostics, module.tree, ParseMode::File);
         module.hasSyntaxErrors = module.diagnostics.hasErrors();
         known[name] = &module;
-        return &module;
+        return module;
     }
 
     /// Goes on until the imports of every module are loaded.
@@ -97,12 +104,21 @@ private:
         const auto& tokens = from.tree.source.tokens;
         const SourceRange range{tokens[import.path.front().token].range.begin,
                                 tokens[import.path.back().token].range.end};
-        if (import.path[0].text == "std") {
-            from.diagnostics.error(range, "the standard library is not there yet", "it is being built");
-            return nullptr;
-        }
         if (const auto found = known.find(name); found != known.end()) {
             return found->second;
+        }
+        if (import.path[0].text == "std") {
+            std::string all;
+            for (const LibraryModule* each = libraryModules; each->name != nullptr; ++each) {
+                if (each->name == name) {
+                    Module& module = add(name, path.lexically_relative(root).generic_string() + ".cru", each->text);
+                    module.isLibrary = true;
+                    return &module;
+                }
+                all += std::format("{}'{}'", all.empty() ? "" : ", ", each->name);
+            }
+            from.diagnostics.error(range, std::format("the standard library has no '{}'", name), "it has " + all);
+            return nullptr;
         }
         path += ".cru";
         Module* module = load(name, path.generic_string());

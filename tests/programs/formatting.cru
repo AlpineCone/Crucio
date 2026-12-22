@@ -1,0 +1,156 @@
+// Values inside a text.
+import std.console;
+import std.textBuffers;
+
+enum Color { Red, Green = 7, Blue }
+enum Shape : Formattable {
+    Circle(int32 radius),
+    Square,
+
+    void format(*self, *var TextWriter writer, FormatOptions options) {
+        switch (*self) {
+            .Circle(radius) => { writePadded(writer, "circle", options, .Left); radius.format(writer, options); }
+            .Square => { writePadded(writer, "square", options, .Left); }
+        }
+    }
+}
+enum ReadError { NotFound, Denied }
+
+struct Point : Formattable {
+    int32 x;
+    int32 y;
+
+    void format(*self, *var TextWriter writer, FormatOptions options) {
+        Format text = "({self.x}, {self.y})";
+        text.writeTo(writer);
+    }
+}
+Point makePoint(int32 x) { return Point { x = x, y = x + 1 }; }
+
+struct Pair<A : Formattable, B : Formattable> : Formattable {
+    A first;
+    B second;
+
+    void format(*self, *var TextWriter writer, FormatOptions options) {
+        writer.writeText("<");
+        self.first.format(writer, options);
+        writer.writeText(" and ");
+        self.second.format(writer, options);
+        writer.writeText(">");
+    }
+}
+void show<T : Formattable>(*T value) { console.printLine("[{*value:>8}]"); }
+void showField(*Point point) { console.printLine("{point.x} of {*point}"); }
+
+resource struct File : Formattable {
+    int32 number;
+
+    void close(self) { unsafe { _ = self; } }
+    void format(*self, *var TextWriter writer, FormatOptions options) { self.number.format(writer, options); }
+}
+
+int32 counter = 0;
+var int32 calls = 0;
+int32 next() { calls += 1; return calls; }
+?int32 maybe() { calls += 1; return calls; }
+ReadError!int32 read(bool good) { if (!good) { fail .Denied; } return 4; }
+
+/// Counts the letters it gets.
+struct Counter : TextWriter {
+    usize total = 0;
+    void writeText(*var self, string text) { self.total += text.length; }
+}
+usize lengthOf(Format text) {
+    var counting = Counter {};
+    text.writeTo(&var counting);
+    return counting.total;
+}
+
+bool isWritten(Format text, string expected) {
+    var buffer = ['\0'; 64];
+    return (textBuffers.formatIntoBuffer(&var buffer[..], text) ?? "too long") == expected;
+}
+int32 limit = 12;
+comptime {
+    comptime if (!isWritten("{limit:x} {0.25} {Color.Blue} {limit > 5}", "c 0.25 Blue true")) { compileError("wrong"); }
+    comptime if (!isWritten("", "") || !isWritten("a", "a")) { compileError("wrong"); }
+}
+
+int32 main() {
+    console.printLine("");                                         // prints:
+    console.printLine("plain");                                    // prints: plain
+    console.print("one ");
+    console.print("two\n");                                        // prints: one two
+    val name = "Zoë";
+    val age = 36;
+    console.printLine("{name} is {age} years old");                // prints: Zoë is 36 years old
+    console.printLine("[{name:>6}] [{name:<6}] [{name:^6}] [{name:6}] [{name:2}]"); // prints: [   Zoë] [Zoë   ] [ Zoë  ] [Zoë   ] [Zoë]
+    console.printLine("[{age:6}] [{age:<6}] [{age:^5}]");          // prints: [    36] [36    ] [ 36  ]
+    console.printLine("{{{age}}} {{}} \u{41}\x42\t|");             // prints: {36} {} AB	|
+    console.printLine("""{name} \n {{{age:x}}} "quoted" """);      // prints: Zoë \n {24} "quoted"
+    console.printLine("{255:x} {-255:x} {5:b} {-128:b}");          // prints: ff -ff 101 -10000000
+    int128 lowest = -170141183460469231731687303715884105727 - 1;
+    console.printLine("{lowest}");                                 // prints: -170141183460469231731687303715884105728
+    uint8 small = 200;
+    usize size = 12;
+    console.printLine("{small} {size} {cast<int8>(-5)}");          // prints: 200 12 -5
+
+    float32 third = 1.0 / 3.0;
+    console.printLine("{third} {1.0 / 3.0} {third:.3}");           // prints: 0.33333334 0.3333333333333333 0.333
+    console.printLine("{1.0} {100.0} {1e16} {1e15} {0.0001} {0.00001}"); // prints: 1.0 100.0 1e+16 1000000000000000.0 0.0001 1e-05
+    console.printLine("{2.5:.0} {3.5:.0} {0.05:.1} {9.995:.2} {999.9:.0}"); // prints: 2 4 0.1 9.99 1000
+    console.printLine("{12345.678:e} {12345.678:.2e} {0.0:.1e}");  // prints: 1.2345678e+04 1.23e+04 0.0e+00
+    val zero = 0.0;
+    console.printLine("{1.0 / zero} {-1.0 / zero} {zero / zero} {-zero}"); // prints: inf -inf nan -0.0
+
+    console.printLine("{true} {age > 40} {'x'} {'é'} {'\n' == 'n'}"); // prints: true false x é false
+    char16 high = '€';
+    console.printLine("{high} {'😀'}");                            // prints: € 😀
+    console.printLine("[{true:>6}] [{'x':^3}]");                   // prints: [  true] [ x ]
+    val color = Color.Green;
+    console.printLine("{color} {Color.Red:>5}|");                  // prints: Green   Red|
+    ReadError problem = .Denied;
+    console.printLine("{problem} {read(true) catch (_) 0}");       // prints: Denied 4
+    console.printLine("""{read(false) catch (error) { console.printLine("failed: {error}"); return describe(); }}"""); // prints: failed: Denied
+    return 1;
+}
+
+int32 describe() {
+    val point = Point { x = 1, y = -2 };
+    console.printLine("{point} {makePoint(3)} {&point == &point}"); // prints: (1, -2) (3, 4) true
+    showField(&point);                                             // prints: 1 of (1, -2)
+    console.printLine("{Shape.Circle(5):>7} {Shape.Square:3}|");   // prints:  circle      5 square|
+    val pair = Pair<int32, Pair<bool, Point>> { first = 1, second = Pair<bool, Point> { first = true, second = point } };
+    console.printLine("{pair}");                                   // prints: <1 and <true and (1, -2)>>
+    show(&pair.first);                                             // prints: [       1]
+    show(&point);                                                  // prints: [(1, -2)]
+    val file = File { number = 77 };
+    console.printLine("{file:x}");                                 // prints: 4d
+    file.close();
+
+    ?int32 nothing = null;
+    ?Point somewhere = point;
+    ?string word = "word";
+    console.printLine("{nothing:>5} {somewhere} {word}");          // prints:  null (1, -2) word
+    if (somewhere != null) { console.printLine("{somewhere} {somewhere.x}"); } // prints: (1, -2) 1
+    // Values are read once, from left to right.
+    console.printLine("{next()} {maybe()} {next()} {calls}");      // prints: 1 2 3 3
+    *Formattable any = &point;
+    console.printLine("{any}");                                    // prints: (1, -2)
+
+    // A text is written when it is asked to, with the numbers that it was made with.
+    var number = 1;
+    var Format kept = "number {number}";
+    number = 2;
+    console.printLine("{kept}, now {number}");                     // prints: number 1, now 2
+    kept = if (number == 2) "two {number}" else "other";
+    console.printLine(kept);                                       // prints: two 2
+    kept = switch (number) { 1 => "one", 2 => "{number} and {number + 1}", else => "", };
+    console.printLine(kept);                                       // prints: 2 and 3
+    for (i in 0..3) { console.print("""{i}{if (i < 2) ", " else "."}"""); }
+    console.printLine("");                                         // prints: 0, 1, 2.
+    if (lengthOf("{number:>100}{'é'}") != 102) { return 2; }
+    if (!isWritten("{number:>64}", "                                                               2")) { return 3; }
+    if (!isWritten("{number:>65}", "too long")) { return 4; }
+    return 0;
+}

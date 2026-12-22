@@ -29,6 +29,7 @@ KINDS = [re.compile(kind, re.S) for kind in [
 EXTRA = ["null", "0", "1", "-1", "255", "1.5", "'a'", '"text"', "true", "var", "&", "*", "?", "[]", "unsafe", "return",
          "break", "self", "Self", "void", "never", "int8", "uint128", "float16", "string", "[2]", "== null", "?? return",
          "{}", "[0; 3]", "[..]", ".length", "defer", "cast<int8>", "truncate<uint8>",
+         '"{1}"', '"{', '}"', "{x}", ":x", ":>5.2", "Format", ": Formattable",
          "T", "<T>", "<int32>", ": Copyable", ": Ordered", "Equatable", "<T : Copyable>"]
 
 
@@ -40,7 +41,10 @@ def split(path):
     # Lines that call printf stay whole, because C reads any memory if the
     # arguments do not match the format.
     text = re.sub(r"//.*", "", path.read_text())
-    return [token for line in text.splitlines(True) for token in ([line] if "printf" in line else TOKEN.findall(line))]
+    tokens = [token for line in text.splitlines(True) for token in ([line] if "printf" in line else TOKEN.findall(line))]
+    # The values in a text are code as well.
+    return [part for token in tokens
+            for part in (['"', *TOKEN.findall(token[1:-1]), '"'] if token[0] == '"' and "{" in token else [token])]
 
 
 def mutate(random, programs, broken):

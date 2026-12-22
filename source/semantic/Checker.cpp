@@ -1,7 +1,7 @@
 #include "semantic/Checker.h"
 
+#include "Library.h"
 #include "comptime/Interpreter.h"
-#include "semantic/Core.h"
 #include "semantic/Moves.h"
 #include "semantic/Scopes.h"
 
@@ -492,10 +492,11 @@ private:
     /// Reads the interfaces that all modules know.
     void loadCore() {
         set.core.name = "core";
+        set.core.isLibrary = true;
         const TargetNames& target = program.target;
         set.core.file = std::make_unique<SourceFile>(
-            "core.cru", std::format("{}pub Target target = Target {{ os = .{}, arch = .{}, mode = .{} }};\n", coreSource,
-                                    target.os, target.arch, target.mode));
+            "core.cru", std::format("{}pub Target target = Target {{ operatingSystem = .{}, architecture = .{}, buildMode = .{} }};\n", coreSource,
+                                    target.operatingSystem, target.architecture, target.buildMode));
         parse(*set.core.file, set.core.diagnostics, set.core.tree);
         module = &set.core;
         for (const Node* node : set.core.tree.items) {
@@ -919,10 +920,10 @@ private:
         Function* function = nullptr;
         if (const auto* name = as<NameExpr>(callee)) {
             const std::string_view wanted = name->name.text;
-            Symbols& all = symbols().contains(wanted) ? symbols() : symbolsOf[&set.core];
-            const auto found = all.find(wanted);
-            if (found != all.end() && findLocal(wanted) == nullptr) {
-                function = found->second.function;
+            const auto found = symbols().find(wanted);
+            const Symbol* symbol = found != symbols().end() ? &found->second : coreSymbol(wanted);
+            if (symbol != nullptr && findLocal(wanted) == nullptr) {
+                function = symbol->function;
             }
         } else if (const auto* member = as<MemberExpr>(callee)) {
             if (const Outside outside = asOutside(callee); outside.isOutside) {
@@ -1226,9 +1227,20 @@ private:
         if (isCore(interface, "Equatable")) {
             return isComparable(type);
         }
-        if (isCore(interface, "Ordered") && isOrdered(type)) {
+        if ((isCore(interface, "Ordered") && isOrdered(type)) || (isCore(interface, "Formattable") && isWritable(type))) {
             return true;
         }
+        return declares(type, interface);
+    }
+
+    /// Whether a pointer to a value of the type can become one to the interface.
+    bool hasMethodsOf(const Type* type, const TypeInfo& interface) {
+        return isCore(interface, "Copyable") || isCore(interface, "Equatable") ? infoOf(type) != nullptr && implements(type, interface)
+                                                                               : declares(type, interface);
+    }
+
+    /// Whether the declaration of the type names the interface.
+    bool declares(const Type* type, const TypeInfo& interface) {
         TypeInfo* info = type->is(TypeKind::Struct) ? static_cast<TypeInfo*>(type->structure)
                          : type->is(TypeKind::Enum) ? type->enumeration
                                                     : type->info;
@@ -1532,11 +1544,11 @@ private:
         return call;
     }
 
-    /// `a.lessThan(&b)` on a number or character, as `Ordered` has it.
+    /// `a.isLessThan(&b)` on a number or character, as `Ordered` has it.
     Expr* checkLessThan(const CallExpr& node, Expr* base, const Type* type) {
         const SourceRange range = rangeOf(&node);
         if (node.arguments.size() != 1) {
-            error(range, "'lessThan' takes one argument");
+            error(range, "'isLessThan' takes one argument");
             return errorExpr(range);
         }
         const Type* pointer = types.pointer(type, false);
@@ -1881,10 +1893,8 @@ private:
         }
         auto found = symbols().find(name.text);
         if (found == symbols().end()) {
-            // The names that need no import.
-            Symbols& core = symbolsOf[&set.core];
-            if (const auto common = core.find(name.text); common != core.end()) {
-                return typeOf(common->second, name, &set.core, named.arguments);
+            if (Symbol* common = coreSymbol(name.text)) {
+                return typeOf(*common, name, &set.core, named.arguments);
             }
             std::string hint = suggestType(name.text);
             errorWithHint(rangeOf(&named), std::format("there is no type '{}'", name.text), hint);
@@ -2968,6 +2978,13 @@ private:
     std::map<const Type*, Global*> infos;
     std::unordered_map<const Type*, bool> copyable;
 
+    /// One of the names that need no import, or null.
+    Symbol* coreSymbol(std::string_view name) {
+        Symbols& core = symbolsOf[&set.core];
+        const auto found = core.find(name);
+        return found != core.end() && found->second.isPublic ? &found->second : nullptr;
+    }
+
     const Type* coreType(std::string_view name) { return symbolsOf[&set.core].at(name).type; }
 
     Expr* numberExpr(uint64_t value, const Type* type) { return typedInteger(APSInt(APInt(64, value), true), type, {}); }
@@ -3038,7 +3055,7 @@ private:
         return expr;
     }
 
-    /// The place of a kind in the enum of `Core.h`.
+    /// The place of a kind in the enum of `core.cru`.
     static uint64_t kindOf(const Type* type) {
         switch (type->kind) {
         case TypeKind::Bool: return 0;
@@ -3076,13 +3093,13 @@ private:
         return local != nullptr && local->type == coreType("FieldInfo") ? local : nullptr;
     }
 
-    /// `field.of(pointer)`
+    /// `field.pointerIn(pointer)`
     Expr* checkFieldOf(const CallExpr& node, const Local* local) {
         const SourceRange range = rangeOf(&node);
         const auto [type, index] = describedField(local, range);
         Expr* pointer = node.arguments.size() == 1 ? settle(checkValue(node.arguments[0], nullptr)) : nullptr;
         if (pointer == nullptr) {
-            error(range, "'of' takes one argument, a pointer to the struct");
+            error(range, "'pointerIn' takes one argument, a pointer to the struct");
         }
         if (type == nullptr || pointer == nullptr || pointer->type->isError()) {
             return errorExpr(range);
@@ -3735,7 +3752,7 @@ private:
             return convert(value, Conversion::Relax, type);
         }
         if (from->is(TypeKind::Pointer) && type->is(TypeKind::InterfacePointer) &&
-            (from->isMutable || !type->isMutable) && implements(from->element, *type->element->info)) {
+            (from->isMutable || !type->isMutable) && hasMethodsOf(from->element, *type->element->info)) {
             Expr* result = convert(value, Conversion::Implement, type);
             result->table = isAbstract(from) || isAbstract(type) ? nullptr : tableOf(from->element, type->element);
             return result;
@@ -3770,7 +3787,9 @@ private:
                             : from->is(TypeKind::Void)         ? "nothing"
                                                                : withArticle(from);
         std::string hint;
-        if (from->is(TypeKind::Optional) && from->element == type) {
+        if (type == coreType("Format") && from->is(TypeKind::Slice) && from->element == types.char8) {
+            hint = "write \"{name}\", or \"{(expression)}\"";
+        } else if (from->is(TypeKind::Optional) && from->element == type) {
             hint = "it can be null; check it first, or use '\?\?'";
         } else if (from->is(TypeKind::Result)) {
             hint = "it can be an error; write 'try' before it or 'catch' after it";
@@ -3782,7 +3801,7 @@ private:
             hint = "they have the same name, but are from different modules";
         } else if (from->is(TypeKind::Pointer) && type->is(TypeKind::InterfacePointer)) {
             const std::string_view name = type->element->name;
-            hint = !implements(from->element, *type->element->info)
+            hint = !hasMethodsOf(from->element, *type->element->info)
                        ? std::format("'{}' does not declare '{}'", toString(from->element), name)
                        : "this pointer is read-only";
         } else if (type->is(TypeKind::Pointer) && type->element == from) {
@@ -3881,6 +3900,12 @@ private:
         }
     }
 
+    /// Like a place, but also the value of an optional that is not null here.
+    static bool hasAddress(const Expr* expr) {
+        return isPlace(expr) || (expr->kind == ExprKind::Convert && expr->conversion == Conversion::Unwrap &&
+                                 !expr->a->type->isNullable() && hasAddress(expr->a));
+    }
+
     /// The alignment that a place is sure to have.
     uint64_t alignmentOf(const Expr* place) {
         const uint64_t natural = isAbstract(place->type) ? 1 : layoutOf(place->type).alignment;
@@ -3896,9 +3921,14 @@ private:
         return std::min({natural, ofOffset, alignmentOf(place->a)});
     }
 
+    bool isAlignedPlace(const Expr* place) {
+        return isAbstract(place->type) || place->kind == ExprKind::Convert ||
+               alignmentOf(place) >= layoutOf(place->type).alignment;
+    }
+
     /// Reports a pointer into a packed struct from C. All pointers are aligned.
     bool requireAligned(const Expr* place) {
-        if (isAbstract(place->type) || alignmentOf(place) >= layoutOf(place->type).alignment) {
+        if (isAlignedPlace(place)) {
             return true;
         }
         errorWithHint(place->range, std::format("a pointer to {} must be aligned, and this place in a packed struct is not",
@@ -4007,7 +4037,11 @@ private:
         }
         switch (node->kind) {
         case NodeKind::ErrorNode: return errorExpr(range);
-        case NodeKind::LiteralExpr: return checkLiteral(*as<LiteralExpr>(node));
+        case NodeKind::LiteralExpr:
+            if (wanted != nullptr && wanted == coreType("Format") && isText(*as<LiteralExpr>(node))) {
+                return checkFormat(*as<LiteralExpr>(node));
+            }
+            return checkLiteral(*as<LiteralExpr>(node));
         case NodeKind::NameExpr: return checkName(*as<NameExpr>(node));
         case NodeKind::SelfExpr:
             if (Local* self = findLocal("self")) {
@@ -4640,6 +4674,396 @@ private:
         }
     }
 
+    // ------------------------------------------------------------ text with values
+
+    static bool isText(const LiteralExpr& node) {
+        return node.literal == TokenKind::String || node.literal == TokenKind::RawString;
+    }
+
+    /// What stands between the braces of a text, or the text between them.
+    struct TextPiece {
+        std::string text{};
+        const Node* value = nullptr;
+        SourceRange range{}; ///< With the braces.
+        uint64_t alignment = 0; ///< In the order of the enum of `core.cru`.
+        uint64_t notation = 0;
+        uint32_t width = 0;
+        int32_t precision = -1;
+    };
+    struct TextPieces {
+        std::vector<TextPiece> all;
+        bool isBroken = false;
+    };
+    std::unordered_map<const Node*, TextPieces> textPieces;
+
+    /// Reads a text with values. The same one may be checked several times.
+    const TextPieces& piecesOf(const LiteralExpr& node) {
+        const auto [known, isNew] = textPieces.try_emplace(&node);
+        TextPieces& pieces = known->second;
+        if (!isNew) {
+            return pieces;
+        }
+        const SourceRange whole = rangeOf(&node);
+        const std::string_view source = module->file->text();
+        const bool isRaw = node.literal == TokenKind::RawString;
+        uint32_t at = whole.begin + (isRaw ? 3 : 1);
+        const uint32_t end = whole.end - (isRaw ? 3 : 1);
+        std::string text;
+        const auto finishText = [&] {
+            if (!text.empty()) {
+                pieces.all.push_back({.text = isRaw ? text : unescape(text)});
+                text.clear();
+            }
+        };
+        const auto fail = [&](SourceRange range, std::string message, std::string hint) {
+            errorWithHint(range, std::move(message), std::move(hint));
+            pieces.isBroken = true;
+        };
+        while (at < end && !pieces.isBroken) {
+            const char c = source[at];
+            if (c == '\\' && !isRaw) {
+                // The braces of '\u{...}' are not for a value.
+                const uint32_t next = source[at + 1] == 'u' ? static_cast<uint32_t>(source.find('}', at)) + 1 : at + 2;
+                text += source.substr(at, next - at);
+                at = next;
+                continue;
+            }
+            if ((c == '{' || c == '}') && at + 1 < end && source[at + 1] == c) {
+                text += c;
+                at += 2;
+                continue;
+            }
+            if (c == '}') {
+                fail({at, at + 1}, "this '}' has no '{' before it", "write '}}' for a brace in the text");
+            } else if (c == '{') {
+                finishText();
+                at = readValue(at, end, pieces, fail);
+            } else {
+                text += c;
+                ++at;
+            }
+        }
+        finishText();
+        return pieces;
+    }
+
+    /// Reads '{value:options}' and returns where the text goes on.
+    template <typename Fail>
+    uint32_t readValue(uint32_t begin, uint32_t end, TextPieces& pieces, const Fail& fail) {
+        Diagnostics& diagnostics = module->diagnostics;
+        std::vector<Token>& tokens = module->tree.source.tokens;
+        const auto first = static_cast<uint32_t>(tokens.size());
+        const size_t errorCount = diagnostics.count();
+        const auto failedBefore = [&] {
+            if (diagnostics.count() == errorCount) {
+                return false;
+            }
+            ++errorsFound;
+            return pieces.isBroken = true;
+        };
+        uint32_t at = lexInText(*module->file, diagnostics, begin + 1, end, tokens);
+        if (failedBefore()) {
+            return end;
+        }
+        if (at == end) {
+            fail({begin, begin + 1}, "this '{' has no '}' after it", "write '{{' for a brace in the text");
+            return end;
+        }
+        if (tokens[first].range.begin == at) {
+            fail({begin, at + 1}, "there is no value in these braces", "write '{{' for a brace in the text");
+            return end;
+        }
+        TextPiece piece{.value = parseInText(*module->file, diagnostics, module->tree, first)};
+        if (failedBefore()) {
+            return end;
+        }
+        const std::string_view source = module->file->text();
+        if (source[at] == ':') {
+            const uint32_t options = ++at;
+            const auto isAt = [&](std::string_view letters) { return at < end && letters.contains(source[at]); };
+            const auto number = [&] {
+                uint32_t value = 0;
+                for (; isAt("0123456789"); ++at) {
+                    value = std::min(value * 10 + static_cast<uint32_t>(source[at] - '0'), 100'000u);
+                }
+                return value;
+            };
+            if (isAt("<^>")) {
+                piece.alignment = 1 + std::string_view("<^>").find(source[at++]);
+            }
+            const uint32_t widthStart = at;
+            piece.width = number();
+            if (piece.width > maxTextWidth) {
+                fail({widthStart, at}, std::format("this width is more than {}", maxTextWidth), "");
+                return end;
+            }
+            if (isAt(".")) {
+                const uint32_t start = ++at;
+                piece.precision = static_cast<int32_t>(number());
+                if (at == start) {
+                    fail({start - 1, at}, "a number must follow this '.'", "it says how many digits come after the point");
+                    return end;
+                }
+                if (piece.precision > maxPrecision) {
+                    fail({start, at}, std::format("this precision is more than {}", maxPrecision), "");
+                    return end;
+                }
+            }
+            if (isAt("xbe")) {
+                piece.notation = 1 + std::string_view("xbe").find(source[at++]);
+            }
+            if (!isAt("}")) {
+                const size_t close = source.find('}', at);
+                fail({options, close < end ? static_cast<uint32_t>(close) : end}, "these are no options for a value in a text",
+                     "they are '<', '^' or '>', then a width, then '.' and a precision, then 'x', 'b' or 'e'");
+                return end;
+            }
+            if (at == options) {
+                fail({options - 1, at}, "there are no options after this ':'", "remove it");
+                return end;
+            }
+        }
+        piece.range = {begin, at + 1};
+        pieces.all.push_back(std::move(piece));
+        return at + 1;
+    }
+    static constexpr uint32_t maxTextWidth = 10'000;
+    static constexpr int32_t maxPrecision = 800; ///< `core.cru` has space for as many.
+
+    /// A text where a `Format` is wanted.
+    Expr* checkFormat(const LiteralExpr& node) {
+        const SourceRange range = rangeOf(&node);
+        // A copy, because checking the values can lead to more texts.
+        const TextPieces pieces = piecesOf(node);
+        if (pieces.isBroken) {
+            return errorExpr(range);
+        }
+        const Type* partType = coreType("FormatPart");
+        resolveEnum(*partType->enumeration);
+        std::vector<Expr*> parts;
+        bool isGood = true;
+        bool isConstant = true;
+        for (const TextPiece& piece : pieces.all) {
+            if (piece.value == nullptr) {
+                parts.push_back(partExpr("Text", {textExpr(piece.text, types.string, range)}, range));
+                continue;
+            }
+            isConstant = false;
+            Expr* value = settle(checkValue(piece.value, nullptr));
+            Expr* part = value->type->isError() || !allowsOptions(value, piece) ? nullptr
+                                                                               : formatPart(value, optionsExpr(piece));
+            isGood &= part != nullptr;
+            parts.push_back(part);
+        }
+        if (!isGood) {
+            return errorExpr(range);
+        }
+        if (isConstant) {
+            return globalValue(*makeGlobal("text", structExpr(coreType("Format"), {listExpr(partType, parts)})), range);
+        }
+        Expr* array = make(ExprKind::Array, types.array(partType, parts.size()), range);
+        array->items = program.arena.copy(parts);
+        Expr* format = structExpr(coreType("Format"), {make(ExprKind::ArraySlice, types.slice(partType, false), range,
+                                                            temporary(array))});
+        format->range = range;
+        return format;
+    }
+
+    /// Keeps a value in memory while the statement around it runs.
+    Expr* temporary(Expr* value) {
+        Local* local = program.arena.create<Local>();
+        local->name = "a value of this text";
+        local->type = value->type;
+        local->range = value->range;
+        Expr* expr = make(ExprKind::Temporary, value->type, value->range, value);
+        expr->local = local;
+        return expr;
+    }
+
+    Expr* variantExpr(const Type* type, std::string_view name, const std::vector<Expr*>& items, SourceRange range) {
+        const List<Variant> variants = type->enumeration->variants;
+        Expr* expr = make(ExprKind::Variant, type, range);
+        expr->index = static_cast<uint64_t>(std::ranges::find(variants, name, &Variant::name) - variants.begin());
+        expr->items = program.arena.copy(items);
+        return expr;
+    }
+    Expr* partExpr(std::string_view name, const std::vector<Expr*>& items, SourceRange range) {
+        const Type* type = coreType("FormatPart");
+        resolveEnum(*type->enumeration);
+        return variantExpr(type, name, items, range);
+    }
+
+    Expr* optionsExpr(const TextPiece& piece) {
+        const auto choice = [&](std::string_view type, uint64_t index) {
+            resolveEnum(*coreType(type)->enumeration);
+            Expr* expr = make(ExprKind::Variant, coreType(type), piece.range);
+            expr->index = index;
+            return expr;
+        };
+        return structExpr(coreType("FormatOptions"),
+                          {choice("Alignment", piece.alignment), choice("Notation", piece.notation),
+                           numberExpr(piece.width, types.find("uint32")),
+                           typedInteger(APSInt(APInt(64, static_cast<uint64_t>(int64_t{piece.precision}), true), false), types.int32, {})});
+    }
+
+    /// Reports options that mean nothing for a value.
+    bool allowsOptions(const Expr* value, const TextPiece& piece) {
+        // Generic code is written for all types.
+        const bool isGeneric = body.function != nullptr &&
+                               (!body.function->arguments.empty() ||
+                                (body.function->owner != nullptr && !body.function->owner->arguments.empty()));
+        const Type* type = value->type;
+        while (type->is(TypeKind::Optional)) {
+            type = type->element;
+        }
+        if (isGeneric || !isWritable(type)) {
+            return true;
+        }
+        const char* problem = nullptr;
+        if (type == coreType("Format")) {
+            problem = piece.alignment != 0 || piece.width != 0 || piece.precision >= 0 || piece.notation != 0
+                          ? "a text with values takes no options"
+                          : nullptr;
+        } else if (piece.precision >= 0 && !type->is(TypeKind::Float)) {
+            problem = "only a number with a fraction has a precision";
+        } else if (piece.notation == 3 && !type->is(TypeKind::Float)) {
+            problem = "'e' is only for numbers with a fraction";
+        } else if ((piece.notation == 1 || piece.notation == 2) && !type->is(TypeKind::Integer)) {
+            problem = "'x' and 'b' are only for whole numbers";
+        }
+        if (problem != nullptr) {
+            errorWithHint(piece.range, problem, std::format("this value has the type '{}'", toString(value->type)));
+        }
+        return problem == nullptr;
+    }
+
+    /// Whether the compiler knows how to write values of this type as text.
+    bool isWritable(const Type* type) {
+        switch (type->kind) {
+        case TypeKind::Bool:
+        case TypeKind::Integer:
+        case TypeKind::Character: return true;
+        case TypeKind::Float: return type->bits <= 64;
+        case TypeKind::Slice: return type->element == types.char8;
+        case TypeKind::Optional: return isWritable(type->element) || declaresFormattable(type->element);
+        case TypeKind::Struct: return type == coreType("Format");
+        case TypeKind::Enum:
+            resolveEnum(*type->enumeration);
+            return !type->enumeration->hasPayload && !declaresFormattable(type);
+        default: return false;
+        }
+    }
+    bool declaresFormattable(const Type* type) { return declares(type, *coreType("Formattable")->info); }
+
+    /// The part of a text that writes a value, or null after an error.
+    Expr* formatPart(Expr* value, Expr* options) {
+        const Type* type = value->type;
+        const SourceRange range = value->range;
+        const Type* pointer = types.interfacePointer(coreType("Formattable"), false);
+        if (type->is(TypeKind::InterfacePointer) && type->element == pointer->element) {
+            return partExpr("Value", {coerce(value, pointer), options}, range);
+        }
+        if (declaresFormattable(type)) {
+            Expr* place = hasAddress(value) && isAlignedPlace(value) ? value : temporary(value);
+            Expr* address = make(ExprKind::Address, types.pointer(type, false), range, place);
+            return partExpr("Value", {coerce(address, pointer), options}, range);
+        }
+        if (!isWritable(type)) {
+            std::string hint = std::format("declare 'Formattable' on '{}', and give it a method 'format'", toString(type));
+            if (type->is(TypeKind::Pointer)) {
+                hint = "write '*' before it for the value it points to";
+            } else if (type->is(TypeKind::Parameter)) {
+                hint = std::format("write '{} : Formattable' where it is declared", toString(type));
+            } else if (type->is(TypeKind::Result)) {
+                hint = "it can be an error; write 'try' before it or 'catch' after it";
+            } else if (type->is(TypeKind::Void) || type->is(TypeKind::Never)) {
+                hint = "it gives no value";
+            } else if (infoOf(type) == nullptr) {
+                hint = "";
+            }
+            errorWithHint(range, std::format("{} cannot be written as text", quoted(type)), hint);
+            return nullptr;
+        }
+        switch (type->kind) {
+        case TypeKind::Bool: {
+            Expr* word = make(ExprKind::If, types.string, range, value, textExpr("true", types.string, range));
+            word->c = textExpr("false", types.string, range);
+            return partExpr("Word", {word, options}, range);
+        }
+        case TypeKind::Integer:
+            return partExpr(type->isSigned ? "Signed" : "Unsigned",
+                            {coerceNumber(value, types.find(type->isSigned ? "int128" : "uint128")), options}, range);
+        case TypeKind::Float:
+            return partExpr("Real",
+                            {coerce(value, types.float64),
+                             numberExpr(type->bits == 16 ? 11 : type->bits == 32 ? 24 : 53, types.int32), options},
+                            range);
+        case TypeKind::Character:
+            return type == types.char8 ? partExpr("Byte", {value, options}, range)
+                                       : partExpr("Character", {coerceNumber(value, types.find("uint32")), options}, range);
+        case TypeKind::Slice: return partExpr("Word", {coerce(value, types.string), options}, range);
+        case TypeKind::Struct: return partExpr("Nested", {value}, range);
+        case TypeKind::Enum: {
+            Function* name = instantiate(*symbolsOf[&set.core].at("enumValueName").function, {{.name = "E", .type = type}});
+            Expr* callee = functionValue(*name, range, true);
+            Expr* call = make(ExprKind::Call, types.string, range, callee);
+            call->items = program.arena.copy(std::vector<Expr*>{value});
+            return partExpr("Word", {call, options}, range);
+        }
+        default: break; // An optional.
+        }
+        Expr* kept = value;
+        Expr* again = value;
+        if (value->kind != ExprKind::Local) {
+            kept = temporary(value);
+            again = make(ExprKind::Local, type, range);
+            again->local = kept->local;
+        }
+        Expr* part = formatPart(convert(again, Conversion::Unwrap, type->element), options);
+        if (part == nullptr) {
+            return nullptr;
+        }
+        Expr* isNull = binaryOperation(BinaryOperator::Equal, kept, make(ExprKind::Null, type, range), range);
+        Expr* choice = make(ExprKind::If, part->type, range, isNull,
+                            partExpr("Word", {textExpr("null", types.string, range), options}, range));
+        choice->c = part;
+        return choice;
+    }
+
+    /// Changes a number or character to an integer type that has all its values.
+    Expr* coerceNumber(Expr* value, const Type* type) {
+        return value->type == type                 ? value
+               : value->kind == ExprKind::Integer ? typedInteger(widened(*value->integer), type, value->range)
+                                                  : convert(value, value->type->is(TypeKind::Integer) ? Conversion::Widen
+                                                                                                      : Conversion::Cast,
+                                                            type);
+    }
+
+    /// `value.format(writer, options)` on a type that the compiler can write.
+    Expr* checkFormatCall(const CallExpr& node, Expr* base, const Type* type) {
+        const SourceRange range = rangeOf(&node);
+        if (node.arguments.size() != 2) {
+            error(range, "'format' takes two arguments, a '*var TextWriter' and the 'FormatOptions'");
+            return errorExpr(range);
+        }
+        const Type* writerType = types.interfacePointer(coreType("TextWriter"), true);
+        Expr* writer = coerce(checkValue(node.arguments[0], writerType), writerType);
+        Expr* options = coerce(checkValue(node.arguments[1], coreType("FormatOptions")), coreType("FormatOptions"));
+        if (writer->kind == ExprKind::Error || options->kind == ExprKind::Error) {
+            return errorExpr(range);
+        }
+        if (base->type->is(TypeKind::Pointer)) {
+            base = make(ExprKind::Dereference, type, base->range, base);
+        }
+        Expr* part = formatPart(base, options);
+        const Type* partType = coreType("FormatPart");
+        Function* write = infoOf(partType)->methods.at("writeTo");
+        Expr* call = make(ExprKind::Call, types.voidType, range, functionValue(*write, range, true));
+        call->items = program.arena.copy(std::vector<Expr*>{
+            make(ExprKind::Address, types.pointer(partType, false), range, temporary(part)), writer});
+        return call;
+    }
+
     /// Reports the use of a variable by code that runs while compiling.
     bool isUsable(const Local* local, SourceRange range) {
         const auto end = body.locals.begin() + static_cast<ptrdiff_t>(body.outerLocals);
@@ -4690,9 +5114,8 @@ private:
         }
         const auto found = symbols().find(name);
         if (found == symbols().end()) {
-            Symbols& core = symbolsOf[&set.core];
-            if (const auto common = core.find(name); common != core.end()) {
-                return symbolValue(common->second, node.name, &node, node.arguments);
+            if (Symbol* common = coreSymbol(name)) {
+                return symbolValue(*common, node.name, &node, node.arguments);
             }
             error(range, "there is no '{}' here", name);
             return errorExpr(range);
@@ -5029,7 +5452,7 @@ private:
             name != nullptr && isBuiltinFunction(name->name.text) && findLocal(name->name.text) == nullptr) {
             return checkBuiltinCall(node, *name);
         }
-        if (const auto* member = as<MemberExpr>(node.callee); member != nullptr && member->name.text == "of") {
+        if (const auto* member = as<MemberExpr>(node.callee); member != nullptr && member->name.text == "pointerIn") {
             if (const auto* name = as<NameExpr>(member->base)) {
                 if (const Local* field = findFieldInfo(name->name.text)) {
                     return checkFieldOf(node, field);
@@ -5066,8 +5489,10 @@ private:
                     resolveSignature(*method);
                     callee = functionValue(*method, rangeOf(member->name), true);
                 }
-            } else if (member->name.text == "lessThan" && isOrdered(owner)) {
+            } else if (member->name.text == "isLessThan" && isOrdered(owner)) {
                 return checkLessThan(node, base, owner);
+            } else if (member->name.text == "format" && isWritable(owner)) {
+                return checkFormatCall(node, base, owner);
             }
         } else if (Function* generic = templateOf(node.callee)) {
             List<Node*> given;

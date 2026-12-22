@@ -4,7 +4,7 @@ extern "C" int32 printf(*char8 format, ...);
 void number(int64 n) { _ = unsafe printf("%lld\n", n); }
 void text(string s) { _ = unsafe printf("%.*s\n", cast<int32>(s.length), s.pointer); }
 
-T max<T : Ordered>(T a, T b) { return if (a.lessThan(&b)) b else a; }
+T max<T : Ordered>(T a, T b) { return if (a.isLessThan(&b)) b else a; }
 void swap<T : Copyable>(*var T a, *var T b) { val old = *a; *a = *b; *b = old; }
 usize count<T : Equatable>([]T items, *T wanted) {
     var usize n = 0;

@@ -171,6 +171,7 @@ enum class ExprKind : uint8_t {
     Field,    ///< a.fields[index]
     Element,  ///< a[b], where a is an array place
     SliceElement, ///< a[b], where a is a slice
+    Temporary, ///< The value of a, kept in `local` until the block around the statement ends.
     // Values
     Function, ///< `function`
     Address,  ///< &a
@@ -318,9 +319,9 @@ struct Function {
 
 /// What a program is built for, by the names that `target` uses.
 struct TargetNames {
-    std::string os = "Linux";
-    std::string arch = "X64";
-    std::string mode = "Debug";
+    std::string operatingSystem = "Linux";
+    std::string architecture = "X64";
+    std::string buildMode = "Debug";
 };
 
 /// Everything that code generation needs from all modules.

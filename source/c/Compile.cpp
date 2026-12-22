@@ -1,5 +1,7 @@
 #include "c/Compile.h"
 
+#include "Library.h"
+
 #include <clang/CodeGen/CodeGenAction.h>
 #include <clang/Driver/Compilation.h>
 #include <clang/Driver/Driver.h>
@@ -8,9 +10,6 @@
 #include <clang/Frontend/TextDiagnosticPrinter.h>
 #include <llvm/Support/Path.h>
 #include <llvm/Support/raw_ostream.h>
-
-/// The text of `runtime/windows.c`.
-extern const char* const windowsRuntime;
 
 namespace crucio {
 

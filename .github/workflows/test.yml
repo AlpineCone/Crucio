@@ -36,6 +36,7 @@ jobs:
         shell: bash
     env:
       CRUCIO: ${{ startsWith(matrix.runner, 'windows') && 'build/Release/crucio.exe' || 'build/crucio' }}
+      PYTHONUTF8: 1
       PYTHON: ${{ startsWith(matrix.runner, 'windows') && 'python' || 'python3' }}
     steps:
       - uses: actions/checkout@v7
@@ -61,6 +62,9 @@ jobs:
       - name: Integer arithmetic
         if: "!cancelled() && steps.build.outcome == 'success'"
         run: $PYTHON tests/arithmetic.py $CRUCIO 150
+      - name: Numbers as text
+        if: "!cancelled() && steps.build.outcome == 'success'"
+        run: $PYTHON tests/formatting.py $CRUCIO 400
       - name: Structs between C and Crucio
         if: "!cancelled() && steps.build.outcome == 'success'"
         run: $PYTHON tests/interop.py $CRUCIO 240

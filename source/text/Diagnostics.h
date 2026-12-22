@@ -26,6 +26,7 @@ public:
     void warning(SourceRange range, std::string message, std::string hint = {});
 
     bool hasErrors() const { return errorCount != 0; }
+    size_t count() const { return errorCount; }
     const std::vector<Diagnostic>& all() const { return items; }
 
     /// Diagnostics in source order, each with its line of code and a marker.

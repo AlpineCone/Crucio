@@ -14,6 +14,7 @@ namespace crucio {
 /// One parsed file of a program.
 struct Module {
     std::string name; ///< As it is imported: `app.model.user`, or as it is written for a C header.
+    bool isLibrary = false;    ///< Whether the compiler brings it along.
     bool isHeader = false;     ///< A C header, which has nothing of what follows.
     std::string headerPath{};  ///< Empty if the header is one of the system.
     std::unique_ptr<SourceFile> file;

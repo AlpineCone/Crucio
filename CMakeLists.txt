@@ -48,10 +48,8 @@ if(LLVMClangStatic_FOUND)
   include(cmake/EmbedClangHeaders.cmake)
   set(clangHeaders "${CMAKE_CURRENT_BINARY_DIR}/ClangHeaders.cpp")
   embed_clang_headers("${LLVMClangStatic_RESOURCE_DIR}/include" "${clangHeaders}")
-  file(READ runtime/windows.c windowsRuntime)
-  set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS runtime/windows.c)
-  file(CONFIGURE OUTPUT Runtime.cpp @ONLY CONTENT
-    "extern const char* const windowsRuntime;\nconst char* const windowsRuntime = R\"crucio(@windowsRuntime@)crucio\";\n")
+  include(cmake/EmbedLibrary.cmake)
+  embed_library("${CMAKE_CURRENT_BINARY_DIR}/Library.cpp")
   # The headers of Clang do not compile as C++23 with MSVC.
   add_library(crucioClang OBJECT
     source/backend/Linker.cpp
@@ -62,7 +60,7 @@ if(LLVMClangStatic_FOUND)
   add_library(crucioBackend STATIC
     $<TARGET_OBJECTS:crucioClang>
     ${clangHeaders}
-    "${CMAKE_CURRENT_BINARY_DIR}/Runtime.cpp"
+    "${CMAKE_CURRENT_BINARY_DIR}/Library.cpp"
     source/backend/CodeGenerator.cpp
     source/comptime/Interpreter.cpp
     source/driver/Build.cpp

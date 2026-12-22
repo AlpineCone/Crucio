@@ -1,0 +1,105 @@
+import std.console;
+import std.textBuffers;
+
+struct Plain { int32 x; }
+enum Shape { Circle(int32 radius), Square }
+resource struct File : Formattable {
+    int32 number;
+    void close(self) { unsafe { _ = self; } }
+    void format(*self, *var TextWriter writer, FormatOptions options) {}
+}
+File openFile() { return File { number = 1 }; }
+void nothing() {}
+
+void show<T : Copyable>(T value) { console.printLine("{value}"); } // error: 'T' cannot be written as text
+
+void values() {
+    val plain = Plain { x = 1 };
+    val number = 5;
+    val name = "a";
+    float128 large = 1.0;
+    console.printLine(name);                       // error: expected a Format, found a string
+    console.printLine(number);                     // error: expected a Format, found an int32
+    console.printLine("{plain}");                  // error: 'Plain' cannot be written as text
+    console.printLine("{&number}");                // error: '*int32' cannot be written as text
+    console.printLine("{Shape.Square}");           // error: 'Shape' cannot be written as text
+    console.printLine("{nothing()}");              // error: 'void' cannot be written as text
+    console.printLine("{[1, 2]}");                 // error: '[2]int32' cannot be written as text
+    console.printLine("{missing} "); // error: there is no 'missing' here
+}
+void loses() { console.printLine("{openFile()}"); } // error: this resource is not used up
+
+void syntax() {
+    val x = 1;
+    console.printLine("{");                        // error: this '{' has no '}' after it
+    console.printLine("}");                        // error: this '}' has no '{' before it
+    console.printLine("a {} b");                   // error: there is no value in these braces
+    console.printLine("{x");                       // error: this '{' has no '}' after it
+    console.printLine("{x + }");                   // error: expected an expression, found '}'
+    console.printLine("{x x}");                    // error: expected '}', found 'x'
+    console.printLine("{(x}");                     // error: this '{' has no '}' after it
+    console.printLine("{x)}");                     // error: expected '}', found ')'
+    console.printLine("{\"a\"}");                  // error: an expression in a text cannot have quotes or escapes
+    console.printLine("{x:}");                     // error: there are no options after this ':'
+    console.printLine("{x:q}");                    // error: these are no options for a value in a text
+    console.printLine("{x:5>}");                   // error: these are no options for a value in a text
+    console.printLine("{x:x5}");                   // error: these are no options for a value in a text
+    console.printLine("{x:5");                     // error: these are no options for a value in a text
+    console.printLine("{1.0:.}");                  // error: a number must follow this '.'
+    console.printLine("{1.0:.801}");               // error: this precision is more than 800
+    console.printLine("{x:10001}");                // error: this width is more than 10000
+    console.printLine("{x:99999999999999999999}"); // error: this width is more than 10000
+}
+
+void unfitting() {
+    Format inner = "a";
+    console.printLine("{1:.2}");                   // error: only a number with a fraction has a precision
+    console.printLine("{true:.2}");                // error: only a number with a fraction has a precision
+    console.printLine("{1:e}");                    // error: 'e' is only for numbers with a fraction
+    console.printLine("{1.0:x}");                  // error: 'x' and 'b' are only for whole numbers
+    console.printLine("{inner:5}");                // error: a text with values takes no options
+}
+
+// A text points to the values in it.
+Format leaves() {
+    val x = 1;
+    return "{x}";                                  // error: the result may point to 'a value of this text'
+}
+Format stays() { return "always there"; }
+Format passes(Format text) { return text; }
+void scopes() {
+    var Format kept = "";
+    if (true) {
+        val x = 1;
+        kept = "{x}";                              // error: 'kept' would keep a pointer to 'a value of this text'
+    }
+}
+enum Holder { Full(Pair pair), Empty }
+struct Pair : Formattable { int32 a; void format(*self, *var TextWriter writer, FormatOptions options) {} }
+void switches(Holder holder) {
+    Format kept = switch (holder) { .Full(pair) => "{pair}", .Empty => "", }; // error: 'kept' would keep a pointer to 'pair'
+    Format good = switch (holder) { .Full(*pair) => "{*pair} {pair.a}", .Empty => "{1}", };
+}
+bool keep(*var Format place, Format text) { *place = text; return true; } // error: this may depend on what the caller passed as 'text'
+void loops() {
+    var Format kept = "";
+    kept = stays();
+    kept = passes("{1}");
+    var i = 0;
+    while (true) {
+        kept = passes("{i}");                      // error: 'kept' would keep a pointer to 'a value of this text'
+        i += 1;
+    }
+}
+string escapes([]var char8 buffer) {
+    val x = 1;
+    return textBuffers.formatIntoBuffer(buffer, "{x}") ?? ""; // error: the result may point to 'a value of this text'
+}
+
+val private = writeReal;                           // error: there is no 'writeReal' here
+Rounding rounding = 1;                             // error: there is no type 'Rounding'
+void pointers() {
+    val x = 5;
+    *Formattable first = &x;                       // error: expected a *Formattable, found a *int32
+    *Ordered second = &x;                          // error: expected a *Ordered, found a *int32
+}

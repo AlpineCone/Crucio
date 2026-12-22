@@ -12,8 +12,9 @@ constexpr uint32_t none = UINT32_MAX;
 
 class Parser {
 public:
-    Parser(const SourceFile& file, Diagnostics& diagnostics, SyntaxTree& tree)
-        : file(file), diagnostics(diagnostics), arena(tree.arena), tokens(tree.source.tokens) {
+    Parser(const SourceFile& file, Diagnostics& diagnostics, SyntaxTree& tree, uint32_t first = 0)
+        : file(file), diagnostics(diagnostics), arena(tree.arena), tokens(tree.source.tokens), start(first),
+          position(first) {
         matchBrackets();
     }
 
@@ -25,6 +26,14 @@ public:
             recover(start);
         }
         return arena.copy(items);
+    }
+
+    Node* parseInText() {
+        Node* expr = parseExpr();
+        if (!at(TokenKind::Colon) && !at(TokenKind::RightBrace)) {
+            errorExpected("'}'");
+        }
+        return finishItem(expr);
     }
 
     List<Node*> parseStatements() {
@@ -43,8 +52,10 @@ private:
     Arena& arena;
     const std::vector<Token>& tokens;
     /// For every opening bracket, the index of the one that closes it, or none.
+    /// It has no entries for the tokens before `start`.
     std::vector<uint32_t> closing;
-    uint32_t position = 0;
+    const uint32_t start;
+    uint32_t position;
     uint32_t depth = 0;
     /// Set by an error and cleared once parsing is back on solid ground. While
     /// it is set, further errors are consequences of the first and stay quiet.
@@ -154,9 +165,9 @@ private:
     }
 
     void matchBrackets() {
-        closing.assign(tokens.size(), none);
+        closing.assign(tokens.size() - start, none);
         std::vector<uint32_t> open;
-        for (uint32_t i = 0; i < tokens.size(); ++i) {
+        for (uint32_t i = start; i < tokens.size(); ++i) {
             switch (tokens[i].kind) {
             case TokenKind::LeftParen:
             case TokenKind::LeftBracket:
@@ -178,10 +189,12 @@ private:
             open.pop_back();
         }
         if (!open.empty()) {
-            closing[open.back()] = index;
+            closing[open.back() - start] = index;
             open.pop_back();
         }
     }
+
+    uint32_t closingOf(uint32_t index) const { return closing[index - start]; }
 
     /// After an error, skips to the end of the statement or declaration that
     /// began at `start`. Always moves forward.
@@ -196,7 +209,7 @@ private:
                     break;
                 }
                 const bool wasBrace = at(TokenKind::LeftBrace);
-                position = closing[position] != none ? closing[position] + 1 : position + 1;
+                position = closingOf(position) != none ? closingOf(position) + 1 : position + 1;
                 if (wasBrace && !at(TokenKind::Semicolon) && !at(TokenKind::Else)) {
                     break;
                 }
@@ -335,13 +348,13 @@ private:
             case TokenKind::QuestionQuestion:
             case TokenKind::Bang: ++index; continue;
             case TokenKind::LeftBracket:
-                if (closing[index] == none) {
+                if (closingOf(index) == none) {
                     return none;
                 }
-                if (closing[index] == index + 1 && kind(index + 2) == TokenKind::Var) {
+                if (closingOf(index) == index + 1 && kind(index + 2) == TokenKind::Var) {
                     ++index;
                 }
-                index = kind(index) == TokenKind::LeftBracket ? closing[index] + 1 : index + 2;
+                index = kind(index) == TokenKind::LeftBracket ? closingOf(index) + 1 : index + 2;
                 continue;
             case TokenKind::LeftParen: {
                 if (level > maxDepth) {
@@ -397,8 +410,8 @@ private:
     /// If `type(parameters) {` starts here, the index of its '('.
     uint32_t scanInlineFunction() const {
         uint32_t index = scanPrefixType(position);
-        while (index != none && kind(index) == TokenKind::LeftParen && closing[index] != none) {
-            const TokenKind after = kind(closing[index] + 1);
+        while (index != none && kind(index) == TokenKind::LeftParen && closingOf(index) != none) {
+            const TokenKind after = kind(closingOf(index) + 1);
             if (after == TokenKind::LeftBrace) {
                 return index;
             }
@@ -1389,15 +1402,15 @@ private:
 
     /// If the parentheses here hold a loop as C writes it, the index after them.
     uint32_t endOfThreePartLoop() const {
-        if (!at(TokenKind::LeftParen) || closing[position] == none) {
+        if (!at(TokenKind::LeftParen) || closingOf(position) == none) {
             return none;
         }
-        for (uint32_t i = position + 1; i < closing[position]; ++i) {
+        for (uint32_t i = position + 1; i < closingOf(position); ++i) {
             if (kind(i) == TokenKind::Semicolon) {
-                return closing[position] + 1;
+                return closingOf(position) + 1;
             }
-            if (closing[i] != none) {
-                i = closing[i];
+            if (closingOf(i) != none) {
+                i = closingOf(i);
             }
         }
         return none;
@@ -1927,6 +1940,10 @@ void parse(const SourceFile& file, Diagnostics& diagnostics, SyntaxTree& tree, P
     tree.source = lex(file, diagnostics);
     Parser parser(file, diagnostics, tree);
     tree.items = mode == ParseMode::File ? parser.parseFile() : parser.parseStatements();
+}
+
+Node* parseInText(const SourceFile& file, Diagnostics& diagnostics, SyntaxTree& tree, uint32_t first) {
+    return Parser(file, diagnostics, tree, first).parseInText();
 }
 
 } // namespace crucio

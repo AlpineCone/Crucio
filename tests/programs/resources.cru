@@ -100,10 +100,10 @@ int32 main() {
     late = null;
     var both = openBoth(14, 15) catch (_) { return 1; };
     val sixteen = open(16) catch (_) { both.close(); return 1; };
-    replace(&var both.first, sixteen).close();           // output: -14
+    replaceValue(&var both.first, sixteen).close();           // output: -14
     both.close();                                        // output: -15 -16
     var [2]?File files = [open(17) catch (_) { return 1; }, null];
-    maybe(replace(&var files[0], null));                 // output: -17
+    maybe(replaceValue(&var files[0], null));                 // output: -17
     unsafe { _ = files; }
     number(opened);                                      // output: 0
     return 0;

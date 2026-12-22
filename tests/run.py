@@ -26,18 +26,19 @@ def crucio(*arguments):
 
 
 def program(path, mode):
-    """`// output: a b` stands for the lines a and b, `// exit: 3` for the exit code,
-    `// stderr: a b` for a line of the error output, `sources: a.c` for C files,
-    and `// not on: Darwin` for a system that cannot run it."""
+    """`// output: a b` stands for the words a and b, wherever the lines end. In a file
+    with `// prints: a b`, each of those is a whole line instead. `// exit: 3` is for
+    the exit code, `// stderr: a b` for a line of the error output, `sources: a.c` for
+    C files, and `// not on: Darwin` for a system that cannot run it."""
     text = path.read_text()
-    output = [word for line in re.findall(r"// output: (.*)", text) for word in line.split(" ")]
+    lines = re.findall(r"// prints: ?(.*)", text)
+    output = lines or [word for line in re.findall(r"// output: (.*)", text) for word in line.split()]
     code = int((re.findall(r"// exit: (\d+)", text) or ["0"])[0])
     sources = [str(path.parent / name) for line in re.findall(r"sources: (.*)", text) for name in line.split()]
     result = crucio("run", "--mode", mode, *sources, str(path))
-    # Lines with several values are compared word by word as well.
-    printed = result.stdout.split()
+    printed = [line.rstrip() for line in result.stdout.splitlines()] if lines else result.stdout.split()
     problems = []
-    if [w for w in output if w] != printed:
+    if output != printed:
         first = next((i for i, (a, b) in enumerate(zip(output, printed)) if a != b), min(len(output), len(printed)))
         problems.append(f"value {first + 1}: expected {output[first:first + 1]}, printed {printed[first:first + 1]}")
     if result.returncode != code:

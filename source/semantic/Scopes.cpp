@@ -116,6 +116,7 @@ private:
     bool hasChanged = false;
     bool isReporting = false;
     int depth = local;
+    int statementDepth = local; ///< Of the block with the statement that is visited.
 
     void report(SourceRange range, std::string message, std::string hint) {
         if (isReporting) {
@@ -191,9 +192,13 @@ private:
         case ExprKind::Field:
         case ExprKind::Element:
         case ExprKind::SliceElement: return placeOf(expr).content;
+        case ExprKind::Temporary: return placeOf(expr).content;
         case ExprKind::Address:
         case ExprKind::ArraySlice: {
             const Place place = placeOf(expr->a);
+            if (expr->a->kind == ExprKind::Temporary) {
+                return either(place.address, place.content);
+            }
             if (place.root != nullptr && expr->type->isMutable && canHold(expr->a->type)) {
                 // Anything that lives long enough may be stored through it.
                 Variable& variable = variables[place.root];
@@ -403,6 +408,19 @@ private:
             }
             return place;
         }
+        case ExprKind::Temporary: {
+            const Reach value = visit(expr->a);
+            declare(expr->local, statementDepth, value);
+            const Variable& variable = variables[expr->local];
+            return {.address = {.shortest = variable.lifetime, .source = expr->local, .isContent = false, .longest = variable.lifetime},
+                    .content = variable.content,
+                    .root = expr->local};
+        }
+        case ExprKind::Convert:
+            if (expr->conversion == Conversion::Unwrap) {
+                return placeOf(expr->a);
+            }
+            [[fallthrough]];
         default: {
             // A temporary value has no address, but it can have fields.
             const Reach value = visit(expr);
@@ -480,6 +498,13 @@ private:
         if (stmt == nullptr) {
             return;
         }
+        // What the condition of a loop makes is gone when it runs again.
+        const int outer = std::exchange(statementDepth, stmt->kind == StmtKind::While ? depth + 1 : depth);
+        visitStatement(stmt);
+        statementDepth = outer;
+    }
+
+    void visitStatement(const Stmt* stmt) {
         switch (stmt->kind) {
         case StmtKind::Block:
             ++depth;

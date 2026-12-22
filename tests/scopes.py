@@ -22,7 +22,16 @@ count = int(sys.argv[2]) if len(sys.argv) > 2 else 200
 seed = int(sys.argv[3]) if len(sys.argv) > 3 else random.randrange(1 << 32)
 
 START = """
-struct H { P a; P b; }
+struct H : Formattable {
+    P a;
+    P b;
+    void format(*self, *var TextWriter writer, FormatOptions options) { writer.writeText(if (*self.a == *self.b) "a" else "b"); }
+}
+struct Counter : TextWriter {
+    int32 total = 0;
+    void writeText(*var self, string text) { for (c in text) { self.total +%= cast<uint8>(c); } }
+}
+int32 read(Format text) { var counter = Counter {}; text.writeTo(&var counter); return counter.total; }
 struct K { @escapes P a; P b; }
 struct D { *var P p; *var H h; }
 enum E { One(P p), Two(H h), None }
@@ -30,7 +39,7 @@ type P = *int32;
 int32 fixed = 7;
 var P globalPointer = &fixed;
 """
-TYPES = ["int32", "P", "H", "K", "E", "?P", "[2]P", "*var P", "*var H", "*var K", "*var E", "*P", "*H", "[]P", "[]var P", "D", "*var *var P"] + ["P", "*var P", "*var P", "*var H"] * 2
+TYPES = ["int32", "P", "H", "K", "E", "?P", "[2]P", "*var P", "*var H", "*var K", "*var E", "*P", "*H", "[]P", "[]var P", "D", "*var *var P", "Format"] + ["P", "*var P", "*var P", "*var H"] * 2
 
 
 class Maker:
@@ -107,6 +116,10 @@ class Maker:
         pick = self.random
         if kind == "int32":
             return str(pick.randrange(3))
+        if kind == "Format":
+            values = [self.value(pick.choice(["int32", "H", "H", "Format"]), depth + 2) for _ in range(pick.randrange(3))]
+            # Quotes cannot stand in braces.
+            return '"' + " ".join(f"{{{value}}}" for value in values if value and '"' not in value) + '"'
         if kind == "P" and pick.random() < 0.1:
             return "&fixed"
         if kind == "P" and self.favorite and pick.random() < 0.6:
@@ -153,7 +166,9 @@ class Maker:
     def use(self):
         """Reads numbers through many of the pointers."""
         found = [code for code, kind in self.places(False) if kind == "int32" and "*" in code]
-        return " ".join(f"sum +%= {code};" for code in self.random.sample(found, min(len(found), 8)))
+        found = self.random.sample(found, min(len(found), 8))
+        found += [f"read({code})" for code, kind in self.places(False) if kind == "Format"][-2:]
+        return " ".join(f"sum +%= {code};" for code in found)
 
     def statement(self, depth, result, ways=None):
         pick = self.random

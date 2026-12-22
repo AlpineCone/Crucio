@@ -105,8 +105,8 @@ int64 factorialOfSized(int64 n) { return factorial(n) + 1; }
 float64 real = 1.5 * cast<float64>(factorial(3));
 
 int32 systemNumber() {
-    comptime if (target.os == .Windows) { return 1; }
-    else if (target.os == .MacOs || target.os == .Linux) { return 2; }
+    comptime if (target.operatingSystem == .Windows) { return 1; }
+    else if (target.operatingSystem == .MacOs || target.operatingSystem == .Linux) { return 2; }
     else { return doesNotExist(5); }
 }
 usize sizeClass<T>() {
