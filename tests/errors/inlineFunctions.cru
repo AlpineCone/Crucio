@@ -1,0 +1,14 @@
+void uses(int32 given) {
+    val local = 1;
+    val a = int32(int32 x) { return x + local; };  // error: an inline function cannot use 'local'
+    val b = int32() { return given; };             // error: an inline function cannot use 'given'
+    val c = int32(int32 local) { return local; };  // error: 'local' is already declared around this function
+    val d = int32(int32 x) { if (x > 1) { return 2; } }; // error: must return an int32 on every path
+    val e = *int32(int32 x) { return &x; };        // error: the result may point to 'x'
+    bool(int32) f = int32(int32 x) { return x; };  // error: expected a
+    val g = int32(int32 x) { return missing; };    // error: there is no 'missing' here
+}
+struct Thing {
+    int32 number;
+    int32 method(*self) { val get = int32() { return self.number; }; return get(); } // error: an inline function cannot use 'self'
+}

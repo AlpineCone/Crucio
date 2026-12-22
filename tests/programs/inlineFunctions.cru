@@ -1,0 +1,47 @@
+// Functions without a name.
+import std.console;
+
+int32 apply(int32(int32) change, int32 x) { return change(x); }
+usize count<T>([]T items, bool(*T) isWanted) {
+    var usize total = 0;
+    for (*item in items) { if (isWanted(item)) { total += 1; } }
+    return total;
+}
+struct Person { string name; int32 age; }
+enum Problem { Bad }
+
+struct Box<T : Copyable> {
+    T item;
+    T changed(*self, T(T) change) { return change(self.item); }
+    bool isSame(*self) {
+        val same = bool(*T a, *T b) { return a == b; };
+        return same(&self.item, &self.item);
+    }
+}
+T twice<T : Copyable>(T x, T(T) change) {
+    val both = T(T(T) f, T y) { return f(f(y)); };
+    return both(change, x);
+}
+int32(int32) global = int32(int32 x) { return x - 1; };
+int32 table = apply(int32(int32 x) { return x * x; }, 9);
+
+int32 main() {
+    console.printLine("{apply(int32(int32 x) { return x + 1; }, 4)}"); // prints: 5
+    val people = [Person { name = "Ada", age = 36 }, Person { name = "Bob", age = 12 }];
+    val adults = count(people[..], bool(*Person person) { return person.age > 30; });
+    console.printLine("{adults} {global(1)} {table}");             // prints: 1 0 81
+    var change = int32(int32 x) { return x * 2; };
+    console.printLine("{twice(3, change)}");                       // prints: 12
+    change = int32(int32 x) { val inner = int32(int32 y) { return y + 5; }; return inner(x) * 10; };
+    console.printLine("{change(1)}");                              // prints: 60
+    val box = Box<float64> { item = 1.5 };
+    console.printLine("{box.changed(float64(float64 x) { return x * 4.0; })}"); // prints: 6.0
+    comptime val limit = 20;
+    val isLarge = bool(int32 x) { return x > limit; };
+    console.printLine("{isLarge(21)} {isLarge(20)}");              // prints: true false
+    val risky = !int32(int32 x) { if (x < 0) { fail Problem.Bad; } return x; };
+    console.printLine("{risky(3) catch (_) 0} {risky(-3) catch (_) 0}"); // prints: 3 0
+    val quiet = void() {};
+    quiet();
+    return 0;
+}

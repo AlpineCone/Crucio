@@ -231,6 +231,14 @@ private:
         Body outerBody;
     };
 
+    /// What surrounds an inline function.
+    struct InlineContext {
+        TypeInfo* type = nullptr;
+        std::vector<Local*> locals;
+    };
+    std::map<const Function*, InlineContext> inlineContexts;
+    std::unordered_map<const Node*, FunctionDecl*> inlineDeclarations;
+
     struct PendingArray {
         const Type* type;
         SourceRange range;
@@ -2243,7 +2251,8 @@ private:
         }
         function.signature = State::Busy;
         const FunctionDecl& declaration = *function.declaration;
-        const Visit visit(*this, function.module, function.owner, &function.arguments);
+        const Visit visit(*this, function.module, typeAround(function), &function.arguments);
+        enterInlineContext(function);
         function.isUnsafe = declaration.isUnsafe;
         function.escapes = hasAttribute(declaration.modifiers, "@escapes");
         for (const Attribute& attribute : declaration.modifiers.attributes) {
@@ -2717,7 +2726,8 @@ private:
         }
         function.check = State::Busy;
         // This may happen in the middle of another body, which `visit` keeps.
-        const Visit visit(*this, function.module, function.owner, &function.arguments);
+        const Visit visit(*this, function.module, typeAround(function), &function.arguments);
+        enterInlineContext(function);
         const Node* const outerCalled = std::exchange(calledNode, nullptr);
         ++bodyDepth;
         body.function = &function;
@@ -4072,10 +4082,60 @@ private:
         case NodeKind::VariantExpr: return checkVariant(as<VariantExpr>(node)->name, wanted, nullptr, range);
         case NodeKind::CatchExpr: return checkCatch(*as<CatchExpr>(node), wanted);
         case NodeKind::SwitchExpr: return checkSwitch(*as<SwitchExpr>(node), wanted, false);
-        case NodeKind::InlineFunction: unsupported(node, "inline functions are"); break;
+        case NodeKind::InlineFunction: return checkInlineFunction(*as<InlineFunction>(node));
         default: unsupported(node, "this is"); break;
         }
         return errorExpr(range);
+    }
+
+    /// The type whose generic parameters are known inside of a function.
+    TypeInfo* typeAround(const Function& function) const {
+        const auto context = inlineContexts.find(&function);
+        return context != inlineContexts.end() ? context->second.type : function.owner;
+    }
+
+    /// Makes the constants around an inline function known inside of it.
+    void enterInlineContext(const Function& function) {
+        if (const auto context = inlineContexts.find(&function); context != inlineContexts.end()) {
+            body.locals = context->second.locals;
+            body.outerLocals = body.locals.size();
+        }
+    }
+
+    /// `int32(int32 x) { ... }` as a value.
+    Expr* checkInlineFunction(const InlineFunction& node) {
+        const SourceRange range = rangeOf(&node);
+        FunctionDecl*& declaration = inlineDeclarations[&node];
+        if (declaration == nullptr) {
+            declaration = program.arena.create<FunctionDecl>();
+            declaration->firstToken = node.firstToken;
+            declaration->endToken = node.endToken;
+            declaration->name = {"inline function", node.firstToken};
+            declaration->result = node.result;
+            declaration->parameters = node.parameters;
+            declaration->body = node.body;
+        }
+        Function& function = *declareFunction(*declaration, nullptr, false);
+        const Function* const outer = body.function;
+        function.linkName = std::format("{}.inline{}", outer != nullptr ? outer->linkName : module->name, range.begin);
+        if (currentArguments != nullptr) {
+            function.arguments = *currentArguments;
+        }
+        InlineContext& context = inlineContexts[&function];
+        context = {currentType, body.locals};
+        function.isAbstract = (outer != nullptr && outer->isAbstract) || (currentType != nullptr && currentType->isAbstract);
+        function.isIdentity = outer != nullptr && outer->isIdentity;
+        resolveSignature(function);
+        for (size_t i = 0; i < function.parameters.size(); ++i) {
+            const Local* parameter = function.parameters[i];
+            if (parameter->name != "_" && findLocal(parameter->name) != nullptr) {
+                error(parameter->range, "'{}' is already declared around this function", parameter->name);
+            }
+        }
+        Expr* value = functionValue(function, range, false);
+        // While the types around it are known.
+        checkBody(function);
+        return value;
     }
 
     /// `.Name` or `.Name(...)` as a value of an enum. `type` may be null.
@@ -5069,6 +5129,11 @@ private:
         const auto end = body.locals.begin() + static_cast<ptrdiff_t>(body.outerLocals);
         if (std::find(body.locals.begin(), end, local) == end) {
             return true;
+        }
+        if (body.function != nullptr && inlineContexts.contains(body.function)) {
+            errorWithHint(range, std::format("an inline function cannot use '{}' of the function around it yet", local->name),
+                          "pass it as an argument");
+            return false;
         }
         errorWithHint(range, std::format("'{}' is known only when the program runs", local->name),
                       "a constant can use what is declared with 'comptime val'");
