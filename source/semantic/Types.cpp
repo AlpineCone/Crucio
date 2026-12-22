@@ -109,6 +109,18 @@ const Type* TypeTable::enumeration(std::string_view name, EnumInfo* info) {
     return arena.create<Type>(Type{.kind = TypeKind::Enum, .enumeration = info, .name = name});
 }
 
+const Type* TypeTable::interface(std::string_view name, TypeInfo* info) {
+    return arena.create<Type>(Type{.kind = TypeKind::Interface, .info = info, .name = name});
+}
+
+const Type* TypeTable::parameter(std::string_view name, TypeInfo* info) {
+    return arena.create<Type>(Type{.kind = TypeKind::Parameter, .info = info, .name = name});
+}
+
+const Type* TypeTable::interfacePointer(const Type* interface, bool isMutable) {
+    return unique(TypeKind::InterfacePointer, isMutable, interface, 0);
+}
+
 const Type* TypeTable::structure(std::string_view name, StructInfo* info) {
     return arena.create<Type>(Type{.kind = TypeKind::Struct, .structure = info, .name = name});
 }
@@ -121,13 +133,15 @@ std::string toString(const Type* type) {
         return type->element->is(TypeKind::Function) ? std::format("({})", text) : text;
     };
     switch (type->kind) {
-    case TypeKind::Pointer: return (type->isMutable ? "*var " : "*") + inner();
+    case TypeKind::Pointer:
+    case TypeKind::InterfacePointer: return (type->isMutable ? "*var " : "*") + inner();
     case TypeKind::Slice:
         if (!type->isMutable && type->element->is(TypeKind::Character) && type->element->bits == 8) {
             return "string";
         }
         return (type->isMutable ? "[]var " : "[]") + inner();
-    case TypeKind::Array: return std::format("[{}]{}", type->length, inner());
+    case TypeKind::Array: 
+        return type->length >= unknownLength ? "[?]" + inner() : std::format("[{}]{}", type->length, inner());
     case TypeKind::Optional: return "?" + inner();
     case TypeKind::Result: return std::format("{}!{}", type->failure->name, inner());
     case TypeKind::Function: {

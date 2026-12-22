@@ -74,7 +74,8 @@ public:
         // other modules refer to them.
         for (const bool hasBody : {true, false}) {
             for (const Function& function : program.functions) {
-                if ((function.body != nullptr) == hasBody) {
+                const bool isReal = !function.isTemplate && !function.isAbstract;
+                if (isReal && (function.body != nullptr) == hasBody) {
                     functions[&function] = declare(function);
                 }
             }
@@ -98,8 +99,11 @@ public:
                                                         "crucio." + std::string(global.name));
             globals[&global]->setAlignment(alignment(global.type));
         }
+        for (const MethodTable& table : program.tables) {
+            defineTable(table);
+        }
         for (const Function& function : program.functions) {
-            if (function.body != nullptr) {
+            if (function.body != nullptr && !function.isAbstract) {
                 define(function);
             }
         }
@@ -131,6 +135,9 @@ private:
     std::unordered_map<const Type*, llvm::Type*> lowered;
     std::unordered_map<const Function*, llvm::Function*> functions;
     std::unordered_map<const Global*, llvm::GlobalVariable*> globals;
+    /// Places in packed structs from C.
+    std::unordered_map<const Value*, llvm::Align> lessAligned;
+    std::unordered_map<const MethodTable*, llvm::GlobalVariable*> tables;
     std::unordered_map<const Type*, llvm::Function*> comparisons;
     std::vector<std::pair<const Type*, llvm::Function*>> pendingComparisons;
     std::map<std::string, llvm::GlobalVariable*, std::less<>> strings;
@@ -177,6 +184,9 @@ private:
         case TypeKind::Float: return llvm::Type::getFloatingPointTy(context, semantics(type));
         case TypeKind::Pointer:
         case TypeKind::Function: return pointerType;
+        case TypeKind::InterfacePointer: return llvm::StructType::get(context, {pointerType, pointerType});
+        case TypeKind::Interface:
+        case TypeKind::Parameter: return nullptr;
         case TypeKind::Slice: return sliceType;
         case TypeKind::Array: return llvm::ArrayType::get(lower(type->element), type->length);
         case TypeKind::Optional:
@@ -326,6 +336,19 @@ private:
         return result;
     }
 
+    void defineTable(const MethodTable& table) {
+        std::vector<llvm::Constant*> methods;
+        for (const Function* method : table.methods) {
+            methods.push_back(method != nullptr ? static_cast<llvm::Constant*>(functions.at(method))
+                                                : llvm::ConstantPointerNull::get(pointerType));
+        }
+        llvm::Constant* value = llvm::ConstantArray::get(llvm::ArrayType::get(pointerType, methods.size()), methods);
+        llvm::GlobalVariable* global = new llvm::GlobalVariable(*module, value->getType(), true,
+                                                                llvm::GlobalValue::InternalLinkage, value, table.name);
+        global->setUnnamedAddr(llvm::GlobalValue::UnnamedAddr::Global);
+        tables[&table] = global;
+    }
+
     /// Attributes of every function whose code is made here.
     void prepare(llvm::Function& function) {
         function.addFnAttr(llvm::Attribute::NoUnwind);
@@ -377,6 +400,7 @@ private:
         resultSlot = nullptr;
         debugScope = nullptr;
         locals.clear();
+        lessAligned.clear();
         loops.clear();
         scopes.clear();
         builder.SetInsertPoint(BasicBlock::Create(context, "entry", code));
@@ -514,23 +538,46 @@ private:
     }
 
     Value* load(const Type* type, Value* from) {
-        return builder.CreateAlignedLoad(lower(type), from, alignment(type));
+        return builder.CreateAlignedLoad(lower(type), from, alignmentAt(from, type));
     }
     void store(Value* value, Value* to, const Type* type) {
-        builder.CreateAlignedStore(value, to, alignment(type));
+        builder.CreateAlignedStore(value, to, alignmentAt(to, type));
     }
     void copy(Value* to, Value* from, const Type* type) {
-        builder.CreateMemCpy(to, alignment(type), from, alignment(type), sizeOf(type));
+        builder.CreateMemCpy(to, alignmentAt(to, type), from, alignmentAt(from, type), sizeOf(type));
     }
+    /// The alignment of a place. In a packed struct from C it can be less than
+    /// that of the type.
+    llvm::Align alignmentAt(const Value* place, const Type* type) {
+        const auto known = lessAligned.find(place);
+        return known != lessAligned.end() ? std::min(known->second, alignment(type)) : alignment(type);
+    }
+    bool isLessAligned(const Value* place, const Type* type) { return alignmentAt(place, type) < alignment(type); }
+    /// Remembers the alignment of `place`, which has type `type`, if it is low.
+    Value* withAlignment(Value* place, const Type* type, llvm::Align align) {
+        if (align < alignment(type)) {
+            lessAligned[place] = align;
+        }
+        return place;
+    }
+
     Value* member(const Type* type, Value* base, unsigned index) {
         if (type->is(TypeKind::Struct) && type->structure->hasOwnLayout) {
-            return builder.CreateConstInBoundsGEP1_64(builder.getInt8Ty(), base,
-                                                      type->structure->fields[index].offset);
+            const Field& field = type->structure->fields[index];
+            Value* place = builder.CreateConstInBoundsGEP1_64(builder.getInt8Ty(), base, field.offset);
+            return withAlignment(place, field.type, llvm::commonAlignment(alignmentAt(base, type), field.offset));
         }
-        return builder.CreateStructGEP(lower(type), base, index);
+        Value* place = builder.CreateStructGEP(lower(type), base, index);
+        if (type->is(TypeKind::Struct) && isLessAligned(base, type)) {
+            const auto offset = layout.getStructLayout(llvm::cast<llvm::StructType>(lower(type)))->getElementOffset(index);
+            withAlignment(place, type->structure->fields[index].type,
+                          llvm::commonAlignment(alignmentAt(base, type), offset.getFixedValue()));
+        }
+        return place;
     }
+    /// `type` is that of the element.
     Value* element(const Type* type, Value* base, Value* index) {
-        return builder.CreateInBoundsGEP(lower(type), base, index);
+        return withAlignment(builder.CreateInBoundsGEP(lower(type), base, index), type, alignmentAt(base, type));
     }
 
     BasicBlock* block(const char* name) { return BasicBlock::Create(context, name, code); }
@@ -797,7 +844,10 @@ private:
     /// The address of an aggregate that stays as it is while more code runs.
     Value* snapshot(const Expr* expr) {
         if (isStable(expr)) {
-            return address(expr);
+            Value* place = address(expr);
+            if (!isLessAligned(place, expr->type)) {
+                return place;
+            }
         }
         Value* slot = allocate(expr->type);
         into(expr, slot);
@@ -818,6 +868,12 @@ private:
             return;
         }
         const Type* type = expr->type;
+        if (isLessAligned(to, type)) {
+            Value* slot = allocate(type);
+            into(expr, slot);
+            copy(to, slot, type);
+            return;
+        }
         switch (expr->kind) {
         case ExprKind::Local:
         case ExprKind::Global:
@@ -1045,6 +1101,8 @@ private:
         case ExprKind::If:
             return choose(value(expr->a), type, [&] { return value(expr->b); },
                           [&] { return value(expr->c); });
+        case ExprKind::CallMethod: // Handled by the call around it.
+        case ExprKind::Unknown: return nullptr;
         case ExprKind::Jump:
             statement(expr->jump);
             return nullptr;
@@ -1366,7 +1424,8 @@ private:
     Value* call(const Expr* expr, Value* to) {
         const Expr* callee = expr->a;
         const Type* type = callee->type;
-        Value* target = value(callee);
+        const bool isMethod = callee->kind == ExprKind::CallMethod;
+        Value* target = isMethod ? nullptr : value(callee);
         const bool isVariadic = callee->kind == ExprKind::Function && callee->function->isVariadic;
         std::vector<Value*> arguments;
         const bool viaMemory = isAggregate(type->element);
@@ -1377,6 +1436,13 @@ private:
             arguments.push_back(operand(item));
         }
         setLocation(expr->range);
+        if (isMethod) {
+            // The value whose type is not known here brings its methods along.
+            Value*& self = arguments[viaMemory ? 1 : 0];
+            Value* table = builder.CreateExtractValue(self, 1);
+            self = builder.CreateExtractValue(self, 0);
+            target = builder.CreateLoad(pointerType, builder.CreateConstInBoundsGEP1_64(pointerType, table, callee->index));
+        }
         llvm::CallInst* result = builder.CreateCall(signature(type, isVariadic), target, arguments);
         result->setAttributes(attributes(type));
         if (type->element->is(TypeKind::Never)) {
@@ -1672,6 +1738,10 @@ private:
                                              : builder.CreateIntCast(value, type, from->isSigned);
         case Conversion::Truncate: return builder.CreateTrunc(value, type);
         case Conversion::Relax: return value;
+        case Conversion::Implement: {
+            Value* pointer = builder.CreateInsertValue(llvm::PoisonValue::get(type), value, 0);
+            return builder.CreateInsertValue(pointer, tables.at(expr->table), 1);
+        }
         case Conversion::Reinterpret: return builder.CreateBitOrPointerCast(value, type);
         case Conversion::Unwrap: return unwrap(value, from);
         case Conversion::Wrap: {

@@ -1,0 +1,13 @@
+pub enum WriteError { Closed, Empty }
+pub interface Writer { WriteError!usize write(*var self, []uint8 bytes); }
+pub struct Counter : Writer {
+    pub usize total = 0;
+    pub WriteError!usize write(*var self, []uint8 bytes) {
+        if (bytes.length == 0) { fail .Empty; }
+        self.total += bytes.length;
+        return bytes.length;
+    }
+}
+pub !int64 writeAll(*var Writer writer, string text) {
+    return cast<int64>(try writer.write(unsafe sliceFrom(bitCast<*uint8>(text.pointer), text.length)));
+}

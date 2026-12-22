@@ -28,7 +28,8 @@ KINDS = [re.compile(kind, re.S) for kind in [
     r"[=!<>]=|[<>]", r"[-+*/%&|^]|[-+*]%|<<|>>", r"[-+*/%&|^]=|=", r"&&|\|\|", r"\.\.=?"]]
 EXTRA = ["null", "0", "1", "-1", "255", "1.5", "'a'", '"text"', "true", "var", "&", "*", "?", "[]", "unsafe", "return",
          "break", "self", "Self", "void", "never", "int8", "uint128", "float16", "string", "[2]", "== null", "?? return",
-         "{}", "[0; 3]", "[..]", ".length", "defer", "cast<int8>", "truncate<uint8>"]
+         "{}", "[0; 3]", "[..]", ".length", "defer", "cast<int8>", "truncate<uint8>",
+         "T", "<T>", "<int32>", ": Copyable", ": Ordered", "Equatable", "<T : Copyable>"]
 
 
 def kind(token):

@@ -7,13 +7,21 @@ namespace crucio {
 
 void Diagnostics::error(SourceRange range, std::string message, std::string hint) {
     // Code may be looked at more than once.
-    if (!items.empty() && items.back().range.begin == range.begin && items.back().message == message) {
+    if (std::ranges::any_of(items, [&](const Diagnostic& item) {
+            return item.range.begin == range.begin && item.message == message;
+        })) {
         return;
     }
     if (++errorCount > maxErrors) {
         return;
     }
     items.push_back({Severity::Error, range, std::move(message), std::move(hint)});
+}
+
+bool Diagnostics::hasErrorAt(SourceRange range) const {
+    return std::ranges::any_of(items, [&](const Diagnostic& item) {
+        return item.severity == Severity::Error && item.range.begin == range.begin;
+    });
 }
 
 void Diagnostics::warning(SourceRange range, std::string message, std::string hint) {

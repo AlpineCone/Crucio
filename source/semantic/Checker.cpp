@@ -1,5 +1,7 @@
 #include "semantic/Checker.h"
 
+#include "semantic/Core.h"
+
 #include <llvm/ADT/SmallString.h>
 #include <llvm/Support/Error.h>
 
@@ -39,11 +41,19 @@ public:
 
     void run() {
         program.file = set.modules[0].file.get();
+        loadCore();
         for (Module& item : set.modules) {
             module = &item;
             for (const Node* node : item.tree.items) {
                 declareItem(node, false);
             }
+        }
+        // Generic code is checked once for all arguments, before it is used.
+        for (size_t i = 0; i < templates.size(); ++i) {
+            makeIdentity(templates[i]);
+        }
+        for (size_t i = 0; i < program.functions.size(); ++i) {
+            makeIdentity(program.functions[i]);
         }
         for (Module& item : set.modules) {
             module = &item;
@@ -51,30 +61,56 @@ public:
                 resolveAlias(name, symbol);
             }
         }
-        // By index, because C headers and sets of errors add more of these.
+        // By index, because C headers, generic code and sets of errors add more.
         for (size_t i = 0; i < program.structs.size(); ++i) {
             resolveStruct(program.structs[i]);
         }
         for (size_t i = 0; i < program.enums.size(); ++i) {
             resolveEnum(program.enums[i]);
         }
-        for (const PendingArray& array : pendingArrays) {
+        for (size_t i = 0; i < pendingArrays.size(); ++i) {
+            const PendingArray array = pendingArrays[i];
             module = array.module;
             checkArraySize(array.type, array.range);
         }
         structsDone = true;
-        for (size_t i = 0; i < program.structs.size(); ++i) {
-            checkFieldDefaults(program.structs[i]);
-        }
-        for (size_t i = 0; i < program.functions.size(); ++i) {
-            resolveSignature(program.functions[i]);
-        }
-        for (size_t i = 0; i < program.globals.size(); ++i) {
-            resolveGlobal(program.globals[i]);
-        }
-        for (size_t i = 0; i < program.functions.size(); ++i) {
-            checkBody(program.functions[i]);
-        }
+        // Checking one thing can make new ones out of generic code.
+        size_t known = 0;
+        do {
+            known = declarationCount();
+            for (size_t i = 0; i < program.structs.size(); ++i) {
+                resolveStruct(program.structs[i]);
+                checkFieldDefaults(program.structs[i]);
+                checkConformance(program.structs[i]);
+            }
+            for (size_t i = 0; i < program.enums.size(); ++i) {
+                resolveEnum(program.enums[i]);
+                checkConformance(program.enums[i]);
+            }
+            for (size_t i = 0; i < program.interfaces.size(); ++i) {
+                resolveInterface(program.interfaces[i]);
+            }
+            for (size_t i = 0; i < program.parameters.size(); ++i) {
+                resolveParameter(program.parameters[i]);
+            }
+            for (size_t i = 0; i < program.functions.size(); ++i) {
+                makeIdentity(program.functions[i]);
+                resolveSignature(program.functions[i]);
+            }
+            for (size_t i = 0; i < program.globals.size(); ++i) {
+                resolveGlobal(program.globals[i]);
+            }
+            for (size_t i = 0; i < program.functions.size(); ++i) {
+                Function& function = program.functions[i];
+                const bool isOther = function.isAbstract &&
+                                     ((!function.arguments.empty() && !function.isIdentity) ||
+                                      (function.owner != nullptr && !function.owner->arguments.empty() &&
+                                       !function.owner->isIdentity));
+                if (!isOther) {
+                    checkBody(function);
+                }
+            }
+        } while (known != declarationCount());
         module = &set.modules[0];
         checkMain();
         reportUnusedImports();
@@ -87,11 +123,26 @@ private:
     TypeTable& types;
 
     /// What a name in the module stands for.
+    /// A type or alias with parameters. Each set of arguments makes a new type.
+    struct Template {
+        const Node* node;
+        Module* module;
+        List<GenericParameter> parameters;
+        std::map<std::string, const Type*> instances;
+        bool hasIdentity = false;
+    };
+    std::deque<Template> templates;
+    std::map<const Function*, std::map<std::string, Function*>> functionInstances;
+    std::set<const Function*> withIdentity;
+    uint64_t unknownValues = 0; ///< How many value parameters have been given a number.
+    std::map<std::pair<const TypeInfo*, const TypeInfo*>, MethodTable*> methodTables;
+
     struct Symbol {
         Function* function = nullptr;
         Global* global = nullptr;
         const Type* type = nullptr;
         const AliasDecl* alias = nullptr;
+        struct Template* generic = nullptr; ///< A type with parameters.
         const Node* import = nullptr;
         Expr* value = nullptr; ///< A constant from a C header.
         std::string problem{}; ///< Why a name from a C header cannot be used.
@@ -108,20 +159,23 @@ private:
     /// Moves to the place of a declaration, and back at the end of the scope.
     class Visit {
     public:
-        Visit(Checker& checker, Module* module, TypeInfo* type)
+        Visit(Checker& checker, Module* module, TypeInfo* type, const GenericArguments* arguments = nullptr)
             : checker(checker), outerModule(std::exchange(checker.module, module)),
-              outerType(std::exchange(checker.currentType, type)) {}
+              outerType(std::exchange(checker.currentType, type)),
+              outerArguments(std::exchange(checker.currentArguments, arguments)) {}
         Visit(const Visit&) = delete;
         Visit& operator=(const Visit&) = delete;
         ~Visit() {
             checker.module = outerModule;
             checker.currentType = outerType;
+            checker.currentArguments = outerArguments;
         }
 
     private:
         Checker& checker;
         Module* outerModule;
         TypeInfo* outerType;
+        const GenericArguments* outerArguments;
     };
 
     struct PendingArray {
@@ -138,6 +192,8 @@ private:
     int bodyDepth = 0;
     std::map<std::string_view, const Function*> exported;
     TypeInfo* currentType = nullptr;
+    /// The arguments of the generic function or alias around the code.
+    const GenericArguments* currentArguments = nullptr;
     /// The expression that is being called, rather than used as a value.
     const Node* calledNode = nullptr;
     /// The place that is being replaced, rather than read.
@@ -157,10 +213,36 @@ private:
 
     template <typename... Parts>
     void error(SourceRange range, std::format_string<Parts...> message, Parts&&... parts) {
-        module->diagnostics.error(range, std::format(message, std::forward<Parts>(parts)...));
+        errorWithHint(range, std::format(message, std::forward<Parts>(parts)...), {});
     }
     void errorWithHint(SourceRange range, std::string message, std::string hint) {
+        const std::string place = instanceName();
+        if (!place.empty()) {
+            // The same mistake shows up again for each set of arguments.
+            if (module->diagnostics.hasErrorAt(range)) {
+                return;
+            }
+            hint += std::format("{}this is in '{}'", hint.empty() ? "" : "; ", place);
+        }
         module->diagnostics.error(range, std::move(message), std::move(hint));
+    }
+    /// The generic code being checked with real arguments, or an empty text.
+    std::string instanceName() const {
+        const auto isReal = [](const GenericArguments& arguments) {
+            return !arguments.empty() && std::ranges::none_of(arguments, isAbstractArgument);
+        };
+        std::string name;
+        if (currentType != nullptr && isReal(currentType->arguments)) {
+            name = currentType->name;
+        }
+        if (currentArguments != nullptr && isReal(*currentArguments)) {
+            const std::string_view function = body.function != nullptr ? body.function->name : "";
+            name += (name.empty() ? "" : ".") + std::string(function) + argumentList(*currentArguments);
+        }
+        if (name.size() > 100) {
+            name = name.substr(0, 100) + "...";
+        }
+        return name;
     }
     void unsupported(const Node* node, std::string_view what) {
         errorWithHint(rangeOf(node), std::format("{} not supported by the compiler yet", what),
@@ -259,46 +341,21 @@ private:
         case NodeKind::StructDecl: {
             const auto& declaration = *as<StructDecl>(item);
             checkModifiers(declaration.modifiers);
-            if (!declaration.generics.empty()) {
-                unsupported(item, "generic types are");
-                break;
-            }
             if (declaration.isResource) {
                 unsupported(item, "resources are");
                 break;
             }
-            if (!declaration.bases.empty()) {
-                unsupported(declaration.bases[0], "interfaces are");
-            }
-            StructInfo& info = program.structs.emplace_back();
-            info.name = declaration.name.text;
-            info.declaration = &declaration;
-            info.module = module;
-            info.type = types.structure(info.name, &info);
-            if (declaration.name) {
-                declare(declaration.name, {.type = info.type, .isPublic = declaration.modifiers.isPublic});
-            }
+            declareType(item, declaration);
             break;
         }
         case NodeKind::EnumDecl: {
             const auto& declaration = *as<EnumDecl>(item);
             checkModifiers(declaration.modifiers);
-            if (!declaration.generics.empty()) {
-                unsupported(item, "generic types are");
-                break;
-            }
             if (declaration.isResource) {
                 unsupported(item, "resources are");
                 break;
             }
-            EnumInfo& info = program.enums.emplace_back();
-            info.name = declaration.name.text;
-            info.declaration = &declaration;
-            info.module = module;
-            info.type = types.enumeration(info.name, &info);
-            if (declaration.name) {
-                declare(declaration.name, {.type = info.type, .isPublic = declaration.modifiers.isPublic});
-            }
+            declareType(item, declaration);
             break;
         }
         case NodeKind::GlobalDecl: {
@@ -317,8 +374,12 @@ private:
         case NodeKind::AliasDecl: {
             const auto& declaration = *as<AliasDecl>(item);
             checkModifiers(declaration.modifiers);
-            if (!declaration.generics.empty() || declaration.isComputed) {
-                unsupported(item, "generic and computed aliases are");
+            if (declaration.isComputed) {
+                unsupported(item, "computed aliases are");
+                break;
+            }
+            if (!declaration.generics.empty()) {
+                declareTemplate(item, declaration);
                 break;
             }
             if (declaration.name) {
@@ -347,10 +408,1050 @@ private:
             break;
         }
         case NodeKind::UnionDecl: unsupported(item, "unions are"); break;
-        case NodeKind::InterfaceDecl: unsupported(item, "interfaces are"); break;
+        case NodeKind::InterfaceDecl: {
+            const auto& declaration = *as<InterfaceDecl>(item);
+            checkModifiers(declaration.modifiers);
+            declareType(item, declaration);
+            break;
+        }
         case NodeKind::TestDecl: unsupported(item, "tests are"); break;
         default: unsupported(item, "compile-time blocks are"); break;
         }
+    }
+
+    // ------------------------------------------------------------ generic code
+
+    // Generic code is checked twice. The first time its parameters stand for
+    // themselves, so mistakes in it are found even if nobody uses it, and it can
+    // use only what the interfaces of a parameter promise. Then it is checked
+    // again for each set of real arguments, which gives the code that runs.
+
+    /// Reads the interfaces that all modules know.
+    void loadCore() {
+        set.core.name = "core";
+        set.core.file = std::make_unique<SourceFile>("core.cru", coreSource);
+        parse(*set.core.file, set.core.diagnostics, set.core.tree);
+        module = &set.core;
+        for (const Node* node : set.core.tree.items) {
+            declareItem(node, false);
+        }
+    }
+
+    size_t declarationCount() const {
+        return program.functions.size() + program.structs.size() + program.enums.size() +
+               program.interfaces.size() + program.globals.size() + program.parameters.size();
+    }
+
+    static bool isAbstractArgument(const GenericArgument& argument) {
+        return argument.isAbstract || (argument.type != nullptr && isAbstract(argument.type));
+    }
+
+    /// Whether a type depends on a parameter that is not filled in.
+    static bool isAbstract(const Type* type) {
+        if (type == nullptr) {
+            return false;
+        }
+        switch (type->kind) {
+        case TypeKind::Parameter: return true;
+        case TypeKind::Struct: return type->structure->isAbstract;
+        case TypeKind::Enum: return type->enumeration->isAbstract;
+        case TypeKind::Interface: return type->info->isAbstract;
+        case TypeKind::Array: return type->length >= unknownLength || isAbstract(type->element);
+        default:
+            return isAbstract(type->element) || (type->failure != nullptr && isAbstract(type->failure)) ||
+                   std::ranges::any_of(type->parameters, isAbstract);
+        }
+    }
+
+    /// What a generic parameter stands for here, or null.
+    const GenericArgument* findArgument(std::string_view name) const {
+        const GenericArguments* const ofType = currentType != nullptr ? &currentType->arguments : nullptr;
+        for (const GenericArguments* arguments : {currentArguments, ofType}) {
+            if (arguments != nullptr) {
+                const auto found = std::ranges::find(*arguments, name, &GenericArgument::name);
+                if (found != arguments->end()) {
+                    return &*found;
+                }
+            }
+        }
+        return nullptr;
+    }
+
+    static std::string toText(const GenericArgument& argument) {
+        if (argument.type != nullptr) {
+            return toString(argument.type);
+        }
+        if (argument.isAbstract) {
+            return argument.name.empty() ? "?" : std::string(argument.name);
+        }
+        if (argument.value->kind != ExprKind::Integer) {
+            return "?";
+        }
+        if (argument.value->type->is(TypeKind::Bool)) {
+            return argument.value->integer->isZero() ? "false" : "true";
+        }
+        llvm::SmallString<40> digits;
+        argument.value->integer->toString(digits, 10);
+        return std::string(digits);
+    }
+    static std::string argumentList(const GenericArguments& arguments) {
+        std::string text;
+        for (const GenericArgument& argument : arguments) {
+            text += (text.empty() ? "<" : ", ") + toText(argument);
+        }
+        return text + ">";
+    }
+
+    /// Tells sets of arguments apart. Types with the same name can differ.
+    static std::string keyOf(const GenericArguments& arguments) {
+        std::string key;
+        for (const GenericArgument& argument : arguments) {
+            key += argument.type != nullptr ? std::format("{};", static_cast<const void*>(argument.type))
+                                            : argument.isAbstract         ? std::format("?{};", argument.value->index)
+                                                                    : "=" + toText(argument) + ";";
+        }
+        return key;
+    }
+
+    static int depthOf(const GenericArguments& arguments) {
+        int depth = 0;
+        for (const GenericArgument& argument : arguments) {
+            depth = std::max(depth, argument.type != nullptr ? depthOf(argument.type) : 0);
+        }
+        return depth;
+    }
+    static int depthOf(const Type* type) {
+        int depth = 0;
+        for (; type->element != nullptr; type = type->element) {
+            ++depth;
+        }
+        const TypeInfo* info = type->is(TypeKind::Struct) ? static_cast<const TypeInfo*>(type->structure)
+                               : type->is(TypeKind::Enum) ? type->enumeration
+                                                          : type->info;
+        return depth + 1 + (info != nullptr ? depthOf(info->arguments) : 0);
+    }
+    /// Stops generic code that needs itself with ever larger arguments.
+    bool isDeep(const GenericArguments& arguments, SourceRange range, std::string_view name) {
+        if (depthOf(arguments) <= 40) {
+            return false;
+        }
+        error(range, "'{}' needs itself with ever larger arguments", name);
+        return true;
+    }
+
+    template <typename Declaration>
+    void declareTemplate(const Node* item, const Declaration& declaration) {
+        Template& made = templates.emplace_back(Template{item, module, declaration.generics, {}, false});
+        if (declaration.name) {
+            declare(declaration.name, {.generic = &made, .isPublic = declaration.modifiers.isPublic});
+        }
+    }
+
+    template <typename Declaration>
+    void declareType(const Node* item, const Declaration& declaration) {
+        if (!declaration.generics.empty()) {
+            declareTemplate(item, declaration);
+        } else if (const Type* type = makeType(item, {}, false); declaration.name) {
+            declare(declaration.name, {.type = type, .isPublic = declaration.modifiers.isPublic});
+        }
+    }
+
+    /// Creates a type from its declaration in the current module.
+    const Type* makeType(const Node* node, const GenericArguments& arguments, bool isIdentity) {
+        const auto prepare = [&](TypeInfo& info, std::string_view name) {
+            info.name = arguments.empty() ? name
+                                          : program.texts.emplace_back(std::string(name) + argumentList(arguments));
+            info.module = module;
+            info.origin = node;
+            info.arguments = arguments;
+            info.isAbstract = std::ranges::any_of(arguments, isAbstractArgument);
+            info.isIdentity = isIdentity;
+        };
+        if (const auto* structure = as<StructDecl>(node)) {
+            StructInfo& info = program.structs.emplace_back();
+            prepare(info, structure->name.text);
+            info.declaration = structure;
+            return info.type = types.structure(info.name, &info);
+        }
+        if (const auto* enumeration = as<EnumDecl>(node)) {
+            EnumInfo& info = program.enums.emplace_back();
+            prepare(info, enumeration->name.text);
+            info.declaration = enumeration;
+            return info.type = types.enumeration(info.name, &info);
+        }
+        InterfaceInfo& info = program.interfaces.emplace_back();
+        prepare(info, as<InterfaceDecl>(node)->name.text);
+        info.declaration = as<InterfaceDecl>(node);
+        return info.type = types.interface(info.name, &info);
+    }
+
+    /// The type that a generic type or alias gives for some arguments.
+    const Type* instantiate(Template& generic, List<Node*> nodes, SourceRange range) {
+        GenericArguments arguments;
+        const std::string_view name = nameOf(generic.node);
+        if (nodes.empty()) {
+            errorWithHint(range, std::format("'{}' needs type arguments", name),
+                          std::format("write them, as in '{}<{}>'", name, parameterNames(generic.parameters)));
+            return types.error;
+        }
+        if (!resolveArguments(generic.parameters, nodes, generic.module, nullptr, name, range, arguments) ||
+            isDeep(arguments, range, name)) {
+            return types.error;
+        }
+        return instantiate(generic, arguments, false);
+    }
+    const Type* instantiate(Template& generic, const GenericArguments& arguments, bool isIdentity) {
+        const auto [found, isNew] = generic.instances.try_emplace(keyOf(arguments), types.error);
+        if (!isNew) {
+            return found->second;
+        }
+        const Visit visit(*this, generic.module, nullptr, &arguments);
+        const auto* alias = as<AliasDecl>(generic.node);
+        return found->second = alias != nullptr ? resolveType(alias->target) : makeType(generic.node, arguments, isIdentity);
+    }
+
+    static std::string_view nameOf(const Node* node) {
+        if (const auto* structure = as<StructDecl>(node)) {
+            return structure->name.text;
+        }
+        if (const auto* enumeration = as<EnumDecl>(node)) {
+            return enumeration->name.text;
+        }
+        const auto* alias = as<AliasDecl>(node);
+        return alias != nullptr ? alias->name.text : as<InterfaceDecl>(node)->name.text;
+    }
+    static std::string parameterNames(List<GenericParameter> parameters) {
+        std::string text;
+        for (const GenericParameter& parameter : parameters) {
+            text += (text.empty() ? "" : ", ") + std::string(parameter.name.text);
+        }
+        return text;
+    }
+
+    /// Resolves written arguments. They are code of the current module, and the
+    /// parameters belong to `owner`, or to a declaration in `home`.
+    bool resolveArguments(List<GenericParameter> parameters, List<Node*> nodes, Module* home, TypeInfo* owner,
+                          std::string_view name, SourceRange range, GenericArguments& arguments) {
+        if (nodes.size() != parameters.size()) {
+            error(range, "'{}' takes {} type argument{}, and {} are given", name, parameters.size(),
+                  parameters.size() == 1 ? "" : "s", nodes.size());
+            return false;
+        }
+        for (size_t i = 0; i < parameters.size(); ++i) {
+            if (!resolveArgument(parameters[i], nodes[i], home, owner, arguments)) {
+                return false;
+            }
+        }
+        return checkBounds(parameters, arguments, home, owner, range);
+    }
+
+    bool resolveArgument(const GenericParameter& parameter, const Node* node, Module* home, TypeInfo* owner,
+                         GenericArguments& arguments) {
+        GenericArgument argument{.name = parameter.name.text};
+        if (parameter.type == nullptr) {
+            argument.type = resolveValueType(node, "a type argument is");
+            if (argument.type->isError()) {
+                return false;
+            }
+        } else {
+            const Type* type = valueParameterType(parameter, home, owner, arguments);
+            if (type->isError()) {
+                return false;
+            }
+            const Node* value = node;
+            if (const auto* named = as<NamedType>(node)) {
+                value = asExpression(*named); // Written like a type, but this is the name of a value.
+            }
+            argument.value = checkConstant(value, type, "a generic argument");
+            if (argument.value->kind == ExprKind::Error) {
+                return false;
+            }
+            argument.isAbstract = argument.value->kind == ExprKind::Unknown;
+        }
+        arguments.push_back(argument);
+        return true;
+    }
+
+    const Type* valueParameterType(const GenericParameter& parameter, Module* home, TypeInfo* owner,
+                                   const GenericArguments& arguments) {
+        const Visit visit(*this, home, owner, &arguments);
+        const Type* type = resolveValueType(parameter.type, "a generic parameter is");
+        if (type->isError() || type->is(TypeKind::Integer) || type->is(TypeKind::Bool) ||
+            type->is(TypeKind::Character)) {
+            return type;
+        }
+        error(rangeOf(parameter.type), "a generic parameter can be an integer, a bool or a character, not {}",
+              quoted(type));
+        return types.error;
+    }
+
+    const Node* asExpression(const NamedType& named) {
+        const Node* result = nullptr;
+        for (const Name& name : named.path) {
+            if (result == nullptr) {
+                auto* first = program.arena.create<NameExpr>();
+                first->name = name;
+                first->firstToken = name.token;
+                first->endToken = name.token + 1;
+                result = first;
+            } else {
+                auto* member = program.arena.create<MemberExpr>();
+                member->base = const_cast<Node*>(result);
+                member->name = name;
+                member->firstToken = named.firstToken;
+                member->endToken = name.token + 1;
+                result = member;
+            }
+        }
+        return result;
+    }
+
+    /// Whether every type has the interfaces that its parameter asks for.
+    bool checkBounds(List<GenericParameter> parameters, const GenericArguments& arguments, Module* home,
+                     TypeInfo* owner, SourceRange range) {
+        for (size_t i = 0; i < parameters.size(); ++i) {
+            for (const Node* bound : parameters[i].bounds) {
+                const Type* interface = nullptr;
+                {
+                    const Visit visit(*this, home, owner, &arguments);
+                    interface = resolveBound(bound);
+                }
+                if (interface != nullptr && !implements(arguments[i].type, *interface->info)) {
+                    errorWithHint(range, std::format("'{}' must be a type with '{}', and '{}' does not have it",
+                                                     parameters[i].name.text, interface->name, toString(arguments[i].type)),
+                                  arguments[i].type->is(TypeKind::Parameter)
+                                      ? std::format("write '{} : {}'", arguments[i].type->name, interface->name)
+                                      : "");
+                    return false;
+                }
+            }
+        }
+        return true;
+    }
+
+    /// An interface after ':'. Null after an error.
+    const Type* resolveBound(const Node* node) {
+        const Type* type = resolveType(node);
+        if (type->is(TypeKind::Interface)) {
+            return type;
+        }
+        if (!type->isError()) {
+            error(rangeOf(node), "{} is not an interface", quoted(type));
+        }
+        return nullptr;
+    }
+
+    /// Arguments that stand for any others.
+    GenericArguments abstractArguments(List<GenericParameter> parameters, TypeInfo* owner) {
+        GenericArguments arguments;
+        for (const GenericParameter& parameter : parameters) {
+            std::string_view name = parameter.name.text;
+            if (types.find(name) != nullptr || isBuiltinFunction(name) || name == "Self" || name == "_") {
+                error(rangeOf(parameter.name), "'{}' is a built-in name", name);
+                name = {}; // The name keeps its other meaning.
+            } else if (symbols().contains(name)) {
+                error(rangeOf(parameter.name), "'{}' is already the name of something in this module", name);
+            } else if (std::ranges::contains(arguments, name, &GenericArgument::name) ||
+                       (owner != nullptr && std::ranges::contains(owner->arguments, name, &GenericArgument::name))) {
+                error(rangeOf(parameter.name), "there are two generic parameters named '{}'", name);
+            }
+            GenericArgument argument{.name = name, .isAbstract = true};
+            if (parameter.type == nullptr) {
+                ParameterInfo& info = program.parameters.emplace_back();
+                info.name = name;
+                info.module = module;
+                info.declaration = &parameter;
+                info.isAbstract = true;
+                info.type = argument.type = types.parameter(name, &info);
+            } else {
+                const Type* type = valueParameterType(parameter, module, owner, arguments);
+                argument.value = make(ExprKind::Unknown, type, rangeOf(parameter.name));
+                argument.value->index = ++unknownValues;
+            }
+            arguments.push_back(argument);
+        }
+        return arguments;
+    }
+
+    /// Checks a generic type once with parameters that stand for themselves.
+    void makeIdentity(Template& generic) {
+        if (std::exchange(generic.hasIdentity, true)) {
+            return;
+        }
+        const Visit visit(*this, generic.module, nullptr);
+        const GenericArguments arguments = abstractArguments(generic.parameters, nullptr);
+        giveScope(arguments, nullptr);
+        instantiate(generic, arguments, true);
+    }
+
+    /// The bounds of one parameter may name the others.
+    void giveScope(const GenericArguments& arguments, const TypeInfo* owner) {
+        GenericArguments& scope = program.scopes.emplace_back(arguments);
+        if (owner != nullptr) {
+            scope.insert(scope.end(), owner->arguments.begin(), owner->arguments.end());
+        }
+        for (const GenericArgument& argument : arguments) {
+            if (argument.type != nullptr) {
+                static_cast<ParameterInfo&>(*argument.type->info).scope = &scope;
+            }
+        }
+    }
+
+    void makeIdentity(Function& generic) {
+        const TypeInfo* owner = generic.owner;
+        const bool isOther = owner != nullptr && !owner->arguments.empty() && !owner->isIdentity;
+        if (!generic.isTemplate || generic.isRequirement || isOther || !withIdentity.insert(&generic).second) {
+            return;
+        }
+        const Visit visit(*this, generic.module, generic.owner);
+        const GenericArguments arguments = abstractArguments(generic.declaration->generics, generic.owner);
+        giveScope(arguments, generic.owner);
+        instantiate(generic, arguments)->isIdentity = true;
+    }
+
+    Function* instantiate(Function& generic, const GenericArguments& arguments) {
+        Function*& made = functionInstances[&generic][keyOf(arguments)];
+        if (made == nullptr) {
+            const Visit visit(*this, generic.module, generic.owner);
+            made = declareFunction(*generic.declaration, generic.owner, false);
+            made->isExtern = false;
+            made->isExported = generic.isExtern || generic.isExported;
+            made->isTemplate = false;
+            made->isAbstract |= std::ranges::any_of(arguments, isAbstractArgument);
+            made->arguments = arguments;
+            made->linkName += argumentList(arguments);
+        }
+        return made;
+    }
+
+    /// The function for written arguments, or null after an error.
+    Function* withArguments(Function& function, List<Node*> nodes, SourceRange range) {
+        if (nodes.empty() && !function.isTemplate) {
+            return &function;
+        }
+        const List<GenericParameter> parameters = function.isTemplate ? function.declaration->generics
+                                                                       : List<GenericParameter>();
+        if (nodes.empty()) {
+            errorWithHint(range, std::format("'{}' needs type arguments here", function.name),
+                          std::format("write them, as in '{}<{}>'", function.name, parameterNames(parameters)));
+            return nullptr;
+        }
+        if (parameters.empty()) {
+            error(range, "'{}' takes no type arguments", function.name);
+            return nullptr;
+        }
+        GenericArguments arguments;
+        if (!resolveArguments(parameters, nodes, function.module, function.owner, function.name, range, arguments) ||
+            isDeep(arguments, range, function.name)) {
+            return nullptr;
+        }
+        return instantiate(function, arguments);
+    }
+
+    /// The generic function that is called by name, or null.
+    Function* templateOf(const Node* callee) {
+        Function* function = nullptr;
+        if (const auto* name = as<NameExpr>(callee)) {
+            const auto found = symbols().find(name->name.text);
+            if (found != symbols().end() && findLocal(name->name.text) == nullptr) {
+                function = found->second.function;
+            }
+        } else if (const auto* member = as<MemberExpr>(callee)) {
+            if (const Outside outside = asOutside(callee); outside.isOutside) {
+                function = outside.symbol != nullptr ? outside.symbol->function : nullptr;
+            } else if (const Type* type = asTypeName(member->base); type != nullptr) {
+                if (const TypeInfo* info = infoOf(type)) {
+                    const auto found = info->methods.find(member->name.text);
+                    function = found != info->methods.end() ? found->second : nullptr;
+                }
+            }
+        }
+        return function != nullptr && function->isTemplate ? function : nullptr;
+    }
+
+    /// Works out the arguments of a generic function from a call. `ready` gets
+    /// the values of the arguments that were checked for that. Returns null
+    /// after an error.
+    Function* inferArguments(Function& generic, const CallExpr& node, List<Node*> written, const Expr* self,
+                             const Type* wanted, std::vector<Expr*>& ready) {
+        const SourceRange range = rangeOf(&node);
+        const FunctionDecl& declaration = *generic.declaration;
+        const List<GenericParameter> parameters = declaration.generics;
+        if (written.size() > parameters.size()) {
+            withArguments(generic, written, range); // Reports it.
+            return nullptr;
+        }
+        GenericArguments arguments;
+        for (size_t i = 0; i < written.size(); ++i) {
+            if (!resolveArgument(parameters[i], written[i], generic.module, generic.owner, arguments)) {
+                return nullptr;
+            }
+        }
+        for (size_t i = written.size(); i < parameters.size(); ++i) {
+            arguments.push_back({.name = parameters[i].name.text});
+        }
+        const auto isKnown = [&] {
+            return std::ranges::none_of(arguments, [](const GenericArgument& argument) {
+                return argument.type == nullptr && argument.value == nullptr;
+            });
+        };
+        const size_t skipped = self != nullptr ? 1 : 0;
+        ready.assign(node.arguments.size(), nullptr);
+        if (!isKnown()) {
+            const auto patternOf = [&](size_t i) -> const Node* {
+                return i + skipped < declaration.parameters.size() ? declaration.parameters[i + skipped].type : nullptr;
+            };
+            const auto learn = [&](const Node* pattern, const Type* actual) {
+                const Visit visit(*this, generic.module, generic.owner);
+                unify(pattern, actual, arguments);
+            };
+            for (size_t i = 0; i < ready.size(); ++i) {
+                if (!needsType(node.arguments[i])) {
+                    ready[i] = checkValue(node.arguments[i], nullptr);
+                    if (ready[i]->kind == ExprKind::Error) {
+                        return nullptr;
+                    }
+                    if (!ready[i]->isUntyped && ready[i]->kind != ExprKind::Null && patternOf(i) != nullptr) {
+                        learn(patternOf(i), ready[i]->type);
+                    }
+                }
+            }
+            learnFromBounds(generic, arguments);
+            if (wanted != nullptr && !wanted->isError()) {
+                const auto* named = as<NamedType>(declaration.result);
+                const bool isWhole = named != nullptr && named->path.size() == 1 && named->arguments.empty();
+                const Type* target = wanted;
+                while (isWhole && (target->is(TypeKind::Optional) || target->is(TypeKind::Result))) {
+                    target = target->element;
+                }
+                const GenericArguments before = arguments;
+                learn(declaration.result, target);
+                // The wanted type is a guess, which literals can prove wrong.
+                for (size_t i = 0; i < ready.size(); ++i) {
+                    const auto* pattern = as<NamedType>(patternOf(i));
+                    if (ready[i] == nullptr || !ready[i]->isUntyped || pattern == nullptr || pattern->path.size() != 1) {
+                        continue;
+                    }
+                    const auto found = std::ranges::find(arguments, pattern->path[0].text, &GenericArgument::name);
+                    if (found != arguments.end() && found->type != nullptr &&
+                        tryCoerce(program.arena.create<Expr>(*ready[i]), found->type) == nullptr) {
+                        arguments = before;
+                    }
+                }
+            }
+            for (size_t i = 0; i < ready.size(); ++i) {
+                if (ready[i] != nullptr && ready[i]->isUntyped && patternOf(i) != nullptr) {
+                    const Expr* settled = settle(program.arena.create<Expr>(*ready[i]));
+                    if (settled->kind != ExprKind::Error) {
+                        learn(patternOf(i), settled->type);
+                    }
+                }
+            }
+        }
+        for (size_t i = 0; i < arguments.size(); ++i) {
+            if (arguments[i].type == nullptr && arguments[i].value == nullptr) {
+                errorWithHint(range, std::format("cannot tell what '{}' of '{}' is", arguments[i].name, generic.name),
+                              std::format("write it, as in '{}<{}>(...)'", generic.name, parameterNames(parameters)));
+                return nullptr;
+            }
+        }
+        if (!checkBounds(parameters, arguments, generic.module, generic.owner, range) ||
+            isDeep(arguments, range, generic.name)) {
+            return nullptr;
+        }
+        return instantiate(generic, arguments);
+    }
+
+    /// A type that has `Maker<int32>` tells what `R` is in `M : Maker<R>`.
+    void learnFromBounds(const Function& generic, GenericArguments& arguments) {
+        const List<GenericParameter> parameters = generic.declaration->generics;
+        const Visit visit(*this, generic.module, generic.owner);
+        for (size_t i = 0; i < parameters.size(); ++i) {
+            const Type* type = arguments[i].type;
+            TypeInfo* info = type == nullptr                ? nullptr
+                             : type->is(TypeKind::Struct) ? static_cast<TypeInfo*>(type->structure)
+                             : type->is(TypeKind::Enum)   ? type->enumeration
+                                                          : type->info;
+            if (info == nullptr) {
+                continue;
+            }
+            resolveBases(*info);
+            for (const Node* bound : parameters[i].bounds) {
+                for (const TypeInfo* interface : info->interfaces) {
+                    unify(bound, interface->type, arguments);
+                }
+            }
+        }
+    }
+
+    /// Fills in arguments so that the type written as `pattern` becomes
+    /// `actual`. What does not fit is reported later, when the call is checked.
+    void unify(const Node* pattern, const Type* actual, GenericArguments& arguments) {
+        if (pattern == nullptr || actual->isError()) {
+            return;
+        }
+        if (const auto* named = as<NamedType>(pattern)) {
+            if (named->path.size() == 1 && named->arguments.empty()) {
+                const auto found = std::ranges::find(arguments, named->path[0].text, &GenericArgument::name);
+                const bool isValue = actual->is(TypeKind::Void) || actual->is(TypeKind::Never);
+                if (found != arguments.end() && found->type == nullptr && found->value == nullptr && !isValue) {
+                    found->type = actual;
+                }
+                return;
+            }
+            const TypeInfo* info = actual->is(TypeKind::Struct) ? static_cast<const TypeInfo*>(actual->structure)
+                                   : actual->is(TypeKind::Enum) ? actual->enumeration
+                                                                : actual->info;
+            const Template* generic = findTemplate(*named);
+            if (generic == nullptr || info == nullptr || info->origin != generic->node ||
+                info->arguments.size() != named->arguments.size()) {
+                return;
+            }
+            for (size_t i = 0; i < named->arguments.size(); ++i) {
+                const GenericArgument& known = info->arguments[i];
+                if (known.type != nullptr) {
+                    unify(named->arguments[i], known.type, arguments);
+                } else {
+                    unifyValue(named->arguments[i], known, arguments);
+                }
+            }
+            return;
+        }
+        if (const auto* pointer = as<PointerType>(pattern)) {
+            if (actual->is(TypeKind::Pointer) || actual->is(TypeKind::InterfacePointer)) {
+                unify(pointer->target, actual->element, arguments);
+            }
+        } else if (const auto* slice = as<SliceType>(pattern)) {
+            if (actual->is(TypeKind::Slice)) {
+                unify(slice->element, actual->element, arguments);
+            }
+        } else if (const auto* array = as<ArrayType>(pattern)) {
+            if (actual->is(TypeKind::Array)) {
+                unify(array->element, actual->element, arguments);
+                Expr* length = lengthOf(actual, {});
+                unifyValue(array->length, {.name = {}, .value = length, .isAbstract = length->kind == ExprKind::Unknown}, arguments);
+            }
+        } else if (const auto* optional = as<OptionalType>(pattern)) {
+            unify(optional->value, actual->is(TypeKind::Optional) ? actual->element : actual, arguments);
+        } else if (const auto* result = as<ResultType>(pattern)) {
+            const bool isResult = actual->is(TypeKind::Result);
+            unify(result->value, isResult ? actual->element : actual, arguments);
+            if (isResult) {
+                unify(result->error, actual->failure, arguments);
+            }
+        } else if (const auto* function = as<FunctionType>(pattern)) {
+            if (actual->is(TypeKind::Function) && actual->parameters.size() == function->parameters.size()) {
+                unify(function->result, actual->element, arguments);
+                for (size_t i = 0; i < function->parameters.size(); ++i) {
+                    unify(function->parameters[i], actual->parameters[i], arguments);
+                }
+            }
+        }
+    }
+
+    static void unifyValue(const Node* pattern, const GenericArgument& known, GenericArguments& arguments) {
+        std::string_view name;
+        if (const auto* named = as<NamedType>(pattern); named != nullptr && named->path.size() == 1) {
+            name = named->path[0].text;
+        } else if (const auto* expression = as<NameExpr>(pattern)) {
+            name = expression->name.text;
+        }
+        const auto found = std::ranges::find(arguments, name, &GenericArgument::name);
+        if (!name.empty() && found != arguments.end() && found->type == nullptr && found->value == nullptr) {
+            found->value = known.value;
+            found->isAbstract = known.isAbstract;
+        }
+    }
+
+    /// The generic type that a name in the current module stands for, or null.
+    const Template* findTemplate(const NamedType& named) {
+        Module* where = module;
+        for (size_t i = 0; i < named.path.size(); ++i) {
+            Symbols& names = symbolsOf[where];
+            const auto found = names.find(named.path[i].text);
+            if (found == names.end()) {
+                return nullptr;
+            }
+            if (i + 1 == named.path.size()) {
+                return found->second.generic;
+            }
+            const auto next = where->imports.find(found->second.import);
+            if (next == where->imports.end() || next->second == nullptr) {
+                return nullptr;
+            }
+            where = next->second;
+        }
+        return nullptr;
+    }
+
+    // ------------------------------------------------------------ interfaces
+
+    /// Finds out which interfaces a type declares, without looking at the rest
+    /// of it.
+    void resolveBases(TypeInfo& info) {
+        if (info.bases != State::New) {
+            return;
+        }
+        info.bases = State::Busy;
+        List<Node*> nodes;
+        const Visit visit(*this, info.module, &info);
+        if (const auto* structure = as<StructDecl>(info.origin)) {
+            nodes = structure->bases;
+        } else if (const auto* enumeration = as<EnumDecl>(info.origin)) {
+            nodes = enumeration->bases;
+        } else if (const auto* interface = as<InterfaceDecl>(info.origin)) {
+            nodes = interface->bases;
+        }
+        const GenericArguments* outer = nullptr;
+        if (info.type->is(TypeKind::Parameter)) {
+            nodes = static_cast<ParameterInfo&>(info).declaration->bounds;
+            outer = std::exchange(currentArguments, static_cast<ParameterInfo&>(info).scope);
+        }
+        for (const Node* node : nodes) {
+            const Type* type = resolveType(node);
+            if (type->isError()) {
+                continue;
+            }
+            if (!type->is(TypeKind::Interface)) {
+                if (as<EnumDecl>(info.origin) == nullptr) { // resolveEnum() reports those.
+                    error(rangeOf(node), "{} is not an interface", quoted(type));
+                }
+                continue;
+            }
+            resolveBases(*type->info);
+            if (type->info->bases == State::Busy) {
+                error(rangeOf(node), "the interface '{}' includes itself", type->name);
+                continue;
+            }
+            for (TypeInfo* inherited : type->info->interfaces) {
+                if (!std::ranges::contains(info.interfaces, inherited)) {
+                    info.interfaces.push_back(inherited);
+                }
+            }
+            if (!std::ranges::contains(info.interfaces, type->info)) {
+                info.interfaces.push_back(type->info);
+            }
+        }
+        if (info.type->is(TypeKind::Parameter)) {
+            currentArguments = outer;
+        }
+        info.bases = State::Done;
+    }
+
+    bool isCore(const TypeInfo& interface, std::string_view name) const {
+        return interface.module == &set.core && interface.name == name;
+    }
+    bool hasInterface(TypeInfo& info, std::string_view name) {
+        resolveBases(info);
+        return std::ranges::any_of(info.interfaces, [&](const TypeInfo* one) { return isCore(*one, name); });
+    }
+
+    static bool isOrdered(const Type* type) { return type->isNumber() || type->is(TypeKind::Character); }
+
+    bool implements(const Type* type, const TypeInfo& interface) {
+        if (type->isError()) {
+            return true;
+        }
+        if (isCore(interface, "Copyable")) {
+            return isCopyable(type);
+        }
+        if (isCore(interface, "Equatable")) {
+            return isComparable(type);
+        }
+        if (isCore(interface, "Ordered") && isOrdered(type)) {
+            return true;
+        }
+        TypeInfo* info = type->is(TypeKind::Struct) ? static_cast<TypeInfo*>(type->structure)
+                         : type->is(TypeKind::Enum) ? type->enumeration
+                                                    : type->info;
+        if (info == nullptr || type->is(TypeKind::Interface)) {
+            return false;
+        }
+        resolveBases(*info);
+        return std::ranges::contains(info->interfaces, &interface);
+    }
+
+    /// Whether a value may exist twice. That is not known of a parameter that
+    /// does not say so.
+    bool isCopyable(const Type* type) {
+        std::set<const Type*> visited;
+        return isCopyable(type, visited);
+    }
+    bool isCopyable(const Type* type, std::set<const Type*>& visited) {
+        const auto areCopyable = [&](const auto& all) {
+            return std::ranges::all_of(all, [&](const Type* one) { return isCopyable(one, visited); });
+        };
+        switch (type->kind) {
+        case TypeKind::Parameter: return hasInterface(*type->info, "Copyable");
+        case TypeKind::Array:
+        case TypeKind::Optional: return isCopyable(type->element, visited);
+        case TypeKind::Result: return isCopyable(type->element, visited) && isCopyable(type->failure, visited);
+        case TypeKind::Struct:
+            if (!type->structure->isAbstract || !visited.insert(type).second) {
+                return true;
+            }
+            resolveStruct(*type->structure);
+            return std::ranges::all_of(type->structure->fields,
+                                       [&](const Field& field) { return isCopyable(field.type, visited); });
+        case TypeKind::Enum:
+            if (!type->enumeration->isAbstract || !visited.insert(type).second) {
+                return true;
+            }
+            resolveEnum(*type->enumeration);
+            return std::ranges::all_of(type->enumeration->variants,
+                                       [&](const Variant& variant) { return areCopyable(variant.payload); });
+        default: return true;
+        }
+    }
+
+    void checkCopyable(const Type* type, SourceRange range) {
+        if (isAbstract(type) && !isCopyable(type)) {
+            errorWithHint(range, std::format("{} may be a type that cannot be copied", quoted(type)),
+                          "ask for it with ': Copyable' after the generic parameter, or use a pointer");
+        }
+    }
+    void checkCopy(const Expr* value) {
+        if (isPlace(value) || (value->kind == ExprKind::Convert && value->conversion == Conversion::Unwrap)) {
+            checkCopyable(value->type, value->range);
+        }
+    }
+
+    /// The methods that an interface asks of `owner`, so with `Self` as that type.
+    std::vector<Function*> requirementsOf(InterfaceInfo& interface, TypeInfo& owner) {
+        std::vector<Function*> result;
+        const Visit visit(*this, interface.module, &owner);
+        for (const Node* member : interface.declaration->members) {
+            const auto* declaration = as<FunctionDecl>(member);
+            if (declaration == nullptr || !declaration->name) {
+                continue;
+            }
+            Function* function = declareFunction(*declaration, &owner, false);
+            function->isRequirement = true;
+            function->isPublic = true;
+            function->isAbstract = true;
+            function->arguments = interface.arguments;
+            result.push_back(function);
+        }
+        return result;
+    }
+
+    void resolveInterface(InterfaceInfo& info) {
+        if (info.state != State::New) {
+            return;
+        }
+        info.state = State::Busy;
+        resolveBases(info);
+        const Visit visit(*this, info.module, &info);
+        for (TypeInfo* base : info.interfaces) {
+            addRequirements(static_cast<InterfaceInfo&>(*base), info, &info.slots);
+        }
+        addRequirements(info, info, &info.slots);
+        for (const Function* function : info.slots) {
+            if (!function->declaration->generics.empty()) {
+                error(rangeOf(function->declaration->name), "a method of an interface cannot be generic");
+            }
+        }
+        info.state = State::Done;
+    }
+
+    void resolveParameter(ParameterInfo& info) {
+        if (info.state != State::New) {
+            return;
+        }
+        info.state = State::Busy;
+        resolveBases(info);
+        for (TypeInfo* base : info.interfaces) {
+            addRequirements(static_cast<InterfaceInfo&>(*base), info, nullptr);
+        }
+        info.state = State::Done;
+    }
+
+    void addRequirements(InterfaceInfo& interface, TypeInfo& owner, std::vector<Function*>* slots) {
+        for (Function* function : requirementsOf(interface, owner)) {
+            if (!owner.methods.emplace(function->name, function).second && slots != nullptr) {
+                const Visit visit(*this, interface.module, &interface);
+                error(rangeOf(function->declaration->name), "'{}' already has a method '{}'", owner.name,
+                      function->name);
+            }
+            if (slots != nullptr) {
+                slots->push_back(function);
+            }
+        }
+    }
+
+    /// Reports the methods that a type lacks for the interfaces it declares.
+    void checkConformance(TypeInfo& info) {
+        const bool isOther = !info.arguments.empty() && !info.isIdentity;
+        if (info.conformance != State::New || info.origin == nullptr || isOther) {
+            return;
+        }
+        info.conformance = State::Busy;
+        resolveBases(info);
+        const Visit visit(*this, info.module, &info);
+        const Name& name = as<StructDecl>(info.origin) != nullptr ? as<StructDecl>(info.origin)->name
+                                                                  : as<EnumDecl>(info.origin)->name;
+        for (TypeInfo* interface : info.interfaces) {
+            for (Function* wanted : requirementsOf(static_cast<InterfaceInfo&>(*interface), info)) {
+                resolveSignature(*wanted);
+                const auto found = info.methods.find(wanted->name);
+                if (found == info.methods.end()) {
+                    errorWithHint(rangeOf(name), std::format("'{}' lacks the method '{}' of '{}'", info.name,
+                                                             wanted->name, interface->name),
+                                  describe(*wanted));
+                    continue;
+                }
+                Function& method = *found->second;
+                resolveSignature(method);
+                const SourceRange place = rangeOf(method.declaration->name);
+                if (method.isTemplate) {
+                    error(place, "'{}' of '{}' is not generic", method.name, interface->name);
+                } else if (method.infersErrors) {
+                    errorWithHint(place, std::format("'{}' must name its error type, because '{}' asks for it",
+                                                     method.name, interface->name), describe(*wanted));
+                } else if (method.type != nullptr && wanted->type != nullptr && !method.type->isError() &&
+                           !wanted->type->isError() &&
+                           (method.type != wanted->type || method.isUnsafe != wanted->isUnsafe ||
+                            hasSelf(method) != hasSelf(*wanted))) {
+                    errorWithHint(place, std::format("'{}' differs from what '{}' asks for", method.name, interface->name),
+                                  describe(*wanted));
+                }
+            }
+        }
+        info.conformance = State::Done;
+    }
+
+    static bool hasSelf(const Function& function) {
+        const List<Parameter> parameters = function.declaration->parameters;
+        return !parameters.empty() && parameters[0].kind != Parameter::Kind::Normal;
+    }
+
+    /// The signature that a method must have, for a hint.
+    static std::string describe(const Function& function) {
+        if (function.type == nullptr || function.type->isError()) {
+            return {};
+        }
+        std::string text = std::format("it must be '{}{} {}(", function.isUnsafe ? "unsafe " : "",
+                                       toString(function.result), function.name);
+        for (size_t i = 0; i < function.parameters.size(); ++i) {
+            const Parameter::Kind kind = function.declaration->parameters[i].kind;
+            text += i == 0 ? "" : ", ";
+            text += kind == Parameter::Kind::Self                 ? "self"
+                    : kind == Parameter::Kind::SelfPointer        ? "*self"
+                    : kind == Parameter::Kind::SelfMutablePointer ? "*var self"
+                                                                  : std::format("{} {}", toString(function.parameters[i]->type),
+                                                                                function.parameters[i]->name);
+        }
+        return text + ")'";
+    }
+
+    /// Why a method cannot be called when only the interface is known, or an
+    /// empty text.
+    static std::string_view whyStatic(const Function& function) {
+        const FunctionDecl& declaration = *function.declaration;
+        if (!hasSelf(function) || declaration.parameters[0].kind == Parameter::Kind::Self) {
+            return "it does not take the value by pointer";
+        }
+        bool usesSelf = mentionsSelf(declaration.result);
+        for (const Parameter& parameter : declaration.parameters) {
+            usesSelf |= mentionsSelf(parameter.type);
+        }
+        return usesSelf ? "its signature has 'Self', and the type is not known here" : "";
+    }
+    static bool mentionsSelf(const Node* node) {
+        if (node == nullptr) {
+            return false;
+        }
+        const auto anyOf = [](List<Node*> nodes) { return std::ranges::any_of(nodes, mentionsSelf); };
+        switch (node->kind) {
+        case NodeKind::NamedType:
+            return as<NamedType>(node)->path[0].text == "Self" || anyOf(as<NamedType>(node)->arguments);
+        case NodeKind::PointerType: return mentionsSelf(as<PointerType>(node)->target);
+        case NodeKind::SliceType: return mentionsSelf(as<SliceType>(node)->element);
+        case NodeKind::ArrayType: return mentionsSelf(as<ArrayType>(node)->element);
+        case NodeKind::OptionalType: return mentionsSelf(as<OptionalType>(node)->value);
+        case NodeKind::ResultType:
+            return mentionsSelf(as<ResultType>(node)->value) || mentionsSelf(as<ResultType>(node)->error);
+        case NodeKind::FunctionType:
+            return mentionsSelf(as<FunctionType>(node)->result) || anyOf(as<FunctionType>(node)->parameters);
+        default: return false;
+        }
+    }
+
+    const MethodTable* tableOf(const Type* type, const Type* interface) {
+        TypeInfo* info = infoOf(type);
+        auto& wanted = static_cast<InterfaceInfo&>(*interface->info);
+        resolveInterface(wanted);
+        MethodTable*& table = methodTables[{info, &wanted}];
+        if (table == nullptr) {
+            table = &program.tables.emplace_back();
+            table->name = std::format("{}.{} as {}", info->module->name, info->name, wanted.name);
+            for (const Function* slot : wanted.slots) {
+                const auto found = info->methods.find(slot->name);
+                const bool isCallable = found != info->methods.end() && whyStatic(*slot).empty();
+                table->methods.push_back(isCallable ? found->second : nullptr);
+            }
+        }
+        return table;
+    }
+
+    /// `pointer.method(...)` where only the interface of the value is known.
+    Expr* checkMethodCall(const CallExpr& node, const MemberExpr& member, Expr* base, Function& method) {
+        const SourceRange range = rangeOf(&node);
+        const auto& interface = static_cast<const InterfaceInfo&>(*method.owner);
+        if (base->type->is(TypeKind::Pointer)) {
+            base = make(ExprKind::Dereference, base->type->element, base->range, base);
+        }
+        resolveSignature(method);
+        if (method.type == nullptr || method.type->isError()) {
+            return errorExpr(range);
+        }
+        if (const std::string_view reason = whyStatic(method); !reason.empty()) {
+            errorWithHint(rangeOf(member.name), std::format("'{}' cannot be called through '{}': {}", method.name,
+                                                            interface.name, reason),
+                          std::format("use a generic function with a parameter 'T : {}'", interface.name));
+            return errorExpr(range);
+        }
+        if (!member.arguments.empty()) {
+            error(rangeOf(&member), "'{}' takes no type arguments", method.name);
+            return errorExpr(range);
+        }
+        if (method.declaration->parameters[0].kind == Parameter::Kind::SelfMutablePointer && !base->type->isMutable) {
+            error(base->range, "'{}' changes the value, and this pointer is read-only", method.name);
+            return errorExpr(range);
+        }
+        if (method.isUnsafe && !body.inUnsafe) {
+            errorWithHint(range, std::format("calling '{}' is unsafe", method.name), "write 'unsafe' before the call");
+        }
+        // The value itself goes in front, as a pointer whose type is lost.
+        std::vector<const Type*> parameters(method.type->parameters.begin(), method.type->parameters.end());
+        std::vector<Expr*> arguments;
+        if (!checkArguments(node, method.type, &method, base, arguments)) {
+            return errorExpr(range);
+        }
+        parameters[0] = types.pointer(types.voidType, true);
+        Expr* target = make(ExprKind::CallMethod, types.function(method.type->element, parameters), range);
+        target->index = static_cast<uint64_t>(std::ranges::find(interface.slots, &method) - interface.slots.begin());
+        Expr* call = make(ExprKind::Call, method.type->element, range, target);
+        call->items = program.arena.copy(arguments);
+        return call;
+    }
+
+    /// `a.lessThan(&b)` on a number or character, as `Ordered` has it.
+    Expr* checkLessThan(const CallExpr& node, Expr* base, const Type* type) {
+        const SourceRange range = rangeOf(&node);
+        if (node.arguments.size() != 1) {
+            error(range, "'lessThan' takes one argument");
+            return errorExpr(range);
+        }
+        const Type* pointer = types.pointer(type, false);
+        Expr* other = coerce(checkValue(node.arguments[0], pointer), pointer);
+        if (other->kind == ExprKind::Error) {
+            return errorExpr(range);
+        }
+        if (base->type->is(TypeKind::Pointer)) {
+            base = make(ExprKind::Dereference, type, base->range, base);
+        }
+        return binaryOperation(BinaryOperator::Less, base, make(ExprKind::Dereference, type, other->range, other), range);
     }
 
     Function* declareFunction(const FunctionDecl& declaration, TypeInfo* owner, bool isExtern) {
@@ -362,6 +1463,8 @@ private:
         function.module = module;
         function.file = module->file.get();
         function.isPublic = declaration.modifiers.isPublic;
+        function.isTemplate = !declaration.generics.empty();
+        function.isAbstract = owner != nullptr && owner->isAbstract;
         isExtern |= declaration.externToken != 0;
         function.isExtern = isExtern && declaration.body == nullptr;
         function.isExported = isExtern && declaration.body != nullptr;
@@ -378,7 +1481,9 @@ private:
         case NodeKind::NamedType: return resolveNamed(*as<NamedType>(node));
         case NodeKind::PointerType: {
             const auto& pointer = *as<PointerType>(node);
-            return types.pointer(resolveType(pointer.target), pointer.isMutable);
+            const Type* target = resolveType(pointer.target);
+            return target->is(TypeKind::Interface) ? types.interfacePointer(target, pointer.isMutable)
+                                                   : types.pointer(target, pointer.isMutable);
         }
         case NodeKind::SliceType: {
             const auto& slice = *as<SliceType>(node);
@@ -439,6 +1544,11 @@ private:
         const Type* type = resolveType(node);
         if (type->is(TypeKind::Void) || type->is(TypeKind::Never)) {
             error(rangeOf(node), "{} a value, and {} has none", use, quoted(type));
+            return types.error;
+        }
+        if (type->is(TypeKind::Interface)) {
+            errorWithHint(rangeOf(node), std::format("{} a value, and {} is an interface", use, quoted(type)),
+                          std::format("use a pointer, as in '*{}'", type->name));
             return types.error;
         }
         if (isOpaque(type)) {
@@ -556,13 +1666,20 @@ private:
         return {true, findIn(*path.module, member->name), path.module};
     }
 
-    const Type* typeOf(Symbol& symbol, const Name& name, Module* where) {
+    const Type* typeOf(Symbol& symbol, const Name& name, Module* where, List<Node*> arguments = {}) {
         {
             const Visit visit(*this, where, nullptr);
             resolveAlias(name.text, symbol);
         }
         if (!symbol.problem.empty()) {
             error(rangeOf(name), "'{}' cannot be used: {}", name.text, symbol.problem);
+            return types.error;
+        }
+        if (symbol.generic != nullptr) {
+            return instantiate(*symbol.generic, arguments, rangeOf(name));
+        }
+        if (!arguments.empty()) {
+            error(rangeOf(name), "'{}' takes no type arguments", name.text);
             return types.error;
         }
         if (symbol.type == nullptr) {
@@ -574,10 +1691,6 @@ private:
 
     /// `module.Type`
     const Type* resolvePath(const NamedType& named) {
-        if (!named.arguments.empty()) {
-            unsupported(&named, "generic types are");
-            return types.error;
-        }
         Module* where = module;
         for (size_t i = 0; i + 1 < named.path.size(); ++i) {
             const Name& name = named.path[i];
@@ -607,11 +1720,14 @@ private:
             return types.error;
         }
         Symbol* symbol = findIn(*where, name);
-        return symbol != nullptr ? typeOf(*symbol, name, where) : types.error;
+        return symbol != nullptr ? typeOf(*symbol, name, where, named.arguments) : types.error;
     }
 
     /// Reports the use of a private field or method outside of its module.
     void checkAccess(bool isPublic, const TypeInfo& info, const Name& name) {
+        if (info.type->is(TypeKind::Interface) || info.type->is(TypeKind::Parameter)) {
+            return; // An interface is a promise, so all of it is public.
+        }
         if (!isPublic && info.module != module && info.module != nullptr) {
             errorWithHint(rangeOf(name), std::format("'{}' is private to the module '{}'", name.text, info.module->name),
                           "write 'pub' before its declaration");
@@ -630,35 +1746,57 @@ private:
             unsupported(&named, "vectors are");
             return types.error;
         }
-        if (!named.arguments.empty()) {
-            unsupported(&named, "generic types are");
+        const bool hasArguments = !named.arguments.empty();
+        const auto takesNone = [&] {
+            error(rangeOf(&named), "'{}' takes no type arguments", name.text);
             return types.error;
-        }
+        };
         if (name.text == "Self") {
             if (currentType == nullptr) {
                 error(rangeOf(&named), "'Self' has a meaning only inside a type");
                 return types.error;
             }
-            return currentType->type;
+            return hasArguments ? takesNone() : currentType->type;
+        }
+        if (const GenericArgument* argument = findArgument(name.text)) {
+            if (argument->type == nullptr) {
+                error(rangeOf(&named), "'{}' is a value, and a type is needed here", name.text);
+                return types.error;
+            }
+            return hasArguments ? takesNone() : argument->type;
         }
         if (const Type* builtin = types.find(name.text)) {
+            if (hasArguments) {
+                return takesNone();
+            }
             if (builtin->is(TypeKind::Float) && builtin->bits == 128 && !program.hasFloat128) {
                 error(rangeOf(&named), "'float128' is not supported on this system yet");
                 return types.error;
             }
             return builtin;
         }
-        const auto found = symbols().find(name.text);
+        auto found = symbols().find(name.text);
         if (found == symbols().end()) {
+            // The names that need no import.
+            Symbols& core = symbolsOf[&set.core];
+            if (const auto common = core.find(name.text); common != core.end()) {
+                return typeOf(common->second, name, &set.core, named.arguments);
+            }
             std::string hint = suggestType(name.text);
             errorWithHint(rangeOf(&named), std::format("there is no type '{}'", name.text), hint);
             return types.error;
         }
         Symbol& symbol = found->second;
         resolveAlias(name.text, symbol);
+        if (symbol.generic != nullptr) {
+            return instantiate(*symbol.generic, named.arguments, rangeOf(&named));
+        }
         if (symbol.type == nullptr) {
             error(rangeOf(&named), "'{}' is not a type", name.text);
             return types.error;
+        }
+        if (hasArguments) {
+            return takesNone();
         }
         return symbol.type;
     }
@@ -681,15 +1819,27 @@ private:
 
     /// Keeps every size and offset inside what LLVM and the target can count.
     bool checkArraySize(const Type* type, SourceRange range) {
-        if (type->isError() || layoutOf(type).size < largestArray) {
+        if (type->isError() || isAbstract(type) || layoutOf(type).size < largestArray) {
             return true;
         }
         error(range, "this array is too large");
         return false;
     }
 
+    Expr* lengthOf(const Type* array, SourceRange range) {
+        if (array->length < unknownLength) {
+            return typedInteger(APSInt(APInt(64, array->length), true), types.usize, range);
+        }
+        Expr* length = make(ExprKind::Unknown, types.usize, range);
+        length->index = array->length - unknownLength;
+        return length;
+    }
+
     std::optional<uint64_t> arrayLength(const Node* node) {
         Expr* value = checkConstant(node, types.usize, "the length of an array");
+        if (value->kind == ExprKind::Unknown) {
+            return unknownLength + value->index;
+        }
         if (value->kind != ExprKind::Integer) {
             return std::nullopt;
         }
@@ -718,6 +1868,14 @@ private:
             resolveEnum(*type->enumeration);
             return type->enumeration;
         }
+        if (type->is(TypeKind::Parameter)) {
+            resolveParameter(static_cast<ParameterInfo&>(*type->info));
+            return type->info;
+        }
+        if (type->is(TypeKind::InterfacePointer)) {
+            resolveInterface(static_cast<InterfaceInfo&>(*type->element->info));
+            return type->element->info;
+        }
         return nullptr;
     }
 
@@ -733,8 +1891,10 @@ private:
             const Type* type = resolveType(base);
             if (type->isError()) {
                 named = types.int32; // Already reported.
+            } else if (type->is(TypeKind::Interface)) {
+                continue;
             } else if (!type->is(TypeKind::Integer) || named != nullptr) {
-                error(rangeOf(base), "an enum can have one integer type, and interfaces are not supported yet");
+                error(rangeOf(base), "an enum can have one integer type, and interfaces");
             } else {
                 named = type;
             }
@@ -848,7 +2008,7 @@ private:
         // In the order of declaration, so the same errors always give one type.
         std::ranges::sort(members, {}, [&](const Type* type) {
             return std::tuple(std::string_view(type->enumeration->module->name),
-                              type->enumeration->declaration->firstToken);
+                              type->enumeration->declaration->firstToken, type->name);
         });
         const Type*& type = errorSets[members];
         if (type != nullptr) {
@@ -962,15 +2122,12 @@ private:
     }
 
     void resolveSignature(Function& function) {
-        if (function.signature != State::New) {
+        if (function.signature != State::New || function.isTemplate) {
             return;
         }
         function.signature = State::Busy;
         const FunctionDecl& declaration = *function.declaration;
-        const Visit visit(*this, function.module, function.owner);
-        if (!declaration.generics.empty()) {
-            unsupported(&declaration, "generic functions are");
-        }
+        const Visit visit(*this, function.module, function.owner, &function.arguments);
         function.isUnsafe = declaration.isUnsafe;
         if (const auto* result = as<ResultType>(declaration.result)) {
             function.isFallible = true;
@@ -1025,6 +2182,8 @@ private:
             if (symbols().contains(local->name)) {
                 error(rangeOf(parameter.name), "'{}' is already the name of something in this module",
                       local->name);
+            } else if (findArgument(local->name) != nullptr) {
+                error(rangeOf(parameter.name), "'{}' is already the name of a generic parameter", local->name);
             }
             function.parameters.push_back(local);
             function.defaults.push_back(defaultValue);
@@ -1035,7 +2194,9 @@ private:
             function.type = types.function(function.result, parameterTypes);
         }
         if (function.isExtern || function.isExported) {
-            if (function.linkName == "main") {
+            if (!function.arguments.empty() || function.isAbstract) {
+                error(rangeOf(declaration.name), "C cannot call generic functions");
+            } else if (function.linkName == "main") {
                 error(rangeOf(declaration.name), "the name 'main' is used by the start of the program");
             } else if (function.isExported && !exported.emplace(function.linkName, &function).second) {
                 error(rangeOf(declaration.name), "another module has an extern function named '{}' as well",
@@ -1044,6 +2205,10 @@ private:
         }
         if (function.isExtern || function.isExported) {
             checkExternSignature(function);
+        } else if (function.isRequirement) {
+            if (declaration.body != nullptr) {
+                error(rangeOf(declaration.name), "a method of an interface has no body");
+            }
         } else if (declaration.body == nullptr) {
             errorWithHint(rangeOf(declaration.name), std::format("'{}' has no body", function.name),
                           "write 'extern \"C\"' before it if it is defined in C");
@@ -1138,6 +2303,10 @@ private:
 
     void checkMain() {
         const auto found = symbols().find("main");
+        if (found != symbols().end() && found->second.function != nullptr && found->second.function->isTemplate) {
+            error(found->second.range, "'main' cannot be generic");
+            return;
+        }
         if (found == symbols().end() || found->second.function == nullptr) {
             return;
         }
@@ -1164,6 +2333,7 @@ private:
         case ExprKind::Float:
         case ExprKind::Null:
         case ExprKind::String:
+        case ExprKind::Unknown:
         case ExprKind::Function: return true;
         case ExprKind::Variant:
         case ExprKind::Struct:
@@ -1175,6 +2345,13 @@ private:
                    isConstant(expr->a);
         default: return false;
         }
+    }
+
+    /// Whether a value depends on a parameter of the generic code around it.
+    static bool hasUnknown(const Expr* expr) {
+        return expr != nullptr &&
+               (expr->kind == ExprKind::Unknown || hasUnknown(expr->a) || hasUnknown(expr->b) || hasUnknown(expr->c) ||
+                std::ranges::any_of(expr->items, hasUnknown));
     }
 
     static bool isZero(const Expr* expr) {
@@ -1191,7 +2368,7 @@ private:
     }
     /// Whether a constant would take more than 16 MiB of the program.
     bool isHugeConstant(const Expr* expr) {
-        return layoutOf(expr->type).size > (1u << 24) && !isZero(expr);
+        return !isAbstract(expr->type) && layoutOf(expr->type).size > (1u << 24) && !isZero(expr);
     }
 
     /// Checks a value that must be known while compiling. `wanted` may be null.
@@ -1208,6 +2385,10 @@ private:
             errorWithHint(rangeOf(node), "this constant would make the program very large",
                           "only an array of zeros may be this long");
             return errorExpr(rangeOf(node));
+        }
+        if (!isConstant(value) && hasUnknown(value)) {
+            // Checked again when the arguments are known.
+            return make(ExprKind::Unknown, value->type, value->range);
         }
         if (!isConstant(value)) {
             errorWithHint(rangeOf(node), std::format("{} must be a constant", what),
@@ -1332,6 +2513,8 @@ private:
             error(rangeOf(name), "'{}' is already declared in this function", name.text);
         } else if (symbols().contains(name.text)) {
             error(rangeOf(name), "'{}' is already the name of something in this module", name.text);
+        } else if (findArgument(name.text) != nullptr) {
+            error(rangeOf(name), "'{}' is already the name of a generic parameter", name.text);
         } else if (types.find(name.text) != nullptr || isBuiltinFunction(name.text)) {
             error(rangeOf(name), "'{}' is a built-in name", name.text);
         }
@@ -1342,13 +2525,18 @@ private:
     // ------------------------------------------------------------ bodies
 
     void checkBody(Function& function) {
-        if (function.check != State::New || function.declaration->body == nullptr) {
+        if (function.check != State::New || function.isTemplate || function.isRequirement ||
+            function.declaration->body == nullptr) {
+            return;
+        }
+        resolveSignature(function);
+        if (function.signature != State::Done) {
             return;
         }
         function.check = State::Busy;
         // This may happen in the middle of another body.
         const Body outerBody = std::exchange(body, Body{});
-        const Visit visit(*this, function.module, function.owner);
+        const Visit visit(*this, function.module, function.owner, &function.arguments);
         const Node* const outerCalled = std::exchange(calledNode, nullptr);
         ++bodyDepth;
         body.function = &function;
@@ -1466,6 +2654,7 @@ private:
             value = coerce(value, wanted);
         } else {
             value = settle(value);
+            checkCopy(value);
             if (value->kind == ExprKind::Null) {
                 errorWithHint(value->range, "the type of 'null' is not known here",
                               "write the type, as in '?int32 name = null;'");
@@ -1706,6 +2895,7 @@ private:
         }
         stmt.value = sequence;
         if (node.item.kind == BindingKind::Value) {
+            checkCopyable(element, rangeOf(node.item.name));
             return element;
         }
         stmt.byPointer = true;
@@ -2009,7 +3199,8 @@ private:
         if (from->kind != to->kind || (to->isMutable && !from->isMutable)) {
             return false;
         }
-        return (from->is(TypeKind::Pointer) && (from->element == to->element || to->element->is(TypeKind::Void))) ||
+        return (from->is(TypeKind::InterfacePointer) && from->element == to->element) ||
+               (from->is(TypeKind::Pointer) && (from->element == to->element || to->element->is(TypeKind::Void))) ||
                (from->is(TypeKind::Slice) && from->element == to->element);
     }
 
@@ -2053,6 +3244,12 @@ private:
         if (relaxes(from, type)) {
             return convert(value, Conversion::Relax, type);
         }
+        if (from->is(TypeKind::Pointer) && type->is(TypeKind::InterfacePointer) &&
+            (from->isMutable || !type->isMutable) && implements(from->element, *type->element->info)) {
+            Expr* result = convert(value, Conversion::Implement, type);
+            result->table = isAbstract(from) || isAbstract(type) ? nullptr : tableOf(from->element, type->element);
+            return result;
+        }
         // A string literal ends with a zero byte, so C can read it.
         if (value->kind == ExprKind::String && type->is(TypeKind::Pointer) && !type->isMutable &&
             type->element == types.char8) {
@@ -2074,6 +3271,7 @@ private:
     }
 
     Expr* coerce(Expr* value, const Type* type) {
+        checkCopy(value);
         if (Expr* result = tryCoerce(value, type)) {
             return result;
         }
@@ -2093,6 +3291,11 @@ private:
             hint = type->isMutable ? "write '&var name[..]'" : "write 'name[..]'";
         } else if (toString(from) == toString(type)) {
             hint = "they have the same name, but are from different modules";
+        } else if (from->is(TypeKind::Pointer) && type->is(TypeKind::InterfacePointer)) {
+            const std::string_view name = type->element->name;
+            hint = !implements(from->element, *type->element->info)
+                       ? std::format("'{}' does not declare '{}'", toString(from->element), name)
+                       : "this pointer is read-only";
         } else if (type->is(TypeKind::Pointer) && type->element == from) {
             hint = type->isMutable ? "write '&var' before it" : "write '&' before it";
         }
@@ -2187,6 +3390,32 @@ private:
         case ExprKind::Element: return isPlace(expr->a);
         default: return false;
         }
+    }
+
+    /// The alignment that a place is sure to have.
+    uint64_t alignmentOf(const Expr* place) {
+        const uint64_t natural = isAbstract(place->type) ? 1 : layoutOf(place->type).alignment;
+        if (place->kind == ExprKind::Element) {
+            return std::min(natural, alignmentOf(place->a));
+        }
+        if (place->kind != ExprKind::Field || !place->a->type->is(TypeKind::Struct) ||
+            !place->a->type->structure->isForeign) {
+            return natural;
+        }
+        const uint64_t offset = place->a->type->structure->fields[place->index].offset;
+        const uint64_t ofOffset = offset == 0 ? natural : offset & (~offset + 1);
+        return std::min({natural, ofOffset, alignmentOf(place->a)});
+    }
+
+    /// Reports a pointer into a packed struct from C. All pointers are aligned.
+    bool requireAligned(const Expr* place) {
+        if (isAbstract(place->type) || alignmentOf(place) >= layoutOf(place->type).alignment) {
+            return true;
+        }
+        errorWithHint(place->range, std::format("a pointer to {} must be aligned, and this place in a packed struct is not",
+                                                quoted(place->type)),
+                      "copy it into a variable first");
+        return false;
     }
 
     /// Why a place cannot be changed, or an empty string if it can.
@@ -2626,7 +3855,8 @@ private:
         const Type* wanted = type->isError() ? nullptr : type;
         Expr* low = checkConstant(pattern.low, wanted, "a case");
         Expr* high = pattern.high != nullptr ? checkConstant(pattern.high, wanted, "a case") : low;
-        if (type->isError() || low->kind == ExprKind::Error || high->kind == ExprKind::Error) {
+        if (type->isError() || low->kind == ExprKind::Error || high->kind == ExprKind::Error ||
+            low->kind == ExprKind::Unknown || high->kind == ExprKind::Unknown) {
             return;
         }
         if (type == types.string) {
@@ -2681,6 +3911,9 @@ private:
             const bool byPointer = binding.kind != BindingKind::Value;
             const bool isMutable = binding.kind == BindingKind::MutablePointer;
             const Type* type = index >= 0 ? payload[i] : types.error;
+            if (!byPointer && binding.name.text != "_") {
+                checkCopyable(type, rangeOf(binding.name));
+            }
             if (byPointer && index >= 0) {
                 if (isMutable && !requireMutable(subject, "point into")) {
                     type = types.error;
@@ -2933,22 +4166,32 @@ private:
             error(range, "'{}' is built in and can only be called", name);
             return errorExpr(range);
         }
+        if (const GenericArgument* argument = findArgument(name)) {
+            if (argument->value == nullptr) {
+                error(range, "'{}' is a type, and a value is needed here", name);
+                return errorExpr(range);
+            }
+            Expr* copy = program.arena.create<Expr>(*argument->value);
+            copy->range = range;
+            return copy;
+        }
         const auto found = symbols().find(name);
         if (found == symbols().end()) {
             error(range, "there is no '{}' here", name);
             return errorExpr(range);
         }
-        if (!node.arguments.empty()) {
-            unsupported(&node, "generic functions are");
-            return errorExpr(range);
-        }
-        return symbolValue(found->second, node.name, &node);
+        return symbolValue(found->second, node.name, &node, node.arguments);
     }
 
-    Expr* symbolValue(Symbol& symbol, const Name& name, const Node* node) {
+    Expr* symbolValue(Symbol& symbol, const Name& name, const Node* node, List<Node*> arguments) {
         const SourceRange range = rangeOf(node);
         if (symbol.function != nullptr) {
-            return functionValue(*symbol.function, range, calledNode == node);
+            Function* function = withArguments(*symbol.function, arguments, range);
+            return function != nullptr ? functionValue(*function, range, calledNode == node) : errorExpr(range);
+        }
+        if (!arguments.empty() && symbol.generic == nullptr) {
+            error(range, "'{}' takes no type arguments", name.text);
+            return errorExpr(range);
         }
         if (symbol.global != nullptr) {
             return globalValue(*symbol.global, range);
@@ -3052,11 +4295,8 @@ private:
             return errorExpr(range);
         }
         if (const Outside outside = asOutside(&node); outside.isOutside) {
-            if (!node.arguments.empty()) {
-                unsupported(&node, "generic functions are");
-                return errorExpr(range);
-            }
-            return outside.symbol != nullptr ? symbolValue(*outside.symbol, node.name, &node) : errorExpr(range);
+            return outside.symbol != nullptr ? symbolValue(*outside.symbol, node.name, &node, node.arguments)
+                                             : errorExpr(range);
         }
         if (const Type* type = asTypeName(node.base)) {
             if (type->isError()) {
@@ -3066,7 +4306,9 @@ private:
                 const auto found = info->methods.find(name);
                 if (found != info->methods.end()) {
                     checkAccess(found->second->isPublic, *info, node.name);
-                    return functionValue(*found->second, range, calledNode == &node);
+                    Function* function = withArguments(*found->second, node.arguments, range);
+                    return function != nullptr ? functionValue(*function, range, calledNode == &node)
+                                               : errorExpr(range);
                 }
                 if (type->is(TypeKind::Enum)) {
                     return checkVariant(node.name, type, nullptr, range);
@@ -3081,7 +4323,7 @@ private:
             return errorExpr(range);
         }
         if (type->is(TypeKind::Array) && name == "length") {
-            return typedInteger(APSInt(APInt(64, type->length), true), types.usize, range);
+            return lengthOf(type, range);
         }
         if (type->is(TypeKind::Slice) && name == "length") {
             return make(ExprKind::Length, types.usize, range, base);
@@ -3133,12 +4375,17 @@ private:
     /// The type that a name stands for, or null if it stands for a value.
     const Type* asTypeName(const Node* node) {
         if (const Outside outside = asOutside(node); outside.symbol != nullptr) {
-            const bool isType = outside.symbol->type != nullptr || outside.symbol->alias != nullptr;
-            return isType ? typeOf(*outside.symbol, as<MemberExpr>(node)->name, outside.module) : nullptr;
+            const Symbol& symbol = *outside.symbol;
+            const bool isType = symbol.type != nullptr || symbol.alias != nullptr || symbol.generic != nullptr;
+            const auto* member = as<MemberExpr>(node);
+            return isType ? typeOf(*outside.symbol, member->name, outside.module, member->arguments) : nullptr;
         }
         const auto* name = as<NameExpr>(node);
-        if (name == nullptr || !name->arguments.empty() || findLocal(name->name.text) != nullptr) {
+        if (name == nullptr || findLocal(name->name.text) != nullptr) {
             return nullptr;
+        }
+        if (const GenericArgument* argument = findArgument(name->name.text)) {
+            return argument->type;
         }
         if (name->name.text == "Self" && currentType != nullptr) {
             return currentType->type;
@@ -3147,13 +4394,15 @@ private:
             return builtin;
         }
         const auto found = symbols().find(name->name.text);
-        if (found == symbols().end() || (found->second.type == nullptr && found->second.alias == nullptr)) {
+        if (found == symbols().end() || (found->second.type == nullptr && found->second.alias == nullptr &&
+                                         found->second.generic == nullptr)) {
             return nullptr;
         }
         NamedType* named = program.arena.create<NamedType>();
         named->firstToken = node->firstToken;
         named->endToken = node->endToken;
         named->path = program.arena.copy(std::vector<Name>{name->name});
+        named->arguments = name->arguments;
         return resolveNamed(*named);
     }
 
@@ -3210,7 +4459,7 @@ private:
                               "store it in a variable first");
                 return errorExpr(range);
             }
-            if (isMutable && !requireMutable(base, "change")) {
+            if ((isMutable && !requireMutable(base, "change")) || !requireAligned(base)) {
                 return errorExpr(range);
             }
             for (const Expr* bound : {low, high}) {
@@ -3265,6 +4514,7 @@ private:
         }
         Expr* self = nullptr;
         Expr* callee = nullptr;
+        std::vector<Expr*> ready;
         if (const auto* member = as<MemberExpr>(node.callee);
             member != nullptr && !asModule(member->base).isModule && asTypeName(member->base) == nullptr) {
             Expr* base = settle(checkValue(member->base, nullptr));
@@ -3272,20 +4522,41 @@ private:
             if (TypeInfo* info = infoOf(owner)) {
                 const auto found = info->methods.find(member->name.text);
                 if (found != info->methods.end()) {
-                    Function& method = *found->second;
-                    checkAccess(method.isPublic, *info, member->name);
-                    resolveSignature(method);
-                    if (!member->arguments.empty()) {
-                        unsupported(member, "generic functions are");
-                        return errorExpr(range);
+                    Function* method = found->second;
+                    checkAccess(method->isPublic, *info, member->name);
+                    if (owner->is(TypeKind::InterfacePointer)) {
+                        return checkMethodCall(node, *member, base, *method);
                     }
-                    self = selfArgument(method, base, member->name);
+                    self = selfArgument(*method, base, member->name);
                     if (self == nullptr) {
                         return errorExpr(range);
                     }
-                    callee = functionValue(method, rangeOf(member->name), true);
+                    if (method->isTemplate) {
+                        method = inferArguments(*method, node, member->arguments, self, wanted, ready);
+                    } else if (!member->arguments.empty()) {
+                        method = withArguments(*method, member->arguments, rangeOf(member));
+                    }
+                    if (method == nullptr) {
+                        return errorExpr(range);
+                    }
+                    resolveSignature(*method);
+                    callee = functionValue(*method, rangeOf(member->name), true);
                 }
+            } else if (member->name.text == "lessThan" && isOrdered(owner)) {
+                return checkLessThan(node, base, owner);
             }
+        } else if (Function* generic = templateOf(node.callee)) {
+            List<Node*> given;
+            if (const auto* name = as<NameExpr>(node.callee)) {
+                given = name->arguments;
+            } else {
+                given = as<MemberExpr>(node.callee)->arguments;
+            }
+            Function* function = inferArguments(*generic, node, given, nullptr, wanted, ready);
+            if (function == nullptr) {
+                return errorExpr(range);
+            }
+            callee = functionValue(*function, rangeOf(node.callee), true);
         }
         if (callee == nullptr) {
             const Node* const outer = std::exchange(calledNode, node.callee);
@@ -3310,7 +4581,7 @@ private:
                               : "write 'unsafe' before the call");
         }
         std::vector<Expr*> arguments;
-        if (!checkArguments(node, callee->type, function, self, arguments)) {
+        if (!checkArguments(node, callee->type, function, self, arguments, ready)) {
             return errorExpr(range);
         }
         Expr* call = make(ExprKind::Call, callee->type->element, range, callee);
@@ -3329,6 +4600,7 @@ private:
         }
         const bool isPointer = base->type->is(TypeKind::Pointer);
         if (parameters[0].kind == Parameter::Kind::Self) {
+            checkCopyable(method.owner->type, base->range);
             return isPointer ? make(ExprKind::Dereference, method.owner->type, base->range, base) : base;
         }
         const bool wantsMutable = parameters[0].kind == Parameter::Kind::SelfMutablePointer;
@@ -3347,15 +4619,17 @@ private:
     }
 
     bool checkArguments(const CallExpr& node, const Type* type, const Function* function, Expr* self,
-                        std::vector<Expr*>& arguments) {
+                        std::vector<Expr*>& arguments, const std::vector<Expr*>& ready = {}) {
         bool good = true;
         if (self != nullptr) {
             arguments.push_back(self);
         }
         const size_t wanted = type->parameters.size();
-        for (const Node* argument : node.arguments) {
+        for (size_t i = 0; i < node.arguments.size(); ++i) {
+            const Node* argument = node.arguments[i];
             const size_t index = arguments.size();
-            Expr* value = checkValue(argument, index < wanted ? type->parameters[index] : nullptr);
+            const bool isReady = i < ready.size() && ready[i] != nullptr;
+            Expr* value = isReady ? ready[i] : checkValue(argument, index < wanted ? type->parameters[index] : nullptr);
             if (index < wanted) {
                 value = coerce(value, type->parameters[index]);
             } else if (function != nullptr && function->isVariadic) {
@@ -3437,6 +4711,9 @@ private:
             if (type->isError()) {
                 return errorExpr(range);
             }
+            if (isAbstract(type)) {
+                return make(ExprKind::Unknown, types.usize, range);
+            }
             sawUnfinished = false;
             const Layout layout = layoutOf(type);
             if (sawUnfinished) {
@@ -3446,7 +4723,9 @@ private:
             const uint64_t result = name == "sizeOf" ? layout.size : layout.alignment;
             return typedInteger(APSInt(APInt(64, result), true), types.usize, range);
         }
-        Expr* value = checkValue(node.arguments[0], type);
+        // A call has a type of its own, and generic code must not guess this one.
+        const bool isCall = as<CallExpr>(node.arguments[0]) != nullptr;
+        Expr* value = checkValue(node.arguments[0], isCall ? nullptr : type);
         if (name == "cast" && value->isUntyped) {
             // A literal already has the right type, unless a character becomes
             // a number or the other way round.
@@ -3573,6 +4852,7 @@ private:
         case TypeKind::Integer:
         case TypeKind::Float:
         case TypeKind::Character: return {type->bits / 8u, type->bits / 8u};
+        case TypeKind::InterfacePointer:
         case TypeKind::Slice: return {16, 8};
         case TypeKind::Array: {
             const Layout element = layoutOf(type->element);
@@ -3755,7 +5035,7 @@ private:
             errorWithHint(range, "this is a temporary value and has no address", "store it in a variable first");
             return errorExpr(range);
         }
-        if (isMutable && !requireMutable(value, "take a mutable address of")) {
+        if ((isMutable && !requireMutable(value, "take a mutable address of")) || !requireAligned(value)) {
             return errorExpr(range);
         }
         return make(ExprKind::Address, types.pointer(value->type, isMutable), range, value);
@@ -4020,6 +5300,7 @@ private:
         case TypeKind::Float:
         case TypeKind::Character:
         case TypeKind::Pointer: return true;
+        case TypeKind::Parameter: return hasInterface(*type->info, "Equatable");
         case TypeKind::Slice:
         case TypeKind::Array:
         case TypeKind::Optional: return isComparable(type->element, visited);

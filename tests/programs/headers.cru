@@ -120,6 +120,19 @@ int32 main() {
     number(if (status.st_mode != 0) 1 else 0);                     // output: 1
 
     number(reexport.c.LIMIT);                                      // output: 100
+
+    // Fields that are less aligned than their types.
+    val wide = c.Wide { a = 1, b = 2, c = [3, 4, 5] };
+    var crammed = c.Crammed { wide = wide, more = [wide, wide], end = 'x' };
+    crammed.more[1].c[2] += 10;
+    crammed.more[0] = crammed.more[1];
+    crammed.wide.b = crammed.more[0].c[2];
+    val copied = crammed.wide;
+    number(copied.a + copied.b + copied.c[1]);                     // output: 20
+    number(if (crammed.more[0] == crammed.more[1]) 1 else 0);      // output: 1
+    var int64 total = 0;
+    for (item in crammed.more) { total += item.c[2]; }
+    number(total);                                                 // output: 30
     reexport.c.Point other = p;
     number(reexport.sum(other));                                   // output: 7
     return stdlib.EXIT_SUCCESS;

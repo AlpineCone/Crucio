@@ -1,0 +1,34 @@
+// Bounds that name their own type, generic code that calls itself, and generic interfaces.
+extern "C" int32 printf(*char8 format, ...);
+void number(int64 n) { _ = unsafe printf("%lld\n", n); }
+interface Comparable<T> { int32 compare(*self, *T other); }
+struct Num : Comparable<Num>, Ordered { int32 v;
+  int32 compare(*self, *Num other) { return self.v - other.v; }
+  bool lessThan(*self, *Self other) { return self.v < other.v; } }
+T best<T : Comparable<T> + Copyable>([]T items) {
+  var r = items[0]; for (*i in items) { if (i.compare(&r) > 0) { r = *i; } } return r; }
+struct Wrap<T : Ordered> : Ordered { T in_; bool lessThan(*self, *Self o) { return self.in_.lessThan(&o.in_); } }
+T max<T : Ordered>(T a, T b) { return if (a.lessThan(&b)) b else a; }
+type Cmp = Comparable<Num>;
+int32 viaDyn(*Cmp c, *Num o) { return c.compare(o); }
+bool isEven<T : Copyable>(T x, int32 n) { return if (n == 0) true else isOdd(x, n - 1); }
+bool isOdd<T : Copyable>(T x, int32 n) { return if (n == 0) false else isEven(x, n - 1); }
+struct Opt<T : Copyable> { ?T v = null; !T get(*self) { val v = self.v; if (v != null) { return v; } fail E.None; } }
+enum E { None }
+interface Visitor { void visit(*var self, int32 x); }
+struct Sum : Visitor { int64 t = 0; void visit(*var self, int32 x) { self.t += x; } }
+struct Chain<T : Visitor> { *var T inner; }
+void each<V : Visitor>(*var V v) { for (i in 0..5) { v.visit(i); } }
+void eachDyn(*var Visitor v) { for (i in 0..5) { v.visit(i); } }
+int32 main() {
+  val a = [Num { v = 3 }, Num { v = 9 }, Num { v = 4 }];
+  number(best(a[..]).v); // output: 9
+  number(viaDyn(&a[1], &a[0])); // output: 6
+  number(max(Wrap<Num> { in_ = a[0] }, Wrap<Num> { in_ = a[2] }).in_.v); // output: 4
+  number(max(Wrap<Wrap<int32>> { in_ = Wrap<int32> { in_ = 5 } }, Wrap<Wrap<int32>> { in_ = Wrap<int32> { in_ = 7 } }).in_.in_); // output: 7
+  number(if (isEven('x', 7)) 1 else 0); // output: 0
+  number(Opt<int32> { v = 5 }.get() catch (e) 0); // output: 5
+  number(Opt<int32> {}.get() catch (e) -5); // output: -5
+  var s = Sum {}; each(&var s); eachDyn(&var s); number(s.t); // output: 20
+  var *var Visitor d = &var s; eachDyn(d); number(s.t); // output: 30
+  return 0; }

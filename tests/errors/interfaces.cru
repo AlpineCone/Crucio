@@ -1,0 +1,49 @@
+interface Shape {
+    float64 area(*self);
+    void grow(*var self);
+    Self copy(*self);
+}
+interface Loud : Shape { void area(*self); }      // error: 'Loud' already has a method 'area'
+interface Loop : Loop {}                          // error: the interface 'Loop' includes itself
+interface Failing { !int32 run(*self); }          // error: the error type must be named
+struct Lacking : Shape {                          // error: 'Lacking' lacks the method 'grow' of 'Shape'
+    float64 area(*self) { return 0; }
+    Self copy(*self) { return *self; }
+}
+struct Differs : Shape {
+    float32 area(*self) { return 0; }             // error: 'area' differs from what 'Shape' asks for
+    void grow(*self) {}                           // error: 'grow' differs from what 'Shape' asks for
+    Self copy(*self) { return *self; }
+}
+struct Odd : Lacking {}                           // error: 'Lacking' is not an interface
+enum Number : int32, uint8 { One }                // error: an enum can have one integer type
+enum BadError { Bad }
+interface Runs { BadError!int32 run(*self); }
+struct Hidden : Runs { !int32 run(*self) { fail BadError.Bad; } } // error: 'run' must name its error type
+struct Good : Shape {
+    int32 x;
+    float64 area(*self) { return 0; }
+    void grow(*var self) {}
+    Self copy(*self) { return *self; }
+}
+struct Other { int32 x; }
+
+void take(*Shape shape) {}
+void change(*var Shape shape) {}
+
+int32 main() {
+    val good = Good { x = 1 };
+    val other = Other { x = 1 };
+    take(&good);
+    take(&other);                                 // error: expected a *Shape
+    change(&good);                                // error: expected a *var Shape
+    *Shape shape = &good;
+    shape.grow();                                 // error: 'grow' changes the value, and this pointer is read-only
+    val copied = shape.copy();                    // error: 'copy' cannot be called through 'Shape'
+    val inner = *shape;                           // error: '*' follows a pointer
+    Shape value = good;                           // error: a variable is a value, and 'Shape' is an interface
+    val x = shape.x;                              // error: a *Shape has no 'x'
+    if (shape == shape) {}                        // error: '==' does not work on '*Shape'
+    Shape.area(&good);                            // error: 'Shape' has no function 'area'
+    return 0;
+}

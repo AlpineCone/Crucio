@@ -21,6 +21,8 @@ struct Diagnostic {
 class Diagnostics {
 public:
     void error(SourceRange range, std::string message, std::string hint = {});
+    /// Whether an error at the same place was reported.
+    bool hasErrorAt(SourceRange range) const;
     void warning(SourceRange range, std::string message, std::string hint = {});
 
     bool hasErrors() const { return errorCount != 0; }

@@ -14,6 +14,7 @@ namespace crucio {
 
 struct StructInfo;
 struct EnumInfo;
+struct TypeInfo;
 
 enum class TypeKind : uint8_t {
     Error,     ///< Stands for code that was already reported. Goes with anything.
@@ -31,7 +32,14 @@ enum class TypeKind : uint8_t {
     Struct,
     Enum,
     Result,    ///< A value or an error.
+    Interface, ///< Only behind a pointer, as the next one.
+    InterfacePointer, ///< The address of a value and the methods of its type.
+    Parameter, ///< Stands for any type, while generic code is checked.
 };
+
+/// An array whose length is a parameter of generic code has a length from here
+/// on, so that different parameters give different types.
+constexpr uint64_t unknownLength = uint64_t{1} << 62;
 
 /// Types are unique: two types are the same exactly when their pointers are.
 struct Type {
@@ -39,14 +47,15 @@ struct Type {
     uint16_t bits = 0;            ///< Integer, Float and Character.
     bool isSigned = false;        ///< Integer.
     bool isPointerSized = false;  ///< usize and isize.
-    bool isMutable = false;       ///< Pointer and Slice: whether it can be written through.
+    bool isMutable = false;       ///< Pointer, InterfacePointer and Slice: whether it can be written through.
     const Type* element = nullptr; ///< Pointer, Slice, Array, Optional and Result; result of Function.
     uint64_t length = 0;          ///< Array.
     std::span<const Type* const> parameters{}; ///< Function.
     StructInfo* structure = nullptr;         ///< Struct.
     EnumInfo* enumeration = nullptr;         ///< Enum.
     const Type* failure = nullptr;           ///< Result: the enum of its errors.
-    std::string_view name{};      ///< Built-in types, structs and enums.
+    TypeInfo* info = nullptr;                ///< Interface and Parameter.
+    std::string_view name{};      ///< Built-in types and those with a declaration.
 
     bool is(TypeKind wanted) const { return kind == wanted; }
     bool isError() const { return kind == TypeKind::Error; }
@@ -90,6 +99,9 @@ public:
     /// Every call makes a new type, because these are told apart by name.
     const Type* structure(std::string_view name, StructInfo* info);
     const Type* enumeration(std::string_view name, EnumInfo* info);
+    const Type* interface(std::string_view name, TypeInfo* info);
+    const Type* parameter(std::string_view name, TypeInfo* info);
+    const Type* interfacePointer(const Type* interface, bool isMutable);
 
 private:
     Arena arena;

@@ -11,6 +11,8 @@ struct Rect { Point origin; float width; double height; };
 struct Big { int64_t parts[5]; };
 struct Small { unsigned char r, g, b; };
 struct __attribute__((packed)) Packed { char kind; int32_t number; int64_t wide; };
+struct __attribute__((aligned(16))) Wide { int64_t a, b; int32_t c[3]; };
+struct __attribute__((packed)) Crammed { char kind; struct Wide wide; struct Wide more[2]; char end; };
 struct Hidden;
 typedef struct Hidden Hidden;
 struct Node { struct Node* next; const char* name; int32_t type; };

@@ -31,6 +31,7 @@ using FileReader = std::function<bool(const std::string& path, std::string& text
 struct ModuleSet {
     std::deque<Module> modules; ///< The first one is where the program starts.
     std::deque<Module> headers;
+    Module core; ///< What every module can use without an import.
 
     bool hasErrors() const;
     bool hasSyntaxErrors() const;

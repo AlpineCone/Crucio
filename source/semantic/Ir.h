@@ -51,13 +51,50 @@ struct Field {
     bool isShared = false; ///< In a union from C: other fields use the same memory.
 };
 
-/// What structs and enums have in common.
+/// What stands for a parameter of generic code. Exactly one of the two is set.
+struct GenericArgument {
+    std::string_view name;
+    const Type* type = nullptr;
+    Expr* value = nullptr;
+    /// Whether this is not a real argument, but stands for any while the generic
+    /// code itself is checked.
+    bool isAbstract = false;
+};
+using GenericArguments = std::vector<GenericArgument>;
+
+/// What all types with a declaration have in common.
 struct TypeInfo {
     std::string_view name;
     Module* module = nullptr;
     const Type* type = nullptr;
     std::map<std::string_view, Function*> methods;
     State state = State::New;
+    const Node* origin = nullptr; ///< The declaration.
+    GenericArguments arguments;   ///< If the declaration is generic.
+    bool isAbstract = false;      ///< Whether this exists only to check generic code.
+    bool isIdentity = false;      ///< Whether its parameters stand for themselves.
+    std::vector<TypeInfo*> interfaces; ///< Declared ones, and those they include.
+    State bases = State::New;          ///< Whether `interfaces` is ready.
+    State conformance = State::New;    ///< Whether the methods were compared with them.
+};
+
+struct InterfaceInfo : TypeInfo {
+    const InterfaceDecl* declaration = nullptr;
+    /// All methods, with those of the interfaces it includes in front.
+    std::vector<Function*> slots;
+};
+
+/// The parameter of generic code as a type.
+struct ParameterInfo : TypeInfo {
+    const GenericParameter* declaration = nullptr;
+    const GenericArguments* scope = nullptr; ///< What its bounds may refer to.
+};
+
+/// The methods with which a type implements an interface. Null where a method
+/// cannot be called through the interface.
+struct MethodTable {
+    std::string name;
+    std::vector<const Function*> methods;
 };
 
 struct StructInfo : TypeInfo {
@@ -156,6 +193,8 @@ enum class ExprKind : uint8_t {
     Catch,    ///< The value of result a; or with its error in `local`, b or `body`
     Offset,   ///< Pointer a, moved by b elements
     MakeSlice, ///< Pointer a and length b
+    CallMethod, ///< The method `index` of the interface pointer that is the first argument
+    Unknown,   ///< A constant that differs for each use of generic code. Never generated.
 };
 
 enum class Conversion : uint8_t {
@@ -166,6 +205,7 @@ enum class Conversion : uint8_t {
     Succeed,   ///< T to !T.
     Unwrap,    ///< ?T to T where the checker has proved that it is not null.
     Reinterpret, ///< The same bits as another scalar of the same size.
+    Implement, ///< *T to *I, with `table`.
     Relax,     ///< The same bits: *var T to *T, *T to *void, or []var T to []T.
 };
 
@@ -185,6 +225,7 @@ struct Expr {
         Function* function;
         Stmt* jump;
         uint64_t index;
+        const MethodTable* table;
     };
     List<SwitchBranch> branches; ///< Switch
     bool byAddress = false;      ///< Switch: a is a place that bindings point into.
@@ -254,6 +295,11 @@ struct Function {
     std::vector<Local*> parameters;
     std::vector<Expr*> defaults; ///< One for each parameter. May be null.
     const Type* type = nullptr;
+    GenericArguments arguments;
+    bool isTemplate = false;    ///< Has parameters that are not filled in.
+    bool isAbstract = false;    ///< Exists only to check generic code.
+    bool isIdentity = false;    ///< Its own parameters stand for themselves.
+    bool isRequirement = false; ///< A method of an interface.
     bool isExtern = false;
     bool isVariadic = false;
     bool isUnsafe = false;
@@ -277,6 +323,10 @@ struct Program {
     std::deque<Global> globals;
     std::deque<StructInfo> structs;
     std::deque<EnumInfo> enums;
+    std::deque<InterfaceInfo> interfaces;
+    std::deque<ParameterInfo> parameters;
+    std::deque<GenericArguments> scopes;
+    std::deque<MethodTable> tables;
     Function* main = nullptr; ///< May be null.
 };
 

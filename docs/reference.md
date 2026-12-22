@@ -369,14 +369,16 @@ A `union` stores its fields in the same memory, as in C. Reading a field is unsa
 ### 7.4 Interfaces
 
 ```crucio
+pub enum WriteError { Closed, Full }
+
 pub interface Writer {
-    !usize write(*var self, []uint8 bytes);
+    WriteError!usize write(*var self, []uint8 bytes);
 }
 
 struct Counter : Writer {
     usize total;
 
-    !usize write(*var self, []uint8 bytes) {
+    WriteError!usize write(*var self, []uint8 bytes) {
         self.total += bytes.length;
         return bytes.length;
     }
@@ -387,9 +389,18 @@ void saveTo(*var Writer writer, []uint8 data) {
 }
 ```
 
-- A type lists its interfaces after `:` and must have every method with the same signature.
-- `*Writer` and `*var Writer` accept any type that declares `Writer`. The method is chosen while the program runs, and the pointer is two words wide. An interface cannot be used as a value without a pointer.
+- A type lists its interfaces after `:` and must have every method with the same signature. `Self` in an interface is the type that declares it.
+- An interface can include others, as in `interface Stream : Writer, Reader { ... }`, and can have generic parameters.
+- `*Writer` and `*var Writer` accept any type that declares `Writer`. The method is chosen while the program runs, and the pointer is two words wide. An interface cannot be used as a value without a pointer. A method that takes no pointer to `self`, or that names `Self` elsewhere in its signature, can be used only by generic code.
 - Built-in types declare the standard interfaces that fit them, such as `Ordered`, `Hashable` and `Formattable`.
+
+These need no import:
+
+| Interface | Which types have it |
+| --- | --- |
+| `Copyable` | All types except resources, without declaring it |
+| `Equatable` | All types that `==` works on, without declaring it |
+| `Ordered` | Numbers and characters, and types that declare it and have `bool lessThan(*self, *Self other)`. It includes `Copyable` |
 
 ### 7.5 Aliases
 
@@ -551,11 +562,12 @@ Buffer<int32, 64> buffer = createBuffer();
 ```
 
 - A generic parameter is a type, or a value known at compile time.
-- Type arguments are worked out from the call where possible.
+- Type arguments are worked out from the call where possible: from the arguments, then from the type that the result must have. Otherwise write them, as in `max<int64>(3, 7)`.
+- Methods can have generic parameters of their own. `Buffer<int32, 64>.create()` calls a function of a generic type.
 - `T : A + B` requires both interfaces. The body may use only what those interfaces promise, plus moving and taking addresses, so it is checked once and callers see errors at their own call.
 - Without `Copyable`, a value of type `T` is treated as a resource. All types except resources declare `Copyable`.
 - Each set of arguments is compiled separately.
-- A value argument is a literal or the name of a compile-time value.
+- A value parameter is an integer, a `bool` or a character. A value argument is a literal or the name of a compile-time value.
 
 `f(a < b, c > (d))` could be two comparisons or a call to `a<b, c>`. In an expression, `a<b, c>` is read as a generic when the next token is one of `(` `)` `.` `,` `;` `]` `}`, and as comparisons otherwise. If `a` turns out not to be generic, the error suggests parentheses around the comparisons.
 

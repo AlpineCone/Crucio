@@ -1,0 +1,148 @@
+// Generic functions and types.
+import parts.collection as collection;
+extern "C" int32 printf(*char8 format, ...);
+void number(int64 n) { _ = unsafe printf("%lld\n", n); }
+void text(string s) { _ = unsafe printf("%.*s\n", cast<int32>(s.length), s.pointer); }
+
+T max<T : Ordered>(T a, T b) { return if (a.lessThan(&b)) b else a; }
+void swap<T : Copyable>(*var T a, *var T b) { val old = *a; *a = *b; *b = old; }
+usize count<T : Equatable>([]T items, *T wanted) {
+    var usize n = 0;
+    for (*item in items) { if (*item == *wanted) { n += 1; } }
+    return n;
+}
+R apply<T : Copyable, R>(T value, R(T) change) { return change(value); }
+int64 widen(int32 x) { return cast<int64>(x) * 10; }
+[n]T repeated<T : Copyable, usize n>(T value) { return [value; n]; }
+usize lengthOf<T, usize n>(*[n]T items) { return n; }
+
+struct Pair<A : Copyable, B : Copyable> {
+    A first;
+    B second;
+    Pair<B, A> swapped(*self) { return Pair<B, A> { first = self.second, second = self.first }; }
+    Pair<A, C> with<C : Copyable>(*self, C second) { return Pair<A, C> { first = self.first, second = second }; }
+}
+struct Buffer<T : Copyable, usize size> {
+    [size]T items;
+    usize count = 0;
+    Self filled(T value) { return Self { items = [value; size] }; }
+    bool add(*var self, T item) {
+        if (self.count == size) { return false; }
+        self.items[self.count] = item;
+        self.count += 1;
+        return true;
+    }
+    []T all(*self) { return self.items[0..self.count]; }
+    T best(*self, bool(*T, *T) isBetter) {
+        var result = self.items[0];
+        for (*item in self.all()) { if (isBetter(item, &result)) { result = *item; } }
+        return result;
+    }
+}
+enum Maybe<T : Copyable> {
+    Some(T value), None,
+    T or(*self, T other) { return switch (*self) { .Some(x) => x, .None => other, }; }
+}
+enum Tree<T : Copyable> { Leaf(T value), Node(*Tree<T> left, *Tree<T> right) }
+T sumTree<T : Copyable>(*Tree<T> tree, T(T, T) join) {
+    return switch (*tree) { .Leaf(x) => x, .Node(l, r) => join(sumTree(l, join), sumTree(r, join)), };
+}
+type Row<T : Copyable> = Buffer<T, 3>;
+type Text = Buffer<char8, 16>;
+struct Node<T : Copyable> { T value; ?*Node<T> next = null; }
+
+enum ParseError { Bad }
+!T checked<T : Copyable>(T value, bool good) { if (!good) { fail ParseError.Bad; } return value; }
+bool larger(*int32 a, *int32 b) { return *a > *b; }
+int32 add(int32 a, int32 b) { return a + b; }
+bool isBig<T, bool inverted>(*T x) { return (sizeOf<T>() > 8) != inverted; }
+int32 depth<int32 n>() { return n * 2; }
+
+struct Ring<T : Copyable, usize half> {
+    [half * 2]T items;
+    usize room(*self) { return self.items.length + half; }
+    T last(*self) { return self.items[half * 2 - 1]; }
+}
+uint8 triple<uint8 n>() { return if (n > 80) 0 else n * 3; }
+[n]T firstOf<T : Copyable, usize n, usize m>([n]T a, [m]T b) { return if (b.length > 50) a else a; }
+int32 choose<int32 n>(int32 x) { return switch (x) { n => 1, 100 => 2, else => 3, }; }
+struct Point { int32 x; int32 y; }
+
+int32 main() {
+    number(max(3, 7));                              // output: 7
+    int64 wide = max(3, 7);
+    number(wide);                                   // output: 7
+    val small = max<uint8>(200, 100);
+    number(small);                                  // output: 200
+    uint8 byte = 9;
+    number(max(byte, 7));                           // output: 9
+    number(if (max(1.5, 2.5) == 2.5) 1 else 0);     // output: 1
+    number(cast<int64>(max('a', 'c')));                   // output: 99
+
+    var a = Point { x = 1, y = 2 };
+    var b = Point { x = 3, y = 4 };
+    swap(&var a, &var b);
+    number(a.x * 10 + b.y);                         // output: 32
+    val points = [a, b, a];
+    number(cast<int64>(count(points[..], &a)));     // output: 2
+    val letter = 'a';
+    number(cast<int64>(count("banana", &letter)));    // output: 3
+    number(apply(5, widen));                        // output: 50
+    val four = repeated<int32, 4>(6);
+    number(four[3]);                                // output: 6
+    [2]int32 two = repeated(8);
+    number(two[1]);                                 // output: 8
+    number(cast<int64>(lengthOf(&four)));           // output: 4
+
+    val pair = Pair<int32, string> { first = 1, second = "one" };
+    text(pair.swapped().first);                     // output: one
+    number(pair.with(2.5).with(7).second);          // output: 7
+    number(pair.with<int8>(3).second);              // output: 3
+
+    var Row<int32> row = Row<int32>.filled(0);
+    _ = row.add(4); _ = row.add(9); _ = row.add(5);
+    number(if (row.add(1)) 1 else 0);               // output: 0
+    number(row.best(larger));                       // output: 9
+    number(cast<int64>(row.all().length));          // output: 3
+    var letters = Text.filled(' ');
+    for (c in "word") { _ = letters.add(c); }
+    text(letters.all());                            // output: word
+    number(cast<int64>(sizeOf<Buffer<int8, 5>>())); // output: 16
+
+    Maybe<int32> some = .Some(4);
+    number(some.or(1) + Maybe<int32>.None.or(1));   // output: 5
+    val one = Tree<int32>.Leaf(1);
+    val twoLeaf = Tree<int32>.Leaf(2);
+    val tree = Tree<int32>.Node(&one, &twoLeaf);
+    val top = Tree<int32>.Node(&tree, &twoLeaf);
+    number(sumTree(&top, add));                     // output: 5
+
+    val last = Node<int16> { value = 2 };
+    val first = Node<int16> { value = 1, next = &last };
+    if (first.next != null) { number(1); }          // output: 1
+    number(checked(5, true) catch (e) 0);           // output: 5
+    number(checked<int32>(5, false) catch (e) -1);  // output: -1
+    number(if (isBig<Point, false>(&a)) 1 else 0);  // output: 0
+    number(if (isBig<Point, true>(&a)) 1 else 0);   // output: 1
+    number(depth<21>());                            // output: 42
+
+    val ring = Ring<int16, 3> { items = [1, 2, 3, 4, 5, 6] };
+    number(cast<int64>(ring.room()));               // output: 9
+    number(ring.last());                            // output: 6
+    number(triple<5>());                            // output: 15
+    number(firstOf([1, 2], [3, 4, 5])[1]);          // output: 2
+    number(choose<7>(7) * 100 + choose<7>(100) * 10 + choose<7>(1)); // output: 123
+
+    var list = collection.List<int32>.empty();
+    unsafe {
+        list.push(5); list.push(6); list.push(1);
+        for (i in 0..100) { list.push(i); }
+    }
+    collection.sort(list.items());
+    number(list.items()[0] + list.items()[102]);    // output: 99
+    number(cast<int64>(list.items().length));       // output: 103
+    list.free();
+    val pick = max<int32>;
+    number(pick(4, 2));                             // output: 4
+    return 0;
+}

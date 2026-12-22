@@ -1,0 +1,109 @@
+// Interfaces: declared on a type, used by generic code and through pointers.
+import parts.sink as sink;
+extern "C" int32 printf(*char8 format, ...);
+void number(int64 n) { _ = unsafe printf("%lld\n", n); }
+void text(string s) { _ = unsafe printf("%.*s\n", cast<int32>(s.length), s.pointer); }
+
+interface Named { string name(*self); }
+interface Shape : Named {
+    float64 area(*self);
+    void grow(*var self, float64 factor);
+}
+interface Maker<T> {
+    T make(*self, T from);
+    Self origin();
+}
+struct Square : Shape {
+    float64 side;
+    string name(*self) { return "square"; }
+    float64 area(*self) { return self.side * self.side; }
+    void grow(*var self, float64 factor) { self.side *= factor; }
+}
+enum Blob : Shape {
+    Round(float64 radius), Nothing,
+    string name(*self) { return switch (*self) { .Round => "round", .Nothing => "nothing", }; }
+    float64 area(*self) { return switch (*self) { .Round(r) => r * r * 3.0, .Nothing => 0.0, }; }
+    void grow(*var self, float64 factor) {
+        switch (*self) { .Round(r) => { *self = .Round(r * factor); } .Nothing => {} }
+    }
+}
+struct Doubler : Maker<int32> {
+    int32 extra;
+    int32 make(*self, int32 from) { return from * 2 + self.extra; }
+    Self origin() { return Doubler { extra = 1 }; }
+}
+/// A generic type that has an interface.
+struct Box<T : Named + Copyable> : Named, Equatable {
+    T inner;
+    string name(*self) { return self.inner.name(); }
+}
+enum Level : uint8, Ordered {
+    Low, Middle, High,
+    bool lessThan(*self, *Self other) { return cast<uint8>(*self) < cast<uint8>(*other); }
+}
+struct Big { int64 a; int64 b; int64 c; int64 d; }
+interface Source { Big load(*self, Big add, ?*Source next); }
+struct Fixed : Source {
+    int64 base;
+    Big load(*self, Big add, ?*Source next) {
+        val sum = Big { a = add.a + self.base, b = add.b, c = add.c, d = add.d + 1 };
+        return if (next != null) next.load(sum, null) else sum;
+    }
+}
+
+float64 total([]*Shape shapes) {
+    var float64 sum = 0;
+    for (shape in shapes) { sum += shape.area(); }
+    return sum;
+}
+void growTwice(*var Shape shape) { shape.grow(2.0); shape.grow(2.0); }
+float64 areaOf<T : Shape>(*T shape) { return shape.area(); }
+string nameOf<T : Named>(*T it) { return it.name(); }
+R run<M : Maker<R>, R : Copyable>(*M maker, R value) { return maker.make(value); }
+int32 fresh<M : Maker<int32>>() { val made = M.origin(); return made.make(10); }
+T larger<T : Ordered>(T a, T b) { return if (a.lessThan(&b)) b else a; }
+string dynamicName(*Named it) { return it.name(); }
+*Shape widest(*Shape a, *Shape b) { return if (a.area() > b.area()) a else b; }
+
+int32 main() {
+    var square = Square { side = 3 };
+    var blob = Blob.Round(2);
+    [2]*Shape shapes = [&square, &blob];
+    number(cast<int64>(total(shapes[..])));         // output: 21
+    growTwice(&var square);
+    growTwice(&var blob);
+    number(cast<int64>(square.side));               // output: 12
+    number(cast<int64>(areaOf(&blob)));             // output: 192
+    text(nameOf(&square));                          // output: square
+    text(dynamicName(&blob));                       // output: round
+    text(widest(&square, &blob).name());            // output: round
+    number(cast<int64>(sizeOf<*Shape>()));          // output: 16
+
+    val doubler = Doubler { extra = 5 };
+    number(run(&doubler, 4));                       // output: 13
+    number(fresh<Doubler>());                       // output: 21
+    *Maker<int32> maker = &doubler;
+    number(maker.make(1));                          // output: 7
+
+    val box = Box<Square> { inner = square };
+    text(dynamicName(&box));                        // output: square
+    val other = box;
+    number(if (box == other) 1 else 0);             // output: 1
+    number(cast<uint8>(larger(Level.Low, Level.High))); // output: 2
+    number(cast<uint8>(larger(Level.Middle, .Low))); // output: 1
+
+    val fixed = Fixed { base = 100 };
+    *Source source = &fixed;
+    val big = source.load(Big { a = 1, b = 2, c = 3, d = 4 }, source);
+    number(big.a + big.b + big.c + big.d);          // output: 212
+    ?*Shape none = null;
+    if (none == null) { number(0); }                // output: 0
+    ?*Shape some = &square;
+    if (some != null) { text(some.name()); }        // output: square
+
+    var counter = sink.Counter {};
+    number(sink.writeAll(&var counter, "hello") catch (e) -1); // output: 5
+    number(sink.writeAll(&var counter, "") catch (e) -1); // output: -1
+    number(cast<int64>(counter.total));             // output: 5
+    return 0;
+}

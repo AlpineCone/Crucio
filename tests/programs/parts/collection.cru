@@ -1,0 +1,37 @@
+import c "stdlib.h" as stdlib;
+
+/// A growing list on the heap.
+pub struct List<T : Copyable> {
+    ?*var T data = null;
+    usize count = 0;
+    usize room = 0;
+
+    pub Self empty() { return Self {}; }
+    pub unsafe void push(*var self, T item) {
+        if (self.count == self.room) {
+            self.room = if (self.room == 0) 4 else self.room * 2;
+            self.data = unsafe bitCast<?*var T>(stdlib.realloc(self.data, self.room * sizeOf<T>()));
+        }
+        val data = self.data;
+        if (data != null) { *unsafe offset(data, cast<isize>(self.count)) = item; }
+        self.count += 1;
+    }
+    pub []var T items(*var self) {
+        // An empty slice needs some address, and that of the list will do.
+        val data = self.data ?? unsafe bitCast<*var T>(self);
+        return unsafe sliceFrom(data, self.count);
+    }
+    pub void free(*var self) { unsafe stdlib.free(self.data); self.count = 0; }
+}
+
+pub void sort<T : Ordered>([]var T items) {
+    for (i in 1..items.length) {
+        var j = i;
+        while (j > 0 && items[j].lessThan(&items[j - 1])) {
+            val old = items[j];
+            items[j] = items[j - 1];
+            items[j - 1] = old;
+            j -= 1;
+        }
+    }
+}
