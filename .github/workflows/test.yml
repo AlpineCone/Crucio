@@ -37,9 +37,9 @@ jobs:
       - name: Get LLVM
         if: matrix.package
         env:
-          FILE: llvm-clang-static-23.1.7-${{ matrix.package }}
+          FILE: llvm-clang-static-23.1.8-${{ matrix.package }}
         run: |
-          curl -fsSL --retry 3 -o llvm.zip "https://github.com/AlpineJoyrider/CompilerBackend/releases/download/0.1.0/$FILE.zip"
+          curl -fsSL --retry 3 -o llvm.zip "https://github.com/AlpineJoyrider/CompilerBackend/releases/download/llvm-static-23.1.8/$FILE.zip"
           unzip -q llvm.zip -d llvm
           tar -xf "$(find llvm -name '*.tar.xz')" -C llvm
           dirname "$(find "$PWD/llvm" -name link-flags.txt)" | sed 's/^/CMAKE_PREFIX_PATH=/' >> "$GITHUB_ENV"

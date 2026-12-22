@@ -62,6 +62,8 @@ if(LLVMClangStatic_FOUND)
     target_compile_options(crucioBackend PRIVATE /GR- /external:W0)
   else()
     target_compile_options(crucioBackend PRIVATE -fno-rtti)
+    # GCC takes the number in a small APInt for the address of a large one.
+    target_compile_options(crucioBackend PRIVATE $<$<CXX_COMPILER_ID:GNU>:-Wno-free-nonheap-object>)
   endif()
   target_link_libraries(crucio PRIVATE crucioBackend)
   target_compile_definitions(crucio PRIVATE CRUCIO_HAS_BACKEND)
