@@ -68,7 +68,7 @@ if(LLVMClangStatic_FOUND)
     # As LLVM itself is built.
     if(MSVC)
       target_compile_options(${library} PRIVATE /GR- /Zc:preprocessor /external:W0 /wd4244 /wd4702) # Those two are about LLVM.
-      target_compile_definitions(${library} PRIVATE _CRT_SECURE_NO_WARNINGS)
+      target_compile_definitions(${library} PRIVATE _CRT_SECURE_NO_WARNINGS CLANG_BUILD_STATIC)
     else()
       target_compile_options(${library} PRIVATE -fno-rtti)
       # GCC takes the number in a small APInt for the address of a large one.
