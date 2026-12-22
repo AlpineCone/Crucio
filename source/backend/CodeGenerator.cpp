@@ -1826,12 +1826,12 @@ private:
     }
 
     /// Surrogates are halves of characters in UTF-16, and no characters.
-    Value* isNotSurrogate(Value* code) {
-        llvm::Type* type = code->getType();
+    Value* isNotSurrogate(Value* character) {
+        llvm::Type* type = character->getType();
         const auto number = [&](uint64_t bits) {
             return llvm::ConstantInt::get(type, APInt(type->getIntegerBitWidth(), bits));
         };
-        return builder.CreateICmpUGE(builder.CreateSub(code, number(0xD800)), number(0x800));
+        return builder.CreateICmpUGE(builder.CreateSub(character, number(0xD800)), number(0x800));
     }
 
     Value* realToInteger(Value* value, const Type* from, const Expr* expr) {

@@ -2,9 +2,11 @@
 
 #include "c/ClangHeaders.h"
 
+#include <clang/Basic/Diagnostic.h>
 #include <clang/Basic/DiagnosticIDs.h>
 #include <clang/Basic/DiagnosticOptions.h>
 #include <clang/Driver/CreateInvocationFromArgs.h>
+#include <clang/Frontend/CompilerInvocation.h>
 #include <llvm/Support/Compression.h>
 #include <llvm/Support/FileSystem.h>
 #include <llvm/Support/MemoryBuffer.h>

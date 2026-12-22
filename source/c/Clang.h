@@ -1,13 +1,16 @@
 #pragma once
 
-#include <clang/Basic/Diagnostic.h>
-#include <clang/Frontend/CompilerInvocation.h>
 #include <llvm/ADT/IntrusiveRefCntPtr.h>
 #include <llvm/Support/VirtualFileSystem.h>
 
 #include <memory>
 #include <string>
 #include <vector>
+
+namespace clang {
+class CompilerInvocation;
+class DiagnosticConsumer;
+} // namespace clang
 
 namespace crucio {
 

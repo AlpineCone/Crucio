@@ -48,26 +48,33 @@ if(LLVMClangStatic_FOUND)
   include(cmake/EmbedClangHeaders.cmake)
   set(clangHeaders "${CMAKE_CURRENT_BINARY_DIR}/ClangHeaders.cpp")
   embed_clang_headers("${LLVMClangStatic_RESOURCE_DIR}/include" "${clangHeaders}")
-  add_library(crucioBackend STATIC
-    ${clangHeaders}
-    source/backend/CodeGenerator.cpp
+  # The headers of Clang do not compile as C++23 with MSVC.
+  add_library(crucioClang OBJECT
     source/backend/Linker.cpp
     source/c/Clang.cpp
     source/c/Compile.cpp
-    source/c/Headers.cpp
+    source/c/Headers.cpp)
+  set_target_properties(crucioClang PROPERTIES CXX_STANDARD 20)
+  add_library(crucioBackend STATIC
+    $<TARGET_OBJECTS:crucioClang>
+    ${clangHeaders}
+    source/backend/CodeGenerator.cpp
     source/driver/Build.cpp
     source/semantic/Checker.cpp
     source/semantic/Module.cpp
     source/semantic/Types.cpp)
-  target_link_libraries(crucioBackend PUBLIC crucioCompiler LLVMClangStatic::LLVMClangStatic)
-  # As LLVM itself is built.
-  if(MSVC)
-    target_compile_options(crucioBackend PRIVATE /GR- /external:W0)
-  else()
-    target_compile_options(crucioBackend PRIVATE -fno-rtti)
-    # GCC takes the number in a small APInt for the address of a large one.
-    target_compile_options(crucioBackend PRIVATE $<$<CXX_COMPILER_ID:GNU>:-Wno-free-nonheap-object>)
-  endif()
+  foreach(library IN ITEMS crucioClang crucioBackend)
+    target_link_libraries(${library} PUBLIC crucioCompiler LLVMClangStatic::LLVMClangStatic)
+    # As LLVM itself is built.
+    if(MSVC)
+      target_compile_options(${library} PRIVATE /GR- /Zc:preprocessor /external:W0 /wd4244) # 4244 is about Clang.
+      target_compile_definitions(${library} PRIVATE _CRT_SECURE_NO_WARNINGS)
+    else()
+      target_compile_options(${library} PRIVATE -fno-rtti)
+      # GCC takes the number in a small APInt for the address of a large one.
+      target_compile_options(${library} PRIVATE $<$<CXX_COMPILER_ID:GNU>:-Wno-free-nonheap-object>)
+    endif()
+  endforeach()
   target_link_libraries(crucio PRIVATE crucioBackend)
   target_compile_definitions(crucio PRIVATE CRUCIO_HAS_BACKEND)
 else()

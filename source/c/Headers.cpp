@@ -748,7 +748,7 @@ struct Headers::Reader::Diagnostics : clang::DiagnosticConsumer {
             const clang::PresumedLoc place = manager.getPresumedLoc(diagnostic.getLocation());
             reader.problems.try_emplace(
                 reader.roots[*line],
-                std::format("{}:{}: {}", place.getFilename(), place.getLine(), std::string_view(message)));
+                std::format("{}:{}: {}", place.getFilename(), place.getLine(), message.c_str()));
         }
     }
 };
