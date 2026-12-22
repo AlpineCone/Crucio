@@ -21,7 +21,7 @@ Style is fixed and `crucio format` applies it: PascalCase for types and enum val
 
 ### Keywords
 
-`as` `break` `catch` `comptime` `continue` `defer` `else` `enum` `errdefer` `extern` `fail` `false` `for` `if` `import` `in` `interface` `null` `pub` `resource` `return` `self` `struct` `switch` `test` `true` `try` `type` `union` `unsafe` `val` `var` `while`
+`as` `asm` `break` `catch` `comptime` `continue` `defer` `else` `enum` `errdefer` `extern` `fail` `false` `for` `if` `import` `in` `interface` `null` `pub` `resource` `return` `self` `struct` `switch` `test` `true` `try` `type` `union` `unsafe` `val` `var` `while`
 
 The names of the built-in types, and `Self` inside a type, cannot be redefined.
 
@@ -548,7 +548,7 @@ Buffer<int32, 64> buffer = createBuffer();
 - Each set of arguments is compiled separately.
 - A value argument is a literal or the name of a compile-time value.
 
-`f(a < b, c > (d))` could be two comparisons or a call to `a<b, c>`. It is read as the generic call. If `a` is not generic, the error suggests parentheses around the comparisons.
+`f(a < b, c > (d))` could be two comparisons or a call to `a<b, c>`. In an expression, `a<b, c>` is read as a generic when the next token is one of `(` `)` `.` `,` `;` `]` `}`, and as comparisons otherwise. If `a` turns out not to be generic, the error suggests parentheses around the comparisons.
 
 ## 11. Compile time
 
@@ -710,7 +710,75 @@ The first targets are `x86_64` and `aarch64`, each for `linux`, `macos` and `win
 - C and C++ files need the target's system headers and libraries. `--sysroot` says where they are. Apple's and Microsoft's licenses do not allow shipping theirs with the compiler.
 - `crucio run` and `crucio test` for another target stop after building, unless `--runner` names an emulator.
 
-## 18. Open points
+### 17.3 Packages
+
+```crucio-statements
+val dependencies = [
+    Dependency { name = "json", git = "https://example.com/json", version = "1.2.0" },
+    Dependency { name = "shared", path = "../shared" },
+];
+```
+
+- A dependency is a local folder or a Git repository. There is no central registry. The list above is a field of `Project`.
+- `version` names a Git tag. When two packages need the same dependency, the build uses the lowest version that is new enough for both. Versions with different first numbers do not mix, and needing both is an error.
+- `project.lock` records the exact commit and a hash of the contents. A build with changed contents stops.
+- Building a package never runs its code outside the compile-time interpreter, which cannot reach files or the network.
+- `import json.parser;` imports a module from the package `json`.
+
+### 17.4 Debug information
+
+`debug` builds contain full debug information: DWARF on Linux and macOS, and PDB on Windows. `--debug-info` adds it to release builds. Existing debuggers can step through Crucio code and show variables, structs, slices, optionals and enums.
+
+### 17.5 Documentation
+
+`crucio doc` turns `///` comments into pages. They are written in Markdown, and names in backticks become links. Code samples in them are compiled by `crucio test`. The editor shows the same text on hover.
+
+## 18. Hardware access
+
+### 18.1 Volatile access
+
+`volatileRead(p)` and `volatileWrite(p, value)` happen exactly as often and in the order written. Both are unsafe. There is no volatile type, because only the access is special.
+
+### 18.2 Inline assembly
+
+```crucio
+uint64 readCycles() {
+    var uint32 low = 0;
+    var uint32 high = 0;
+    unsafe asm("rdtsc") {
+        out("eax") low,
+        out("edx") high,
+    };
+    return cast<uint64>(high) << 32 | low;
+}
+
+void writePort(uint16 port, uint8 value) {
+    unsafe asm("out {0}, {1}") { in("dx") port, in("al") value, clobber("memory") };
+}
+```
+
+- `in` reads a value, `out` writes a mutable variable, `inout` does both, and `clobber` names something the code changes.
+- The text in brackets is a register, or `"reg"` to let the compiler choose. `{0}` stands for the first operand.
+- x86 code uses Intel syntax.
+- Assembly cannot run at compile time.
+
+### 18.3 Without an operating system
+
+The targets `x86_64-none` and `aarch64-none` have no operating system. Only `std.core` is available, there is no default allocator, and the program supplies its own entry point and trap handler:
+
+```crucio
+@trapHandler never onTrap(TrapInfo info) {
+    while (true) { }
+}
+
+@naked @section(".text.boot") @name("_start") pub extern "C" never start() {
+    unsafe asm("hlt");
+}
+```
+
+`@section` places a function or global, `@name` sets its linker name, and `@naked` leaves out the code around the body. `--linker-script` gives the memory layout.
+
+## 19. Open points
 
 These need an answer before the parts that depend on them are built:
 

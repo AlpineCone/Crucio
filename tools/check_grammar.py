@@ -18,9 +18,9 @@ from lark.exceptions import LarkError
 ROOT = Path(__file__).resolve().parent.parent
 PARSER = Lark((ROOT / "docs/grammar.lark").read_text(), parser="earley", lexer="dynamic",
               ambiguity="explicit", start=["start", "statements"])
-# Calls such as f(a < b, c > (d)) have two readings by design. reference.md
-# gives the rule, so the check demands that this stays ambiguous and nothing else.
-KNOWN_AMBIGUOUS = ["f(a < b, c > (d));"]
+# These have two readings in the grammar, and reference.md gives the rule that
+# picks one. The check demands that they stay the only kind.
+KNOWN_AMBIGUOUS = ["f(a < b, c > (d));", "f(a < b, c > .d);"]
 
 
 def readings(text: str, start: str) -> int:

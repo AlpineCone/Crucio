@@ -20,3 +20,6 @@ for (int32 i = 0; i < 10; i += 1) { }
 switch (x) { }  else
 val x = (int32)y;
 val x = 012;
+val x = a<b> - c;
+val x = 012.5;
+asm("nop")

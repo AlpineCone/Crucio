@@ -100,3 +100,14 @@ selfish.go();
 inner = 1;
 usize n = items.length;
 val n = cast<usize>(big) + sizeOf<isize>();
+unsafe asm("nop");
+unsafe asm("mov {0}, {1}") { out("reg") a, in("reg") b + 1, inout("rax") c.d, clobber("memory"), };
+unsafe { asm("cli"); }
+val out = clobber + inout;
+f(a < b, c > -d);
+f(a < b, c > d);
+f(a < b, c > [1]);
+val f = *Node(int32 k) { return find(k); };
+val f = !int32() { return 1; };
+f(void() { g(); }, 3);
+??int32 x = null;
