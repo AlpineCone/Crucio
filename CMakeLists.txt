@@ -34,8 +34,32 @@ if(WIN32)
   add_link_options(/STACK:8388608)
 endif()
 
-add_executable(crucio source/driver/Main.cpp)
+add_executable(crucio source/driver/Files.cpp source/driver/Main.cpp)
 target_link_libraries(crucio PRIVATE crucioCompiler)
+
+# Without LLVM the result can only check syntax. Set CMAKE_PREFIX_PATH to an
+# unpacked package from github.com/AlpineJoyrider/CompilerBackend to get the
+# whole compiler.
+find_package(LLVMClangStatic CONFIG)
+if(LLVMClangStatic_FOUND)
+  add_library(crucioBackend STATIC
+    source/backend/CodeGenerator.cpp
+    source/backend/Linker.cpp
+    source/driver/Build.cpp
+    source/semantic/Checker.cpp
+    source/semantic/Types.cpp)
+  target_link_libraries(crucioBackend PUBLIC crucioCompiler LLVMClangStatic::LLVMClangStatic)
+  # As LLVM itself is built.
+  if(MSVC)
+    target_compile_options(crucioBackend PRIVATE /GR- /external:W0)
+  else()
+    target_compile_options(crucioBackend PRIVATE -fno-rtti)
+  endif()
+  target_link_libraries(crucio PRIVATE crucioBackend)
+  target_compile_definitions(crucio PRIVATE CRUCIO_HAS_BACKEND)
+else()
+  message(WARNING "LLVMClangStatic was not found, so 'crucio build' is left out")
+endif()
 
 enable_testing()
 add_executable(parserTests tests/compiler/ParserTests.cpp)

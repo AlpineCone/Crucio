@@ -1,0 +1,37 @@
+#pragma once
+
+#include "semantic/Ir.h"
+
+#include <llvm/IR/LLVMContext.h>
+#include <llvm/IR/Module.h>
+#include <llvm/Target/TargetMachine.h>
+
+#include <memory>
+#include <string>
+
+namespace crucio {
+
+enum class BuildMode : uint8_t {
+    Debug,       ///< Not optimized, all checks, debug information.
+    ReleaseSafe, ///< Optimized, all checks.
+    ReleaseFast, ///< Optimized, no checks.
+};
+
+struct TargetOptions {
+    std::string triple; ///< Empty for this machine.
+    BuildMode mode = BuildMode::Debug;
+};
+
+/// Returns null and sets `problem` if the target is unknown.
+std::unique_ptr<llvm::TargetMachine> createTarget(const TargetOptions& options, std::string& problem);
+
+/// Turns a program without errors into LLVM code and optimizes it. Returns null
+/// and sets `problem` if the result is not valid, which is a compiler bug.
+std::unique_ptr<llvm::Module> generate(const Program& program, llvm::LLVMContext& context,
+                                       llvm::TargetMachine& target, BuildMode mode, std::string& problem);
+
+/// Writes an object file. Returns false and sets `problem` if that fails.
+bool writeObject(llvm::Module& module, llvm::TargetMachine& target, const std::string& path,
+                 std::string& problem);
+
+} // namespace crucio

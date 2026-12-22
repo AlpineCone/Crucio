@@ -1,0 +1,126 @@
+extern "C" {
+    ?*var void malloc(usize size);
+    int32 printf(*char8 format, ...);
+    never exit(int32 code);
+}
+var int32 shared = 0;
+int32 fixed = 0;
+
+struct Counter {
+    int32 count = 0;
+    void add(*var self) { self.count += 1; }
+    int32 get(*self) { return self.count; }
+    void broken(*self) { self.count += 1; }       // error: this pointer is read-only
+    Counter make() { return Counter {}; }
+}
+
+int32 noReturn(bool b) {                          // error: must return an int32 on every path
+    if (b) { return 1; }
+}
+int32 returnsBoth(bool b) { if (b) { return 1; } else { return 2; } }
+int32 endless() { while (true) {} }
+int32 breaks() { while (true) { break; } }        // error: must return an int32 on every path
+int32 stops() { exit(1); }
+never finishes(bool b) { if (b) { exit(1); } }    // error: returns never, but its end can be reached
+never returns() { return; }                       // error: returns never, so it cannot return
+void value() { return 1; }                        // error: returns nothing
+int32 noValue() { return; }                       // error: must return an int32
+void dead() {
+    return;
+    shared = 1;                                   // error: this code can never run
+}
+void deadLoop() {
+    for (i in 0..3) {
+        continue;
+        shared = i;                               // error: this code can never run
+    }
+}
+void jumps() {
+    break;                                        // error: 'break' is allowed only inside a loop
+}
+void labels() {
+    a: while (shared < 3) {
+        a: while (shared < 2) {                   // error: there is already a loop named 'a'
+            continue b;                           // error: there is no loop named 'b'
+        }
+    }
+}
+void defers() {
+    while (shared < 3) {
+        defer {
+            break;                                // error: 'break' cannot leave a 'defer'
+        }
+    }
+}
+void deferExit() {
+    defer exit(1);                                // error: a 'defer' must reach its end
+}
+int32 deferReturn() {
+    defer { return 1; }                           // error: 'return' is not allowed inside 'defer'
+    return 2;
+}                                                 
+
+void changes(int32 parameter, *int32 pointer, []int32 slice, Counter counter) {
+    val a = 1;
+    a = 2;                                        // error: 'a' is immutable
+    a += 2;                                       // error: 'a' is immutable
+    parameter = 2;                                // error: 'parameter' is immutable
+    fixed = 2;                                    // error: 'fixed' is immutable
+    *pointer = 2;                                 // error: this pointer is read-only
+    slice[0] = 2;                                 // error: this slice is read-only
+    counter.add();                                // error: 'counter' is immutable
+    counter.count = 1;                            // error: 'counter' is immutable
+    Counter.make().add();                         // error: this is a temporary value
+    Counter.make().count = 1;                     // error: this is a temporary value
+    val array = [1, 2];
+    array[0] = 3;                                 // error: 'array' is immutable
+    _ = &var array;                               // error: 'array' is immutable
+    _ = &var array[..];                           // error: 'array' is immutable
+    _ = &var slice[..];                           // error: this slice is read-only
+    val view = &counter;
+    view.add();                                   // error: this pointer is read-only
+    _ = view.get();
+    for (x in 0..3) { x = 1; }                    // error: 'x' is immutable
+    for (*var x in &array) {}                     // error: cannot be reached through this pointer
+    for (*x in array) {}                          // error: cannot be reached through this pointer
+    _ = counter.make();                           // error: 'make' has no 'self'
+    _ = counter.get;                              // error: 'get' is a method and must be called
+}
+
+int32 nulls(?int32 a, bool b) {
+    if (b && a != null) { _ = a + 1; }
+    if (b || a != null) { _ = a + 1; }            // error: '+' does not work on '?int32'
+    if (a == null) { shared = 1; }
+    _ = a + 1;                                    // error: '+' does not work on '?int32'
+    var ?int32 c = a;
+    if (c != null) { _ = c + 1; }                 // error: '+' does not work on '?int32'
+    while (a == null) { if (b) { break; } }
+    _ = a + 1;                                    // error: '+' does not work on '?int32'
+    if (a == null) { return 0; }
+    return a;
+}
+
+void names(int32 a) {
+    val a = 1;                                    // error: 'a' is already declared in this function
+    val shared = 1;                               // error: already the name of something in this module
+    val cast = 1;                                 // error: 'cast' is a built-in name
+    { val inner = 1; _ = inner; }
+    _ = inner;                                    // error: there is no 'inner' here
+    val b = b;                                    // error: there is no 'b' here
+}
+
+void unsafety() {
+    _ = malloc(5);                                // error: calling 'malloc' is unsafe
+    _ = printf("x");                              // error: calling 'printf' is unsafe
+    _ = unsafe malloc(5);
+    unsafe { _ = malloc(5); }
+    val f = malloc;                               // error: 'malloc' is unsafe, and its type does not show that
+    val g = unsafe printf;                        // error: a function with '...' can only be called
+    val p = &shared;
+    _ = offset(p, 1);                             // error: 'offset' is unsafe
+    _ = sliceFrom(p, 1);                          // error: 'sliceFrom' is unsafe
+    _ = bitCast<uint32>(shared);                  // error: 'bitCast' is unsafe
+    _ = unsafe bitCast<uint64>(shared);           // error: different sizes
+    _ = unsafe printf("%s", "x");
+    _ = unsafe printf("%d", Counter {});          // error: a Counter cannot be passed to C here
+}

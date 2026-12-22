@@ -1,0 +1,63 @@
+// The order in which deferred code runs, for every way out of a block.
+extern "C" int32 putchar(int32 c);
+extern "C" int32 printf(*char8 format, ...);
+
+struct Big { [4]int64 values; }
+
+void put(char8 c) { _ = putchar(cast<int32>(c)); }
+void end() { put('\n'); }
+
+int32 early(int32 n) {
+    defer put('a');
+    for (i in 0..5) {
+        defer put('b');
+        if (i == n) { return i; }
+        defer { put('c'); defer put('d'); put('e'); }
+        if (i == 1) { continue; }
+        if (i == 2) { break; }
+        put('.');
+    }
+    put('f');
+    defer put('g');
+    return 9;
+}
+
+var int32 changed = 1;
+
+void change(int32 to) { changed = to; }
+
+int32 before() {
+    defer change(2);
+    return changed;
+}
+
+Big large(*var Big source) {
+    defer { source.values[0] = 50; }
+    return *source;
+}
+
+int32 inDefer() {
+    defer {
+        for (i in 0..9) {
+            defer put('x');
+            if (i == 2) { break; }
+        }
+    }
+    {
+        defer put('i');
+        put('h');
+    }
+    put('j');
+    return 0;
+}
+
+void main() {
+    _ = early(0); end();                        // output: ba
+    _ = early(9); end();                        // output: .cedbcedbcedbfga
+    _ = early(1); end();                        // output: .cedbba
+    _ = inDefer(); end();                       // output: hijxxx
+    _ = unsafe printf("%d %d\n", before(), changed); // output: 1 2
+    var b = Big { values = [1, 2, 3, 4] };
+    val copy = large(&var b);
+    _ = unsafe printf("%lld %lld\n", copy.values[0], b.values[0]); // output: 1 50
+}

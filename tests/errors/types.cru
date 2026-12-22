@@ -1,0 +1,124 @@
+struct Point { int32 x; int32 y; }
+struct Empty {}
+extern "C" int32 puts(*char8 text);
+void nothing() {}
+int32 one() { return 1; }
+void main() {}
+
+int32 conversions(uint32 u, int32 i, int64 l, float32 f, bool b, char8 c, usize z, ?int32 o, *int32 p, []int32 s) {
+    int32 a1 = l;                  // error: expected an int32, found an int64
+    int32 a2 = u;                  // error: expected an int32, found a uint32
+    uint32 a3 = i;                 // error: expected a uint32, found an int32
+    int32 a4 = f;                  // error: expected an int32, found a float32
+    float32 a5 = i;                // error: expected a float32, found an int32
+    int32 a6 = b;                  // error: expected an int32, found a bool
+    bool a7 = i;                   // error: expected a bool, found an int32
+    int32 a8 = c;                  // error: expected an int32, found a char8
+    char8 a9 = i;                  // error: expected a char8, found an int32
+    uint64 b1 = z;
+    usize b2 = b1;                 // error: expected a usize, found a uint64
+    int32 b3 = o;                  // error: expected an int32, found a ?int32
+    *var int32 b4 = p;             // error: expected a *var int32, found a *int32
+    []var int32 b5 = s;            // error: expected a []var int32, found a []int32
+    int32 b6 = null;               // error: expected an int32, found null
+    int32 b7 = 1.5;                // error: expected an int32, found a number with a fraction
+    int32 b8 = 'a';                // error: expected an int32, found a character
+    bool b9 = 1;                   // error: expected a bool, found a whole number
+    char8 c1 = 65;                 // error: expected a char8, found a whole number
+    uint8 c2 = 256;                // error: 256 does not fit in 'uint8'
+    uint8 c3 = -1;                 // error: -1 does not fit in 'uint8'
+    int8 c4 = -129;                // error: -129 does not fit in 'int8'
+    val c5 = 9223372036854775808;  // error: too large for int64
+    char8 c6 = '€';                // error: does not fit in one char8
+    char8 c7 = '\u{e9}';           // error: does not fit in one char8
+    float32 c8 = 16777217;         // error: cannot hold this number exactly
+    float16 c9 = 70000.0;          // error: too large for 'float16'
+    val d1 = null;                 // error: the type of 'null' is not known here
+    val d2 = nothing();            // error: this gives no value
+    int32 d3 = nothing();          // error: expected an int32, found nothing
+    [3]int32 d4 = [1, 2];          // error: expected a [3]int32, found a [2]int32
+    val d5 = [];                   // error: the type of this empty array is not known
+    val d6 = [1, 'a'];             // error: expected an int32, found a character
+    isize d7 = z;                  // error: expected an isize, found a usize
+    isize d8 = u;                  // error: expected an isize, found a uint32
+    int d9 = 1;                    // error: there is no type 'int'
+    Missing e1 = 1;                // error: there is no type 'Missing'
+    void e2 = nothing();           // error: a variable is a value, and 'void' has none
+    string e3 = 5;                 // error: expected a string, found a whole number
+    val e4 = 99999999999999999999999999999999999999999; // error: no integer type can hold this number
+    return 0;
+}
+
+int32 operators(uint32 u, int32 i, float32 f, bool b, char8 c, string s, ?int32 o, *int32 p) {
+    _ = u + i;                     // error: 'uint32' and 'int32' do not mix
+    _ = i + f;                     // error: 'int32' and 'float32' do not mix
+    _ = b + b;                     // error: '+' does not work on 'bool'
+    _ = c + c;                     // error: '+' does not work on 'char8'
+    _ = c + 1;                     // error: expected a char8, found a whole number
+    _ = s + s;                     // error: '+' does not work on 'string'
+    _ = s < s;                     // error: '<' does not work on 'string'
+    _ = o + 1;                     // error: '+' does not work on '?int32'
+    _ = p + 1;                     // error: expected a *int32, found a whole number
+    _ = p < p;                     // error: '<' does not work on '*int32'
+    _ = f & f;                     // error: '&' does not work on 'float32'
+    _ = f +% f;                    // error: '+%' does not work on 'float32'
+    _ = f << 1;                    // error: '<<' works on integers
+    _ = i << 32;                   // error: must be less than 32
+    _ = i << -1;                   // error: must be less than 32
+    _ = 1 +% 2;                    // error: '+%' needs a type to wrap around in
+    _ = !i;                        // error: '!' does not work on 'int32'
+    _ = -b;                        // error: '-' does not work on 'bool'
+    _ = -u;                        // error: a uint32 cannot be negative
+    _ = ~f;                        // error: '~' does not work on 'float32'
+    _ = i / 0;                     // error: this divides by zero
+    _ = 1 % 0;                     // error: this divides by zero
+    _ = i == null;                 // error: this can never be null, because its type is 'int32'
+    _ = null == null;              // error: 'null' can only be compared with an optional
+    _ = i ?? 1;                    // error: this can never be null
+    _ = o ?? 1.5;                  // error: expected an int32, found a number with a fraction
+    _ = one == one;                // error: '==' does not work on 'int32()'
+    _ = *i;                        // error: '*' follows a pointer, and this is an int32
+    _ = &5;                        // error: this is a temporary value and has no address
+    _ = &one();                    // error: this is a temporary value and has no address
+    _ = if (i) 1 else 2;           // error: a condition is a bool, and this is an int32
+    _ = if (1) 1 else 2;           // error: a condition is a bool, and this is a number
+    _ = if (o) 1 else 2;           // error: a condition is a bool, and this is a ?int32
+    _ = if (b) 1 else 'a';         // error: a character and a number do not mix
+    _ = b && i;                    // error: a condition is a bool, and this is an int32
+    _ = null;                      // error: there is no value here to discard
+    _ = nothing();                 // error: there is no value here to discard
+    return 0;
+}
+
+int32 members(Point p, [3]int32 a, ?Point o, *Point q) {
+    _ = p.z;                       // error: a Point has no 'z'
+    _ = o.x;                       // error: a ?Point has no 'x'
+    _ = a[3];                      // error: outside the array, which has 3 elements
+    _ = a[-1];                     // error: does not fit in 'usize'
+    _ = a[1.5];                    // error: an index is an integer
+    _ = a['a'];                    // error: an index is an integer
+    _ = a[..4];                    // error: outside the array, which has 3 elements
+    _ = p[0];                      // error: a Point has no elements
+    _ = p[..];                     // error: a Point has no elements
+    _ = p();                       // error: a Point cannot be called
+    _ = one(1);                    // error: too many arguments
+    _ = operators(1);              // error: the argument 'i' is missing
+    _ = missing;                   // error: there is no 'missing' here
+    _ = Point;                     // error: 'Point' is a type, and a value is needed here
+    _ = Point { x = 1 };           // error: the field 'y' needs a value
+    _ = Point { x = 1, y = 2, x = 3 }; // error: the field 'x' is given twice
+    _ = Point { x = 1, y = 2, z = 3 }; // error: 'Point' has no field 'z'
+    _ = Point { x = 1, y = true }; // error: expected an int32, found a bool
+    _ = Point.origin();            // error: 'Point' has no function 'origin'
+    one();                         // error: this call gives an int32 that is not used
+    _ = cast<int32>(true);         // error: there is no conversion from 'bool' to 'int32'
+    _ = cast<bool>(1);             // error: there is no conversion from 'int32' to 'bool'
+    _ = cast<int8>(200);           // error: does not fit in 'int8'
+    _ = cast;                      // error: 'cast' is built in and can only be called
+    _ = cast(5);                   // error: write the type
+    _ = cast<1>(5);                // error: expected a type
+    _ = truncate<int64>(one());    // error: 'truncate' makes an integer shorter
+    return 0;
+}
+
+bool sameEmpty(Empty a, Empty b) { return a == b; }

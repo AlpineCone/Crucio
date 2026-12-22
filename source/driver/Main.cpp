@@ -1,11 +1,13 @@
+#include "driver/Files.h"
 #include "syntax/Parser.h"
 #include "text/Diagnostics.h"
 
-#include <cstdio>
-#include <fstream>
+#ifdef CRUCIO_HAS_BACKEND
+#include "driver/Build.h"
+#include "semantic/Checker.h"
+#endif
+
 #include <iostream>
-#include <iterator>
-#include <optional>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -17,24 +19,31 @@ using namespace crucio;
 constexpr std::string_view usage =
     "usage: crucio <command> [options] <files>\n"
     "\n"
+#ifdef CRUCIO_HAS_BACKEND
+    "  build <file>     build a program\n"
+    "  run <file> ...   build a program and run it with the arguments after it\n"
+    "  check <files>    report errors without building\n"
+#else
     "  check <files>    report syntax errors\n"
+#endif
     "  tree <files>     print the syntax tree, for debugging the compiler\n"
     "  help             show this text\n"
     "\n"
+#ifdef CRUCIO_HAS_BACKEND
+    "options for build and run:\n"
+    "  --mode <mode>    debug (the default), release-safe or release-fast\n"
+    "\n"
+    "options for build:\n"
+    "  -o <path>        where to write the output\n"
+    "  --kind <kind>    executable (the default) or object\n"
+    "  --target <name>  system to build for, such as aarch64-linux-gnu\n"
+    "  --sysroot <dir>  where the C library of that system is\n"
+    "  -l<name>         link with a C library\n"
+    "  --emit-llvm      write LLVM code instead\n"
+    "\n"
+#endif
     "options for check and tree:\n"
     "  --statements     treat each file as the inside of a function\n";
-
-std::optional<std::string> readFile(const std::string& path) {
-    std::ifstream stream(path, std::ios::binary);
-    if (!stream) {
-        return std::nullopt;
-    }
-    std::string text(std::istreambuf_iterator<char>(stream), {});
-    if (stream.bad()) {
-        return std::nullopt;
-    }
-    return text;
-}
 
 int run(const std::vector<std::string>& arguments) {
     const std::string command = arguments.empty() ? "help" : arguments[0];
@@ -42,6 +51,11 @@ int run(const std::vector<std::string>& arguments) {
         std::cout << usage;
         return 0;
     }
+#ifdef CRUCIO_HAS_BACKEND
+    if (command == "build" || command == "run") {
+        return build({arguments.begin() + 1, arguments.end()}, command == "run");
+    }
+#endif
     if (command != "check" && command != "tree") {
         std::cerr << "crucio: unknown command '" << command << "'\n\n" << usage;
         return 2;
@@ -66,21 +80,21 @@ int run(const std::vector<std::string>& arguments) {
 
     bool failed = false;
     for (const std::string& path : paths) {
-        std::optional<std::string> text = readFile(path);
-        if (!text) {
-            std::cerr << "crucio: cannot read '" << path << "'\n";
+        std::string text;
+        if (!readSource(path, text)) {
             failed = true;
             continue;
         }
-        if (text->size() > SourceFile::maxSize) {
-            std::cerr << "crucio: '" << path << "' is too large\n";
-            failed = true;
-            continue;
-        }
-        const SourceFile file(path, std::move(*text));
+        const SourceFile file(path, std::move(text));
         Diagnostics diagnostics;
         SyntaxTree tree;
         parse(file, diagnostics, tree, mode);
+#ifdef CRUCIO_HAS_BACKEND
+        if (command == "check" && mode == ParseMode::File && !diagnostics.hasErrors()) {
+            Program program(64);
+            check(tree, diagnostics, program);
+        }
+#endif
         std::cerr << diagnostics.render(file);
         failed |= diagnostics.hasErrors();
         if (command == "tree") {

@@ -1,0 +1,47 @@
+int32 same = 1;
+void same() {}                                    // error: 'same' is already declared on line 1
+int32 a = b;
+int32 b = a;                                      // error: the value of 'a' depends on itself
+int32 called = compute();                         // error: the value of a global must be a constant
+usize length = 1;
+usize size() { return 1; }
+int32 compute() { return 1; }
+[length + 1]int32 list = [1, 2];
+[size()]int32 bad = [1];                       // error: the length of an array must be a constant
+[-1]int32 negative = [];                          // error: does not fit in 'usize'
+struct Self {}                                    // error: 'Self' is the name of a built-in type
+struct Loop { Loop inner; }                       // error: 'Loop' would contain itself
+struct First { Second second; }
+struct Second { [2]First first; }                 // error: 'First' would contain itself
+struct Chain { ?*Chain next = null; []Chain all; }
+struct Fields {
+    int32 x;
+    int64 x;                                      // error: 'Fields' already has a field 'x'
+    void nothing;                                 // error: a field is a value, and 'void' has none
+    void run() {}
+    void run() {}                                 // error: 'Fields' already has a method 'run'
+    void x() {}                                   // error: 'Fields' already has a field with this name
+}
+type Number = int32;
+type Circle = Circle;                             // error: the alias 'Circle' refers to itself
+Number count = 5;
+int32 cast() { return 1; }                        // error: 'cast' is the name of a built-in function
+void twice(int32 x, int32 x) {}                   // error: there are two parameters named 'x'
+void gap(int32 x = 1, int32 y) {}                 // error: a parameter after one with a default needs one too
+void hidden(int32 count) {}                       // error: already the name of something in this module
+void noBody();                                    // error: 'noBody' has no body
+extern "C" void slices([]int32 x);                // error: C has no type like '[]int32'
+extern "C" void maybe(?int32 x);                  // error: C has no type like '?int32'
+extern "C" void byValue(Chain x);                 // error: passing 'Chain' to or from C is not supported yet
+extern "C" int32 rand();
+int32 random() { return rand(); }
+extern "C" int32 rand();                         // error: 'rand' is already declared on line 36
+struct Sizes { [sizeOf<Sizes>()]uint8 bytes; }    // error: the size of 'Sizes' depends on itself
+[1000000][1000000][1000]uint8 huge = [[[0; 1000]; 1000000]; 1000000]; // error: this array is too large // error: this array is too large
+struct Defaults { int32 x = compute(); }          // error: the default of a field must be a constant
+struct Inner { int32 x = 5; }
+struct Outer { Late late = Late {}; Inner inner = Inner {}; }
+struct Late { int32 y = 6; }
+Outer outer = Outer {};
+int32 useAll() { return list[0] + count + outer.late.y; }
+int32 main(int32 x) { return x; }                 // error: 'main' takes no parameters

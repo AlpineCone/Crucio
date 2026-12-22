@@ -11,6 +11,10 @@ concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: true
 
+env:
+  # Leaks do not matter in a program that runs once and ends.
+  ASAN_OPTIONS: detect_leaks=0
+
 jobs:
   build:
     name: ${{ matrix.name }}
@@ -20,15 +24,35 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - { name: Linux with GCC, runner: ubuntu-24.04, options: -DCMAKE_CXX_COMPILER=g++ }
-          - { name: Linux with sanitizers, runner: ubuntu-24.04, options: -DCMAKE_CXX_COMPILER=clang++ -DCRUCIO_SANITIZE=ON }
-          - { name: macOS, runner: macos-15 }
+          - { name: Linux with GCC, runner: ubuntu-24.04, options: -DCMAKE_CXX_COMPILER=g++, package: linux-x64 }
+          - { name: Linux on ARM, runner: ubuntu-24.04-arm, options: -DCMAKE_CXX_COMPILER=g++, package: linux-arm64 }
+          - { name: Linux with sanitizers, runner: ubuntu-24.04, options: -DCMAKE_CXX_COMPILER=clang++ -DCRUCIO_SANITIZE=ON, package: linux-x64 }
+          - { name: macOS, runner: macos-15, package: macos-arm64 }
+          # There is no LLVM package for Windows yet, so only the parser is built.
           - { name: Windows, runner: windows-2025 }
     steps:
       - uses: actions/checkout@v7
+      - name: Get LLVM
+        if: matrix.package
+        env:
+          FILE: llvm-clang-static-23.1.7-${{ matrix.package }}
+        run: |
+          curl -fsSL --retry 3 -o llvm.zip "https://github.com/AlpineJoyrider/CompilerBackend/releases/download/0.1.0/$FILE.zip"
+          unzip -q llvm.zip -d llvm
+          tar -xf "$(find llvm -name '*.tar.xz')" -C llvm
+          dirname "$(find "$PWD/llvm" -name link-flags.txt)" | sed 's/^/CMAKE_PREFIX_PATH=/' >> "$GITHUB_ENV"
       - run: cmake -S . -B build -DCMAKE_BUILD_TYPE=Release ${{ matrix.options }}
       - run: cmake --build build --config Release --parallel 4
       - run: ctest --test-dir build -C Release --output-on-failure
+      - name: Programs, traps and errors
+        if: matrix.package
+        run: python3 tests/run.py build/crucio
+      - name: Integer arithmetic
+        if: matrix.package && !cancelled()
+        run: python3 tests/arithmetic.py build/crucio 150
+      - name: Damaged programs
+        if: matrix.package && !cancelled()
+        run: python3 tests/fuzz.py build/crucio 60
 
   grammar:
     name: Parser against the formal grammar

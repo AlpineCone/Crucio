@@ -1,0 +1,1548 @@
+#include "backend/CodeGenerator.h"
+
+#include <llvm/Analysis/CGSCCPassManager.h>
+#include <llvm/Analysis/LoopAnalysisManager.h>
+#include <llvm/BinaryFormat/Dwarf.h>
+#include <llvm/IR/DIBuilder.h>
+#include <llvm/IR/IRBuilder.h>
+#include <llvm/IR/LegacyPassManager.h>
+#include <llvm/IR/MDBuilder.h>
+#include <llvm/IR/Verifier.h>
+#include <llvm/MC/TargetRegistry.h>
+#include <llvm/Passes/PassBuilder.h>
+#include <llvm/Support/FileSystem.h>
+#include <llvm/Support/Path.h>
+#include <llvm/Support/TargetSelect.h>
+#include <llvm/Support/raw_ostream.h>
+#include <llvm/TargetParser/Host.h>
+#include <llvm/Transforms/Utils/BasicBlockUtils.h>
+
+#include <algorithm>
+#include <format>
+#include <optional>
+#include <unordered_map>
+
+namespace crucio {
+
+namespace {
+
+using llvm::APFloat;
+using llvm::APInt;
+using llvm::BasicBlock;
+using llvm::Value;
+
+/// Structs, arrays, and optionals of them live in memory, and code passes their
+/// address around. All other types are LLVM values.
+bool isAggregate(const Type* type) {
+    while (type->is(TypeKind::Optional)) {
+        type = type->element;
+    }
+    return type->is(TypeKind::Struct) || type->is(TypeKind::Array);
+}
+
+bool hasValue(const Type* type) { return !type->is(TypeKind::Void) && !type->is(TypeKind::Never); }
+
+class Generator {
+public:
+    Generator(const Program& program, llvm::LLVMContext& context, llvm::TargetMachine& target, BuildMode mode)
+        : program(program), context(context), target(target), mode(mode),
+          module(std::make_unique<llvm::Module>(program.file->path(), context)), builder(context),
+          layout(target.createDataLayout()), debug(*module) {
+        module->setDataLayout(layout);
+        module->setTargetTriple(target.getTargetTriple());
+        module->setPICLevel(llvm::PICLevel::BigPIC);
+        module->setPIELevel(llvm::PIELevel::Large);
+        pointerType = builder.getPtrTy();
+        sizeType = builder.getInt64Ty();
+        sliceType = llvm::StructType::get(context, {pointerType, sizeType});
+    }
+
+    std::unique_ptr<llvm::Module> run() {
+        startDebugInfo();
+        for (const Function& function : program.functions) {
+            functions[&function] = declare(function);
+        }
+        for (const Global& global : program.globals) {
+            globals[&global] = new llvm::GlobalVariable(*module, lower(global.type), !global.isMutable,
+                                                        llvm::GlobalValue::InternalLinkage, nullptr,
+                                                        "crucio." + std::string(global.name));
+        }
+        for (const Global& global : program.globals) {
+            globals[&global]->setInitializer(constant(global.value));
+        }
+        for (const Function& function : program.functions) {
+            if (function.body != nullptr) {
+                define(function);
+            }
+        }
+        // Comparing one type can need the comparison of another.
+        while (!pendingComparisons.empty()) {
+            const auto [type, compare] = pendingComparisons.back();
+            pendingComparisons.pop_back();
+            defineComparison(type, compare);
+        }
+        if (program.main != nullptr) {
+            defineStart();
+        }
+        debug.finalize();
+        return std::move(module);
+    }
+
+private:
+    const Program& program;
+    llvm::LLVMContext& context;
+    llvm::TargetMachine& target;
+    BuildMode mode;
+    std::unique_ptr<llvm::Module> module;
+    llvm::IRBuilder<> builder;
+    llvm::DataLayout layout;
+    llvm::DIBuilder debug;
+
+    llvm::PointerType* pointerType = nullptr;
+    llvm::IntegerType* sizeType = nullptr;
+    llvm::StructType* sliceType = nullptr;
+    std::unordered_map<const Type*, llvm::Type*> lowered;
+    std::unordered_map<const Function*, llvm::Function*> functions;
+    std::unordered_map<const Global*, llvm::GlobalVariable*> globals;
+    std::unordered_map<const Type*, llvm::Function*> comparisons;
+    std::vector<std::pair<const Type*, llvm::Function*>> pendingComparisons;
+    std::map<std::string, llvm::GlobalVariable*, std::less<>> strings;
+    llvm::Function* trapFunction = nullptr;
+    llvm::DIFile* debugFile = nullptr;
+    llvm::DISubprogram* debugScope = nullptr;
+
+    // The function being generated.
+    const Function* current = nullptr;
+    llvm::Function* code = nullptr;
+    llvm::Instruction* allocations = nullptr; ///< New stack slots go before this.
+    Value* resultSlot = nullptr;              ///< Where an aggregate result goes.
+    std::unordered_map<const Local*, Value*> locals;
+    std::vector<std::vector<const Stmt*>> scopes; ///< The defers of each open block.
+    struct Loop {
+        BasicBlock* next;
+        BasicBlock* end;
+        size_t scopeCount;
+    };
+    std::unordered_map<const Stmt*, Loop> loops;
+
+    bool isChecked() const { return mode != BuildMode::ReleaseFast; }
+
+    // ------------------------------------------------------------ types
+
+    llvm::Type* lower(const Type* type) {
+        llvm::Type*& result = lowered[type];
+        if (result == nullptr) {
+            // Lowering an element may move the entry, so it is looked up again.
+            llvm::Type* made = makeType(type);
+            return lowered[type] = made;
+        }
+        return result;
+    }
+
+    llvm::Type* makeType(const Type* type) {
+        switch (type->kind) {
+        case TypeKind::Error:
+        case TypeKind::Void:
+        case TypeKind::Never: return builder.getVoidTy();
+        case TypeKind::Bool: return builder.getInt1Ty();
+        case TypeKind::Integer:
+        case TypeKind::Character: return builder.getIntNTy(type->bits);
+        case TypeKind::Float: return llvm::Type::getFloatingPointTy(context, semantics(type));
+        case TypeKind::Pointer:
+        case TypeKind::Function: return pointerType;
+        case TypeKind::Slice: return sliceType;
+        case TypeKind::Array: return llvm::ArrayType::get(lower(type->element), type->length);
+        case TypeKind::Optional:
+            return type->isNullable()
+                       ? static_cast<llvm::Type*>(pointerType)
+                       : llvm::StructType::get(context, {lower(type->element), builder.getInt1Ty()});
+        case TypeKind::Struct: {
+            std::vector<llvm::Type*> fields;
+            for (const Field& field : type->structure->fields) {
+                fields.push_back(lower(field.type));
+            }
+            return llvm::StructType::create(context, fields, std::string(type->name));
+        }
+        }
+        return nullptr;
+    }
+
+    static const llvm::fltSemantics& semantics(const Type* type) {
+        switch (type->bits) {
+        case 16: return APFloat::IEEEhalf();
+        case 32: return APFloat::IEEEsingle();
+        case 64: return APFloat::IEEEdouble();
+        default: return APFloat::IEEEquad();
+        }
+    }
+
+    llvm::Align alignment(const Type* type) { return layout.getABITypeAlign(lower(type)); }
+    uint64_t sizeOf(const Type* type) { return layout.getTypeAllocSize(lower(type)); }
+
+    llvm::ConstantInt* size(uint64_t value) { return llvm::ConstantInt::get(sizeType, value); }
+
+    // ------------------------------------------------------------ functions
+
+    // Values that C knows are passed exactly as C does, so one kind of function
+    // pointer serves both. An aggregate is passed as a pointer to a copy, and
+    // returned through a pointer in front of the other arguments.
+
+    llvm::FunctionType* signature(const Type* type, bool isVariadic) {
+        std::vector<llvm::Type*> parameters;
+        const bool viaMemory = isAggregate(type->element);
+        if (viaMemory) {
+            parameters.push_back(pointerType);
+        }
+        for (const Type* parameter : type->parameters) {
+            parameters.push_back(isAggregate(parameter) ? pointerType : lower(parameter));
+        }
+        return llvm::FunctionType::get(viaMemory ? builder.getVoidTy() : lower(type->element), parameters,
+                                       isVariadic);
+    }
+
+    /// C expects that small numbers are widened to an int.
+    static std::optional<llvm::Attribute::AttrKind> extension(const Type* type) {
+        if (type->is(TypeKind::Bool) ||
+            ((type->is(TypeKind::Integer) || type->is(TypeKind::Character)) && type->bits < 32)) {
+            return type->isSigned ? llvm::Attribute::SExt : llvm::Attribute::ZExt;
+        }
+        return std::nullopt;
+    }
+
+    llvm::AttributeList attributes(const Type* type) {
+        llvm::AttributeList list;
+        unsigned first = 0;
+        if (isAggregate(type->element)) {
+            list = list.addParamAttribute(context, 0, llvm::Attribute::NoAlias);
+            first = 1;
+        } else if (const auto kind = extension(type->element)) {
+            list = list.addRetAttribute(context, *kind);
+        }
+        for (size_t i = 0; i < type->parameters.size(); ++i) {
+            if (const auto kind = extension(type->parameters[i])) {
+                list = list.addParamAttribute(context, first + static_cast<unsigned>(i), *kind);
+            }
+        }
+        if (type->element->is(TypeKind::Never)) {
+            list = list.addFnAttribute(context, llvm::Attribute::NoReturn);
+        }
+        return list;
+    }
+
+    llvm::Function* declare(const Function& function) {
+        const bool isVisible = function.isExtern || function.isExported;
+        llvm::Function* result = llvm::Function::Create(
+            signature(function.type, function.isVariadic),
+            isVisible ? llvm::GlobalValue::ExternalLinkage : llvm::GlobalValue::InternalLinkage,
+            function.linkName, *module);
+        result->setAttributes(attributes(function.type));
+        if (function.body != nullptr) {
+            prepare(*result);
+        }
+        return result;
+    }
+
+    /// Attributes of every function whose code is made here.
+    void prepare(llvm::Function& function) {
+        function.addFnAttr(llvm::Attribute::NoUnwind);
+        const llvm::Triple& triple = module->getTargetTriple();
+        if (!triple.isOSWindows() && (triple.isX86() || triple.isAArch64())) {
+            // Touches every page of a large frame, so running out of stack always
+            // stops the program instead of writing to other memory.
+            function.addFnAttr("probe-stack", "inline-asm");
+        }
+        if (mode == BuildMode::Debug) {
+            function.addFnAttr("frame-pointer", "all");
+        }
+        if (mode != BuildMode::ReleaseFast) {
+            function.setUWTableKind(llvm::UWTableKind::Async);
+        }
+    }
+
+    void define(const Function& function) {
+        begin(*functions[&function]);
+        current = &function;
+        startDebugScope(function);
+        setLocation(function.body->range);
+        auto argument = code->arg_begin();
+        if (isAggregate(function.result)) {
+            resultSlot = &*argument++;
+        }
+        for (const Local* parameter : function.parameters) {
+            Value* value = &*argument++;
+            value->setName(llvm::StringRef(parameter->name));
+            if (!isAggregate(parameter->type)) {
+                Value* slot = allocate(parameter->type, parameter->name);
+                store(value, slot, parameter->type);
+                value = slot;
+            }
+            locals[parameter] = value;
+        }
+        statement(function.body);
+        if (function.result->is(TypeKind::Void)) {
+            builder.CreateRetVoid();
+        } else {
+            builder.CreateUnreachable();
+        }
+        finish();
+    }
+
+    void begin(llvm::Function& function) {
+        code = &function;
+        current = nullptr;
+        resultSlot = nullptr;
+        debugScope = nullptr;
+        locals.clear();
+        loops.clear();
+        scopes.clear();
+        builder.SetInsertPoint(BasicBlock::Create(context, "entry", code));
+        builder.SetCurrentDebugLocation(llvm::DebugLoc());
+        // A marker that is removed at the end.
+        allocations = builder.CreateAlloca(builder.getInt1Ty());
+    }
+
+    void finish() {
+        allocations->eraseFromParent();
+        llvm::EliminateUnreachableBlocks(*code);
+    }
+
+    /// The function that the C start-up code calls.
+    void defineStart() {
+        llvm::Function* start = llvm::Function::Create(
+            llvm::FunctionType::get(builder.getInt32Ty(), false), llvm::GlobalValue::ExternalLinkage, "main",
+            *module);
+        prepare(*start);
+        begin(*start);
+        llvm::Function* main = functions[program.main];
+        Value* result = builder.CreateCall(main);
+        const Type* type = program.main->result;
+        if (type->is(TypeKind::Never)) {
+            builder.CreateUnreachable();
+        } else {
+            builder.CreateRet(type->is(TypeKind::Void) ? builder.getInt32(0) : result);
+        }
+        finish();
+    }
+
+    // ------------------------------------------------------------ debug information
+
+    void startDebugInfo() {
+        if (mode != BuildMode::Debug) {
+            return;
+        }
+        llvm::SmallString<256> path(program.file->path());
+        llvm::sys::fs::make_absolute(path);
+        debugFile = debug.createFile(llvm::sys::path::filename(path), llvm::sys::path::parent_path(path));
+        debug.createCompileUnit(llvm::DISourceLanguageName(llvm::dwarf::DW_LANG_C11), debugFile, "crucio", false,
+                                "", 0, "", llvm::DICompileUnit::LineTablesOnly);
+        module->addModuleFlag(llvm::Module::Warning, "Debug Info Version", llvm::DEBUG_METADATA_VERSION);
+        if (module->getTargetTriple().isWindowsMSVCEnvironment()) {
+            module->addModuleFlag(llvm::Module::Warning, "CodeView", 1);
+        } else {
+            module->addModuleFlag(llvm::Module::Warning, "Dwarf Version", 5);
+        }
+    }
+
+    void startDebugScope(const Function& function) {
+        if (debugFile == nullptr) {
+            return;
+        }
+        const unsigned line = program.file->lineColumn(function.body->range.begin).line;
+        const std::string name = function.owner != nullptr
+                                     ? std::format("{}.{}", function.owner->name, function.name)
+                                     : std::string(function.name);
+        debugScope = debug.createFunction(debugFile, name, function.linkName, debugFile, line,
+                                          debug.createSubroutineType(debug.getOrCreateTypeArray({})), line,
+                                          llvm::DINode::FlagPrototyped, llvm::DISubprogram::SPFlagDefinition);
+        code->setSubprogram(debugScope);
+    }
+
+    void setLocation(SourceRange range) {
+        if (debugScope != nullptr) {
+            const LineColumn place = program.file->lineColumn(range.begin);
+            builder.SetCurrentDebugLocation(
+                llvm::DILocation::get(context, place.line, place.column, debugScope));
+        }
+    }
+
+    // ------------------------------------------------------------ memory
+
+    Value* allocate(const Type* type, std::string_view name = {}) {
+        llvm::IRBuilder<> entry(allocations);
+        llvm::AllocaInst* slot = entry.CreateAlloca(lower(type), nullptr, llvm::StringRef(name));
+        slot->setAlignment(alignment(type));
+        return slot;
+    }
+
+    Value* load(const Type* type, Value* from) {
+        return builder.CreateAlignedLoad(lower(type), from, alignment(type));
+    }
+    void store(Value* value, Value* to, const Type* type) {
+        builder.CreateAlignedStore(value, to, alignment(type));
+    }
+    void copy(Value* to, Value* from, const Type* type) {
+        builder.CreateMemCpy(to, alignment(type), from, alignment(type), sizeOf(type));
+    }
+    Value* member(const Type* type, Value* base, unsigned index) {
+        return builder.CreateStructGEP(lower(type), base, index);
+    }
+    Value* element(const Type* type, Value* base, Value* index) {
+        return builder.CreateInBoundsGEP(lower(type), base, index);
+    }
+
+    BasicBlock* block(const char* name) { return BasicBlock::Create(context, name, code); }
+
+    /// Goes on in a block that nothing reaches, after code that does not finish.
+    void startDeadCode() { builder.SetInsertPoint(block("dead")); }
+
+    // ------------------------------------------------------------ constants
+
+    llvm::GlobalVariable* text(std::string_view bytes) {
+        const auto found = strings.find(bytes);
+        if (found != strings.end()) {
+            return found->second;
+        }
+        llvm::Constant* data = llvm::ConstantDataArray::getString(context, llvm::StringRef(bytes), true);
+        auto* global = new llvm::GlobalVariable(*module, data->getType(), true,
+                                                llvm::GlobalValue::PrivateLinkage, data, "text");
+        global->setUnnamedAddr(llvm::GlobalValue::UnnamedAddr::Global);
+        global->setAlignment(llvm::Align(1));
+        strings.emplace(bytes, global);
+        return global;
+    }
+
+    llvm::Constant* constant(const Expr* expr) {
+        llvm::Type* type = lower(expr->type);
+        switch (expr->kind) {
+        case ExprKind::Integer: return llvm::ConstantInt::get(context, *expr->integer);
+        case ExprKind::Float: return llvm::ConstantFP::get(context, *expr->real);
+        case ExprKind::Null: return llvm::Constant::getNullValue(type);
+        case ExprKind::String: {
+            llvm::Constant* data = text(expr->text);
+            return expr->type->is(TypeKind::Slice)
+                       ? llvm::ConstantStruct::get(sliceType, {data, size(expr->text.size())})
+                       : data;
+        }
+        case ExprKind::Function: return functions.at(expr->function);
+        case ExprKind::Struct: {
+            std::vector<llvm::Constant*> fields;
+            for (const Expr* item : expr->items) {
+                fields.push_back(constant(item));
+            }
+            return llvm::ConstantStruct::get(llvm::cast<llvm::StructType>(type), fields);
+        }
+        case ExprKind::Array: {
+            std::vector<llvm::Constant*> elements;
+            for (const Expr* item : expr->items) {
+                elements.push_back(constant(item));
+            }
+            return llvm::ConstantArray::get(llvm::cast<llvm::ArrayType>(type), elements);
+        }
+        case ExprKind::Fill: {
+            llvm::Constant* value = constant(expr->a);
+            if (value->isNullValue()) {
+                return llvm::Constant::getNullValue(type);
+            }
+            return llvm::ConstantArray::get(
+                llvm::cast<llvm::ArrayType>(type),
+                std::vector<llvm::Constant*>(static_cast<size_t>(expr->type->length), value));
+        }
+        case ExprKind::Convert: {
+            llvm::Constant* value = constant(expr->a);
+            if (expr->conversion == Conversion::Wrap && !expr->type->isNullable()) {
+                return llvm::ConstantStruct::get(llvm::cast<llvm::StructType>(type),
+                                                 {value, builder.getTrue()});
+            }
+            return value;
+        }
+        default: return llvm::PoisonValue::get(type);
+        }
+    }
+
+    // ------------------------------------------------------------ traps
+
+    /// Stops the program with a message unless `good` is true.
+    void require(Value* good, SourceRange range, std::string_view message) {
+        if (!isChecked()) {
+            return;
+        }
+        if (const auto* known = llvm::dyn_cast<llvm::ConstantInt>(good); known != nullptr && known->isOne()) {
+            return;
+        }
+        BasicBlock* fail = block("trap");
+        BasicBlock* next = block("ok");
+        builder.CreateCondBr(good, next, fail, llvm::MDBuilder(context).createLikelyBranchWeights());
+        builder.SetInsertPoint(fail);
+        trap(range, message);
+        builder.SetInsertPoint(next);
+    }
+
+    void trap(SourceRange range, std::string_view message) {
+        const LineColumn place = program.file->lineColumn(range.begin);
+        const std::string line =
+            std::format("{}:{}:{}: trap: {}\n", program.file->path(), place.line, place.column, message);
+        builder.CreateCall(trapHandler(), {text(line), size(line.size())})->setDoesNotReturn();
+        builder.CreateUnreachable();
+    }
+
+    /// Writes a message to the error output and aborts.
+    llvm::Function* trapHandler() {
+        if (trapFunction != nullptr) {
+            return trapFunction;
+        }
+        llvm::FunctionType* type = llvm::FunctionType::get(builder.getVoidTy(), {pointerType, sizeType}, false);
+        trapFunction =
+            llvm::Function::Create(type, llvm::GlobalValue::InternalLinkage, "crucio.trap", *module);
+        prepare(*trapFunction);
+        trapFunction->setDoesNotReturn();
+        trapFunction->addFnAttr(llvm::Attribute::Cold);
+        trapFunction->addFnAttr(llvm::Attribute::NoInline);
+        llvm::IRBuilder<> body(BasicBlock::Create(context, "entry", trapFunction));
+        const bool isWindows = module->getTargetTriple().isOSWindows();
+        llvm::Type* countType = isWindows ? body.getInt32Ty() : body.getInt64Ty();
+        llvm::FunctionCallee write = module->getOrInsertFunction(
+            isWindows ? "_write" : "write",
+            llvm::FunctionType::get(isWindows ? body.getInt32Ty() : body.getInt64Ty(),
+                                    {body.getInt32Ty(), pointerType, countType}, false));
+        llvm::FunctionCallee abort =
+            module->getOrInsertFunction("abort", llvm::FunctionType::get(body.getVoidTy(), false));
+        body.CreateCall(write, {body.getInt32(2), trapFunction->getArg(0),
+                                body.CreateZExtOrTrunc(trapFunction->getArg(1), countType)});
+        body.CreateCall(abort)->setDoesNotReturn();
+        body.CreateUnreachable();
+        return trapFunction;
+    }
+
+    // ------------------------------------------------------------ expressions
+
+    /// The address of a place, or of a temporary copy of any other aggregate.
+    Value* address(const Expr* expr) {
+        switch (expr->kind) {
+        case ExprKind::Local: return locals.at(expr->local);
+        case ExprKind::Global: return globals.at(expr->global);
+        case ExprKind::Dereference: return value(expr->a);
+        case ExprKind::Field:
+            return member(expr->a->type, address(expr->a), static_cast<unsigned>(expr->index));
+        case ExprKind::Element: {
+            Value* base = address(expr->a);
+            Value* index = position(expr->b, size(expr->a->type->length), expr->b->range);
+            return element(expr->type, base, index);
+        }
+        case ExprKind::SliceElement: {
+            Value* slice = value(expr->a);
+            Value* index = position(expr->b, builder.CreateExtractValue(slice, 1), expr->b->range);
+            return element(expr->type, builder.CreateExtractValue(slice, 0), index);
+        }
+        case ExprKind::Convert:
+            if (expr->conversion == Conversion::Unwrap && !expr->a->type->isNullable()) {
+                return member(expr->a->type, address(expr->a), 0);
+            }
+            break;
+        default: break;
+        }
+        Value* slot = allocate(expr->type);
+        into(expr, slot);
+        return slot;
+    }
+
+    /// An index as a usize, after checking that it is less than `length`.
+    Value* position(const Expr* expr, Value* length, SourceRange range) {
+        Value* index = value(expr);
+        const unsigned width = std::max(index->getType()->getIntegerBitWidth(), 64u);
+        llvm::Type* wide = builder.getIntNTy(width);
+        // A negative number turns into a very large one here.
+        index = builder.CreateIntCast(index, wide, expr->type->isSigned);
+        require(builder.CreateICmpULT(index, builder.CreateZExt(length, wide)), range,
+                "index is out of range");
+        return builder.CreateTrunc(index, sizeType);
+    }
+
+    /// Like position, for the ends of a range, which may be equal to `length`.
+    Value* bound(const Expr* expr, Value* length) {
+        Value* index = value(expr);
+        const unsigned width = std::max(index->getType()->getIntegerBitWidth(), 64u);
+        llvm::Type* wide = builder.getIntNTy(width);
+        index = builder.CreateIntCast(index, wide, expr->type->isSigned);
+        require(builder.CreateICmpULE(index, builder.CreateZExt(length, wide)), expr->range,
+                "end of the slice is out of range");
+        return builder.CreateTrunc(index, sizeType);
+    }
+
+    /// Whether other code cannot change this place while it is being used.
+    static bool isStable(const Expr* expr) {
+        while (expr->kind == ExprKind::Field) {
+            expr = expr->a;
+        }
+        switch (expr->kind) {
+        case ExprKind::Local: return !expr->local->isMutable;
+        case ExprKind::Global: return !expr->global->isMutable;
+        case ExprKind::Dereference:
+        case ExprKind::Element:
+        case ExprKind::SliceElement:
+        case ExprKind::Convert: return false;
+        default: return true; // A temporary value.
+        }
+    }
+
+    /// The address of an aggregate that stays as it is while more code runs.
+    Value* snapshot(const Expr* expr) {
+        if (isStable(expr)) {
+            return address(expr);
+        }
+        Value* slot = allocate(expr->type);
+        into(expr, slot);
+        return slot;
+    }
+
+    /// A value to be used later: the address of a copy for an aggregate.
+    Value* operand(const Expr* expr) { return isAggregate(expr->type) ? snapshot(expr) : value(expr); }
+
+    /// Writes a value to memory that no other code can reach yet.
+    void into(const Expr* expr, Value* to) {
+        if (!hasValue(expr->type)) {
+            value(expr);
+            return;
+        }
+        if (!isAggregate(expr->type)) {
+            store(value(expr), to, expr->type);
+            return;
+        }
+        const Type* type = expr->type;
+        switch (expr->kind) {
+        case ExprKind::Local:
+        case ExprKind::Global:
+        case ExprKind::Dereference:
+        case ExprKind::Field:
+        case ExprKind::Element:
+        case ExprKind::SliceElement: copy(to, address(expr), type); return;
+        case ExprKind::Null: builder.CreateStore(builder.getFalse(), member(type, to, 1)); return;
+        case ExprKind::Convert:
+            if (expr->conversion == Conversion::Wrap) {
+                into(expr->a, member(type, to, 0));
+                builder.CreateStore(builder.getTrue(), member(type, to, 1));
+            } else {
+                copy(to, address(expr), type);
+            }
+            return;
+        case ExprKind::Struct: {
+            std::vector<unsigned> order(expr->items.size());
+            for (unsigned i = 0; i < order.size(); ++i) {
+                order[i] = i;
+            }
+            std::ranges::stable_sort(order, {}, [&](unsigned i) { return expr->items[i]->range.begin; });
+            for (const unsigned i : order) {
+                into(expr->items[i], member(type, to, i));
+            }
+            return;
+        }
+        case ExprKind::Array:
+            for (size_t i = 0; i < expr->items.size(); ++i) {
+                into(expr->items[i], element(type->element, to, size(i)));
+            }
+            return;
+        case ExprKind::Fill: fill(expr, to); return;
+        case ExprKind::Call: call(expr, to); return;
+        case ExprKind::If:
+            branch(expr->a, [&] { into(expr->b, to); }, [&] { into(expr->c, to); });
+            return;
+        case ExprKind::Coalesce: {
+            const Type* optional = expr->a->type;
+            Value* left = address(expr->a);
+            Value* isPresent = builder.CreateLoad(builder.getInt1Ty(), member(optional, left, 1));
+            select(
+                isPresent,
+                [&] {
+                    const bool staysOptional = type == optional;
+                    copy(to, staysOptional ? left : member(optional, left, 0), type);
+                },
+                [&] { into(expr->b, to); });
+            return;
+        }
+        default: value(expr); return; // Never finishes.
+        }
+    }
+
+    void fill(const Expr* expr, Value* to) {
+        const Type* type = expr->type->element;
+        const uint64_t count = expr->type->length;
+        Value* item = operand(expr->a);
+        if (count == 0) {
+            return;
+        }
+        if (const auto* known = llvm::dyn_cast<llvm::Constant>(item);
+            known != nullptr && !isAggregate(type) && known->isNullValue()) {
+            builder.CreateMemSet(to, builder.getInt8(0), sizeOf(expr->type), alignment(type));
+            return;
+        }
+        if (!isAggregate(type) && item->getType()->isIntegerTy(8)) {
+            builder.CreateMemSet(to, item, count, alignment(type));
+            return;
+        }
+        repeat(size(count), [&](Value* index) {
+            Value* slot = element(type, to, index);
+            isAggregate(type) ? copy(slot, item, type) : store(item, slot, type);
+        });
+    }
+
+    /// Runs `body` with 0, 1, ... count - 1.
+    template <typename Body>
+    void repeat(Value* count, Body body) {
+        BasicBlock* before = builder.GetInsertBlock();
+        BasicBlock* test = block("repeat");
+        BasicBlock* run = block("repeat.body");
+        BasicBlock* end = block("repeat.end");
+        builder.CreateBr(test);
+        builder.SetInsertPoint(test);
+        llvm::PHINode* index = builder.CreatePHI(sizeType, 2);
+        index->addIncoming(size(0), before);
+        builder.CreateCondBr(builder.CreateICmpULT(index, count), run, end);
+        builder.SetInsertPoint(run);
+        body(index);
+        index->addIncoming(builder.CreateNUWAdd(index, size(1)), builder.GetInsertBlock());
+        builder.CreateBr(test);
+        builder.SetInsertPoint(end);
+    }
+
+    template <typename First, typename Second>
+    void select(Value* condition, First first, Second second) {
+        BasicBlock* yes = block("then");
+        BasicBlock* no = block("else");
+        BasicBlock* end = block("end");
+        builder.CreateCondBr(condition, yes, no);
+        builder.SetInsertPoint(yes);
+        first();
+        builder.CreateBr(end);
+        builder.SetInsertPoint(no);
+        second();
+        builder.CreateBr(end);
+        builder.SetInsertPoint(end);
+    }
+    template <typename First, typename Second>
+    void branch(const Expr* condition, First first, Second second) {
+        select(value(condition), first, second);
+    }
+
+    /// Like select, for two values that become one.
+    template <typename First, typename Second>
+    Value* choose(Value* condition, const Type* type, First first, Second second) {
+        Value* left = nullptr;
+        Value* right = nullptr;
+        BasicBlock* leftEnd = nullptr;
+        BasicBlock* rightEnd = nullptr;
+        select(
+            condition,
+            [&] {
+                left = first();
+                leftEnd = builder.GetInsertBlock();
+            },
+            [&] {
+                right = second();
+                rightEnd = builder.GetInsertBlock();
+            });
+        if (!hasValue(type)) {
+            return nullptr;
+        }
+        llvm::PHINode* result = builder.CreatePHI(lower(type), 2);
+        result->addIncoming(left, leftEnd);
+        result->addIncoming(right, rightEnd);
+        return result;
+    }
+
+    /// Computes an expression that is not an aggregate. Null for void and never.
+    Value* value(const Expr* expr) {
+        const Type* type = expr->type;
+        switch (expr->kind) {
+        case ExprKind::Integer:
+        case ExprKind::Float:
+        case ExprKind::Null:
+        case ExprKind::String:
+        case ExprKind::Function: return constant(expr);
+        case ExprKind::Local:
+        case ExprKind::Global:
+        case ExprKind::Dereference:
+        case ExprKind::Field:
+        case ExprKind::Element:
+        case ExprKind::SliceElement: {
+            Value* place = address(expr);
+            return load(type, place);
+        }
+        case ExprKind::Address: return address(expr->a);
+        case ExprKind::ArraySlice:
+            return makeSlice(address(expr->a), size(expr->a->type->length));
+        case ExprKind::MakeSlice: {
+            Value* pointer = value(expr->a);
+            Value* length = value(expr->b);
+            return makeSlice(pointer, length);
+        }
+        case ExprKind::SliceOf: return sliceOf(expr);
+        case ExprKind::Length: return builder.CreateExtractValue(value(expr->a), 1);
+        case ExprKind::Data: return builder.CreateExtractValue(value(expr->a), 0);
+        case ExprKind::Offset: {
+            Value* pointer = value(expr->a);
+            Value* count = value(expr->b);
+            return element(type->element, pointer, count);
+        }
+        case ExprKind::Unary: return unary(expr);
+        case ExprKind::Binary: {
+            Value* left = operand(expr->a);
+            Value* right = operand(expr->b);
+            setLocation(expr->range);
+            return binary(expr->binary, expr->a->type, left, expr->b, right, expr->range);
+        }
+        case ExprKind::And:
+            return choose(value(expr->a), type, [&] { return value(expr->b); },
+                          [&]() -> Value* { return builder.getFalse(); });
+        case ExprKind::Or:
+            return choose(value(expr->a), type, [&]() -> Value* { return builder.getTrue(); },
+                          [&] { return value(expr->b); });
+        case ExprKind::Convert: return convert(expr);
+        case ExprKind::Call: return call(expr, nullptr);
+        case ExprKind::Coalesce: return coalesce(expr);
+        case ExprKind::If:
+            return choose(value(expr->a), type, [&] { return value(expr->b); },
+                          [&] { return value(expr->c); });
+        case ExprKind::Jump:
+            statement(expr->jump);
+            return nullptr;
+        case ExprKind::Never:
+            // Its code already ended in a block that nothing reaches.
+            value(expr->a);
+            return hasValue(type) && !isAggregate(type) ? llvm::PoisonValue::get(lower(type)) : nullptr;
+        case ExprKind::Struct:
+        case ExprKind::Array:
+        case ExprKind::Fill:
+        case ExprKind::Error: break;
+        }
+        return nullptr;
+    }
+
+    Value* makeSlice(Value* pointer, Value* length) {
+        Value* slice = llvm::PoisonValue::get(sliceType);
+        slice = builder.CreateInsertValue(slice, pointer, 0);
+        return builder.CreateInsertValue(slice, length, 1);
+    }
+
+    Value* sliceOf(const Expr* expr) {
+        Value* slice = value(expr->a);
+        Value* pointer = builder.CreateExtractValue(slice, 0);
+        Value* length = builder.CreateExtractValue(slice, 1);
+        // Both ends run before either is checked against the other.
+        Value* low = expr->b != nullptr ? bound(expr->b, length) : size(0);
+        Value* high = expr->c != nullptr ? bound(expr->c, length) : length;
+        if (expr->b != nullptr && expr->c != nullptr) {
+            require(builder.CreateICmpULE(low, high), expr->range, "start of the slice is after its end");
+        }
+        return makeSlice(element(expr->type->element, pointer, low),
+                         builder.CreateSub(high, low, "", !isChecked(), false));
+    }
+
+    Value* coalesce(const Expr* expr) {
+        const Type* optional = expr->a->type;
+        const bool staysOptional = expr->type == optional;
+        if (isAggregate(optional)) {
+            // The right side does not finish, or the result would be an aggregate.
+            Value* left = address(expr->a);
+            Value* isPresent = builder.CreateLoad(builder.getInt1Ty(), member(optional, left, 1));
+            return choose(isPresent, expr->type, [&]() -> Value* { return nullptr; },
+                          [&] { return value(expr->b); });
+        }
+        Value* left = value(expr->a);
+        return choose(isPresent(left, optional), expr->type,
+                      [&] { return staysOptional ? left : unwrap(left, optional); },
+                      [&] { return value(expr->b); });
+    }
+
+    Value* isPresent(Value* optional, const Type* type) {
+        return type->isNullable() ? builder.CreateIsNotNull(optional) : builder.CreateExtractValue(optional, 1);
+    }
+    Value* unwrap(Value* optional, const Type* type) {
+        return type->isNullable() ? optional : builder.CreateExtractValue(optional, 0);
+    }
+
+    Value* call(const Expr* expr, Value* to) {
+        const Expr* callee = expr->a;
+        const Type* type = callee->type;
+        Value* target = value(callee);
+        const bool isVariadic = callee->kind == ExprKind::Function && callee->function->isVariadic;
+        std::vector<Value*> arguments;
+        const bool viaMemory = isAggregate(type->element);
+        if (viaMemory) {
+            arguments.push_back(to != nullptr ? to : allocate(type->element));
+        }
+        for (const Expr* item : expr->items) {
+            arguments.push_back(operand(item));
+        }
+        setLocation(expr->range);
+        llvm::CallInst* result = builder.CreateCall(signature(type, isVariadic), target, arguments);
+        result->setAttributes(attributes(type));
+        if (type->element->is(TypeKind::Never)) {
+            builder.CreateUnreachable();
+            startDeadCode();
+        }
+        return viaMemory || !hasValue(type->element) ? nullptr : result;
+    }
+
+    Value* unary(const Expr* expr) {
+        Value* value = this->value(expr->a);
+        setLocation(expr->range);
+        if (expr->unary != UnaryOperator::Negate) {
+            return builder.CreateNot(value);
+        }
+        if (expr->type->is(TypeKind::Float)) {
+            return builder.CreateFNeg(value);
+        }
+        return arithmetic(BinaryOperator::Subtract, expr->type, llvm::ConstantInt::get(value->getType(), 0),
+                          value, expr->range);
+    }
+
+    /// `+`, `-` and `*` on integers.
+    Value* arithmetic(BinaryOperator op, const Type* type, Value* left, Value* right, SourceRange range) {
+        const bool isSigned = type->isSigned;
+        if (!isChecked()) {
+            const bool noUnsigned = !isSigned;
+            switch (op) {
+            case BinaryOperator::Add: return builder.CreateAdd(left, right, "", noUnsigned, isSigned);
+            case BinaryOperator::Subtract: return builder.CreateSub(left, right, "", noUnsigned, isSigned);
+            default: return builder.CreateMul(left, right, "", noUnsigned, isSigned);
+            }
+        }
+        using namespace llvm::Intrinsic;
+        const ID id = op == BinaryOperator::Add        ? isSigned ? sadd_with_overflow : uadd_with_overflow
+                      : op == BinaryOperator::Subtract ? isSigned ? ssub_with_overflow : usub_with_overflow
+                      : isSigned                       ? smul_with_overflow
+                                                       : umul_with_overflow;
+        Value* pair = builder.CreateBinaryIntrinsic(id, left, right);
+        require(builder.CreateNot(builder.CreateExtractValue(pair, 1)), range,
+                std::format("result does not fit in {}", toString(type)));
+        return builder.CreateExtractValue(pair, 0);
+    }
+
+    Value* division(BinaryOperator op, const Type* type, Value* left, Value* right, SourceRange range) {
+        llvm::Type* lowType = left->getType();
+        Value* zero = llvm::ConstantInt::get(lowType, 0);
+        require(builder.CreateICmpNE(right, zero), range, "division by zero");
+        const bool isDivide = op == BinaryOperator::Divide;
+        if (!type->isSigned) {
+            return isDivide ? builder.CreateUDiv(left, right) : builder.CreateURem(left, right);
+        }
+        Value* minusOne = llvm::ConstantInt::getSigned(lowType, -1);
+        if (!isDivide) {
+            // The remainder of a division by -1 is 0, but computing it for the
+            // smallest number is undefined in LLVM and stops some processors.
+            Value* one = llvm::ConstantInt::get(lowType, 1);
+            return builder.CreateSRem(left, builder.CreateSelect(builder.CreateICmpEQ(right, minusOne), one, right));
+        }
+        Value* smallest = llvm::ConstantInt::get(lowType, APInt::getSignedMinValue(type->bits));
+        require(builder.CreateNot(builder.CreateAnd(builder.CreateICmpEQ(left, smallest),
+                                                    builder.CreateICmpEQ(right, minusOne))),
+                range, std::format("result does not fit in {}", toString(type)));
+        return builder.CreateSDiv(left, right);
+    }
+
+    /// `type` is the type of the left side, and of the right one except in shifts.
+    Value* binary(BinaryOperator op, const Type* type, Value* left, const Expr* rightExpr, Value* right,
+                  SourceRange range) {
+        using enum BinaryOperator;
+        switch (op) {
+        case Equal: return equal(type, left, right);
+        case NotEqual: return builder.CreateNot(equal(type, left, right));
+        case Less:
+        case LessEqual:
+        case Greater:
+        case GreaterEqual: return order(op, type, left, right);
+        case BitAnd: return builder.CreateAnd(left, right);
+        case BitOr: return builder.CreateOr(left, right);
+        case BitXor: return builder.CreateXor(left, right);
+        case WrapAdd: return builder.CreateAdd(left, right);
+        case WrapSubtract: return builder.CreateSub(left, right);
+        case WrapMultiply: return builder.CreateMul(left, right);
+        case ShiftLeft:
+        case ShiftRight: {
+            // As in position, a negative count turns into a large one.
+            const unsigned width = std::max<unsigned>(type->bits, rightExpr->type->bits);
+            Value* count = builder.CreateIntCast(right, builder.getIntNTy(width), rightExpr->type->isSigned);
+            require(builder.CreateICmpULT(count, llvm::ConstantInt::get(count->getType(), type->bits)), range,
+                    std::format("shift of {} by its width or more", withArticle(type)));
+            count = builder.CreateTrunc(count, left->getType());
+            return op == ShiftLeft    ? builder.CreateShl(left, count)
+                   : type->isSigned ? builder.CreateAShr(left, count)
+                                      : builder.CreateLShr(left, count);
+        }
+        default: break;
+        }
+        if (type->is(TypeKind::Float)) {
+            switch (op) {
+            case Add: return builder.CreateFAdd(left, right);
+            case Subtract: return builder.CreateFSub(left, right);
+            case Multiply: return builder.CreateFMul(left, right);
+            case Divide: return builder.CreateFDiv(left, right);
+            default: return builder.CreateFRem(left, right);
+            }
+        }
+        if (op == Divide || op == Remainder) {
+            return division(op, type, left, right, range);
+        }
+        return arithmetic(op, type, left, right, range);
+    }
+
+    Value* order(BinaryOperator op, const Type* type, Value* left, Value* right) {
+        using enum BinaryOperator;
+        using P = llvm::CmpInst;
+        if (type->is(TypeKind::Float)) {
+            const auto predicate = op == Less        ? P::FCMP_OLT
+                                   : op == LessEqual ? P::FCMP_OLE
+                                   : op == Greater   ? P::FCMP_OGT
+                                                     : P::FCMP_OGE;
+            return builder.CreateFCmp(predicate, left, right);
+        }
+        const bool isSigned = type->isSigned;
+        const auto predicate = op == Less        ? isSigned ? P::ICMP_SLT : P::ICMP_ULT
+                               : op == LessEqual ? isSigned ? P::ICMP_SLE : P::ICMP_ULE
+                               : op == Greater   ? isSigned ? P::ICMP_SGT : P::ICMP_UGT
+                               : isSigned        ? P::ICMP_SGE
+                                                 : P::ICMP_UGE;
+        return builder.CreateICmp(predicate, left, right);
+    }
+
+    /// Compares two values, or the aggregates at two addresses.
+    Value* equal(const Type* type, Value* left, Value* right) {
+        switch (type->kind) {
+        case TypeKind::Bool:
+        case TypeKind::Integer:
+        case TypeKind::Character:
+        case TypeKind::Function:
+        case TypeKind::Pointer: return builder.CreateICmpEQ(left, right);
+        case TypeKind::Float: return builder.CreateFCmpOEQ(left, right);
+        case TypeKind::Optional:
+            if (type->isNullable()) {
+                return builder.CreateICmpEQ(left, right);
+            }
+            // The usual test against null needs no comparison of contents, which
+            // the type may not even have.
+            if (!isAggregate(type)) {
+                for (auto [known, other] : {std::pair(left, right), std::pair(right, left)}) {
+                    if (const auto* literal = llvm::dyn_cast<llvm::Constant>(known);
+                        literal != nullptr && literal->isNullValue()) {
+                        return builder.CreateNot(builder.CreateExtractValue(other, 1));
+                    }
+                }
+            }
+            break;
+        default: break;
+        }
+        return builder.CreateCall(comparison(type), {left, right});
+    }
+
+    llvm::Function* comparison(const Type* type) {
+        llvm::Function*& result = comparisons[type];
+        if (result == nullptr) {
+            llvm::Type* parameter = isAggregate(type) ? pointerType : lower(type);
+            result = llvm::Function::Create(
+                llvm::FunctionType::get(builder.getInt1Ty(), {parameter, parameter}, false),
+                llvm::GlobalValue::InternalLinkage, "crucio.equal." + toString(type), *module);
+            prepare(*result);
+            pendingComparisons.emplace_back(type, result);
+        }
+        return result;
+    }
+
+    /// Whether two values are equal exactly when their bytes are.
+    static bool comparesAsBytes(const Type* type) {
+        return type->is(TypeKind::Integer) || type->is(TypeKind::Character) || type->is(TypeKind::Pointer) ||
+               type->is(TypeKind::Bool);
+    }
+
+    void defineComparison(const Type* type, llvm::Function* function) {
+        begin(*function);
+        Value* left = function->getArg(0);
+        Value* right = function->getArg(1);
+        BasicBlock* different = block("different");
+        const auto check = [&](Value* good) {
+            BasicBlock* next = block("same");
+            builder.CreateCondBr(good, next, different);
+            builder.SetInsertPoint(next);
+        };
+        const auto part = [&](const Type* partType, Value* a, Value* b) {
+            const bool inMemory = isAggregate(partType);
+            Value* first = inMemory ? a : load(partType, a);
+            Value* second = inMemory ? b : load(partType, b);
+            check(equal(partType, first, second));
+        };
+        const auto elements = [&](const Type* elementType, Value* a, Value* b, Value* count) {
+            if (comparesAsBytes(elementType)) {
+                llvm::FunctionCallee compare = module->getOrInsertFunction(
+                    "memcmp", llvm::FunctionType::get(builder.getInt32Ty(), {pointerType, pointerType, sizeType},
+                                                      false));
+                Value* bytes = builder.CreateMul(count, size(sizeOf(elementType)));
+                check(builder.CreateIsNull(builder.CreateCall(compare, {a, b, bytes})));
+                return;
+            }
+            repeat(count, [&](Value* index) {
+                part(elementType, element(elementType, a, index), element(elementType, b, index));
+            });
+        };
+        switch (type->kind) {
+        case TypeKind::Struct:
+            for (unsigned i = 0; i < type->structure->fields.size(); ++i) {
+                part(type->structure->fields[i].type, member(type, left, i), member(type, right, i));
+            }
+            break;
+        case TypeKind::Array: elements(type->element, left, right, size(type->length)); break;
+        case TypeKind::Slice: {
+            Value* length = builder.CreateExtractValue(left, 1);
+            check(builder.CreateICmpEQ(length, builder.CreateExtractValue(right, 1)));
+            elements(type->element, builder.CreateExtractValue(left, 0), builder.CreateExtractValue(right, 0),
+                     length);
+            break;
+        }
+        case TypeKind::Optional: {
+            const bool inMemory = isAggregate(type);
+            const auto flag = [&](Value* optional) -> Value* {
+                return inMemory ? builder.CreateLoad(builder.getInt1Ty(), member(type, optional, 1))
+                                : builder.CreateExtractValue(optional, 1);
+            };
+            Value* isPresent = flag(left);
+            check(builder.CreateICmpEQ(isPresent, flag(right)));
+            BasicBlock* absent = block("absent");
+            BasicBlock* present = block("present");
+            builder.CreateCondBr(isPresent, present, absent);
+            builder.SetInsertPoint(absent);
+            builder.CreateRet(builder.getTrue());
+            builder.SetInsertPoint(present);
+            if (inMemory) {
+                part(type->element, member(type, left, 0), member(type, right, 0));
+            } else {
+                check(equal(type->element, builder.CreateExtractValue(left, 0),
+                            builder.CreateExtractValue(right, 0)));
+            }
+            break;
+        }
+        default: break;
+        }
+        builder.CreateRet(builder.getTrue());
+        builder.SetInsertPoint(different);
+        builder.CreateRet(builder.getFalse());
+        finish();
+    }
+
+    // ------------------------------------------------------------ conversions
+
+    Value* convert(const Expr* expr) {
+        const Type* from = expr->a->type;
+        const Type* to = expr->type;
+        if (expr->conversion == Conversion::Unwrap && isAggregate(from)) {
+            return load(to, address(expr));
+        }
+        Value* value = this->value(expr->a);
+        llvm::Type* type = lower(to);
+        setLocation(expr->range);
+        switch (expr->conversion) {
+        case Conversion::Widen:
+            return from->is(TypeKind::Float) ? builder.CreateFPExt(value, type)
+                                             : builder.CreateIntCast(value, type, from->isSigned);
+        case Conversion::Truncate: return builder.CreateTrunc(value, type);
+        case Conversion::Relax: return value;
+        case Conversion::Reinterpret: return builder.CreateBitOrPointerCast(value, type);
+        case Conversion::Unwrap: return unwrap(value, from);
+        case Conversion::Wrap: {
+            if (to->isNullable()) {
+                return value;
+            }
+            Value* optional = builder.CreateInsertValue(llvm::PoisonValue::get(type), value, 0);
+            return builder.CreateInsertValue(optional, builder.getTrue(), 1);
+        }
+        case Conversion::Cast: break;
+        }
+        if (from->is(TypeKind::Float)) {
+            return to->is(TypeKind::Float) ? builder.CreateFPCast(value, type) : realToInteger(value, from, expr);
+        }
+        if (to->is(TypeKind::Float)) {
+            return from->isSigned ? builder.CreateSIToFP(value, type) : builder.CreateUIToFP(value, type);
+        }
+        if (!from->is(TypeKind::Bool)) {
+            checkRange(value, from, expr);
+        }
+        return builder.CreateIntCast(value, type, from->isSigned);
+    }
+
+    static std::string castMessage(const Type* to) {
+        return std::format("value does not fit in {}", toString(to));
+    }
+
+    /// Checks that an integer or character fits in the type of a cast.
+    void checkRange(Value* value, const Type* from, const Expr* expr) {
+        const Type* to = expr->type;
+        // One more bit than either type has, to compare all numbers as signed.
+        const unsigned width = std::max(from->bits, to->bits) + 1u;
+        const auto smallest = [&](const Type* type) {
+            return type->isSigned ? APInt::getSignedMinValue(type->bits).sext(width) : APInt(width, 0);
+        };
+        const auto largest = [&](const Type* type) {
+            if (type->is(TypeKind::Character) && type->bits == 32) {
+                return APInt(width, 0x10FFFF);
+            }
+            return type->isSigned ? APInt::getSignedMaxValue(type->bits).sext(width)
+                                  : APInt::getMaxValue(type->bits).zext(width);
+        };
+        const auto limit = [&](const APInt& number) {
+            return llvm::ConstantInt::get(value->getType(), number.trunc(from->bits));
+        };
+        Value* good = builder.getTrue();
+        if (largest(to).slt(largest(from))) {
+            Value* high = limit(largest(to));
+            good = from->isSigned ? builder.CreateICmpSLE(value, high) : builder.CreateICmpULE(value, high);
+        }
+        if (smallest(to).sgt(smallest(from))) {
+            good = builder.CreateAnd(good, builder.CreateICmpSGE(value, limit(smallest(to))));
+        }
+        if (to->is(TypeKind::Character) && to->bits == 32 && from->bits >= 16 && !from->is(TypeKind::Character)) {
+            good = builder.CreateAnd(good, isNotSurrogate(value));
+        } else if (to->is(TypeKind::Character) && to->bits == 32 && from->bits == 16) {
+            good = isNotSurrogate(value);
+        }
+        require(good, expr->range, castMessage(to));
+    }
+
+    /// Surrogates are halves of characters in UTF-16, and no characters.
+    Value* isNotSurrogate(Value* code) {
+        llvm::Type* type = code->getType();
+        const auto number = [&](uint64_t bits) {
+            return llvm::ConstantInt::get(type, APInt(type->getIntegerBitWidth(), bits));
+        };
+        return builder.CreateICmpUGE(builder.CreateSub(code, number(0xD800)), number(0x800));
+    }
+
+    Value* realToInteger(Value* value, const Type* from, const Expr* expr) {
+        const Type* to = expr->type;
+        const llvm::fltSemantics& format = semantics(from);
+        const auto real = [&](const APFloat& number) { return llvm::ConstantFP::get(context, number); };
+        // The fraction is dropped, so every value above `smallest - 1` and below
+        // `largest + 1` fits. Comparing with NaN is false, which is right too.
+        const unsigned width = to->bits + 2u;
+        const APInt smallest = to->isSigned ? APInt::getSignedMinValue(to->bits).sext(width) : APInt(width, 0);
+        const APInt pastEnd = APInt::getOneBitSet(width, to->isSigned ? to->bits - 1u : to->bits);
+        APFloat low(format);
+        const auto status = low.convertFromAPInt(smallest - 1, true, APFloat::rmTowardNegative);
+        Value* good = nullptr;
+        if (status == APFloat::opInexact) {
+            // `smallest` is a power of two, which every format can hold.
+            APFloat exact(format);
+            exact.convertFromAPInt(smallest, true, APFloat::rmNearestTiesToEven);
+            good = builder.CreateFCmpOGE(value, real(exact));
+        } else {
+            good = builder.CreateFCmpOGT(value, real(low));
+        }
+        APFloat high(format);
+        high.convertFromAPInt(pastEnd, true, APFloat::rmTowardPositive);
+        good = builder.CreateAnd(good, builder.CreateFCmpOLT(value, real(high)));
+        require(good, expr->range, castMessage(to));
+        llvm::Type* type = lower(to);
+        return to->isSigned ? builder.CreateFPToSI(value, type) : builder.CreateFPToUI(value, type);
+    }
+
+    // ------------------------------------------------------------ statements
+
+    void statement(const Stmt* stmt) {
+        setLocation(stmt->range);
+        switch (stmt->kind) {
+        case StmtKind::Block:
+            scopes.emplace_back();
+            for (const Stmt* inner : stmt->statements) {
+                statement(inner);
+            }
+            runDefers(scopes.size() - 1);
+            scopes.pop_back();
+            break;
+        case StmtKind::Local: {
+            Value* slot = allocate(stmt->local->type, stmt->local->name);
+            into(stmt->value, slot);
+            locals[stmt->local] = slot;
+            break;
+        }
+        case StmtKind::Assign: assign(stmt); break;
+        case StmtKind::Expr:
+            isAggregate(stmt->value->type) ? static_cast<void>(address(stmt->value))
+                                           : static_cast<void>(value(stmt->value));
+            break;
+        case StmtKind::If:
+            branch(stmt->value, [&] { statement(stmt->body); },
+                   [&] {
+                       if (stmt->elseBody != nullptr) {
+                           statement(stmt->elseBody);
+                       }
+                   });
+            break;
+        case StmtKind::While: {
+            BasicBlock* test = block("while");
+            BasicBlock* body = block("while.body");
+            BasicBlock* end = block("while.end");
+            builder.CreateBr(test);
+            builder.SetInsertPoint(test);
+            Value* condition = value(stmt->value);
+            builder.CreateCondBr(condition, body, end);
+            builder.SetInsertPoint(body);
+            loops[stmt] = {test, end, scopes.size()};
+            statement(stmt->body);
+            builder.CreateBr(test);
+            builder.SetInsertPoint(end);
+            break;
+        }
+        case StmtKind::ForRange: forRange(stmt); break;
+        case StmtKind::ForEach: forEach(stmt); break;
+        case StmtKind::Return: giveBack(stmt); break;
+        case StmtKind::Break:
+        case StmtKind::Continue: {
+            const Loop loop = loops.at(stmt->loop);
+            runDefers(loop.scopeCount);
+            builder.CreateBr(stmt->kind == StmtKind::Break ? loop.end : loop.next);
+            startDeadCode();
+            break;
+        }
+        case StmtKind::Defer: scopes.back().push_back(stmt); break;
+        }
+    }
+
+    /// Runs what was deferred in all scopes from `first` on, latest first. The
+    /// scopes stay open, because this may be only one of several ways out.
+    void runDefers(size_t first) {
+        for (size_t scope = scopes.size(); scope-- > first;) {
+            // A copy, because a deferred block opens scopes of its own.
+            const std::vector<const Stmt*> defers = scopes[scope];
+            for (size_t i = defers.size(); i-- > 0;) {
+                statement(defers[i]->body);
+            }
+        }
+    }
+
+    void assign(const Stmt* stmt) {
+        const Type* type = stmt->target->type;
+        // The place is found first, as it is written first.
+        Value* to = address(stmt->target);
+        if (stmt->isCompound) {
+            Value* left = load(type, to);
+            Value* right = value(stmt->value);
+            setLocation(stmt->range);
+            store(binary(stmt->binary, type, left, stmt->value, right, stmt->range), to, type);
+            return;
+        }
+        if (!isAggregate(type)) {
+            Value* from = value(stmt->value);
+            store(from, to, type);
+            return;
+        }
+        // The new value may be made from the old one.
+        copy(to, address(stmt->value), type);
+    }
+
+    void giveBack(const Stmt* stmt) {
+        if (stmt->value == nullptr || !hasValue(current->result)) {
+            if (stmt->value != nullptr) {
+                value(stmt->value);
+            }
+            runDefers(0);
+            builder.CreateRetVoid();
+        } else if (isAggregate(current->result)) {
+            into(stmt->value, resultSlot);
+            runDefers(0);
+            builder.CreateRetVoid();
+        } else {
+            Value* result = value(stmt->value);
+            runDefers(0);
+            builder.CreateRet(result);
+        }
+        startDeadCode();
+    }
+
+    void forRange(const Stmt* stmt) {
+        const Type* type = stmt->local->type;
+        llvm::Type* number = lower(type);
+        Value* low = value(stmt->value);
+        Value* high = value(stmt->end);
+        Value* counter = allocate(type);
+        Value* item = allocate(type, stmt->local->name);
+        store(low, counter, type);
+        BasicBlock* test = block("for");
+        BasicBlock* body = block("for.body");
+        BasicBlock* next = block("for.next");
+        BasicBlock* end = block("for.end");
+        using enum BinaryOperator;
+        // An inclusive range may end at the largest number of its type, so the
+        // counter must not be moved past the end.
+        if (stmt->isInclusive) {
+            builder.CreateCondBr(order(LessEqual, type, low, high), body, end);
+        } else {
+            builder.CreateBr(test);
+        }
+        builder.SetInsertPoint(test);
+        if (stmt->isInclusive) {
+            // Reached only from `next`, when there is one more number.
+            builder.CreateBr(body);
+        } else {
+            builder.CreateCondBr(order(Less, type, load(type, counter), high), body, end);
+        }
+        builder.SetInsertPoint(body);
+        store(load(type, counter), item, type);
+        locals[stmt->local] = item;
+        loops[stmt] = {next, end, scopes.size()};
+        statement(stmt->body);
+        builder.CreateBr(next);
+        builder.SetInsertPoint(next);
+        Value* last = load(type, counter);
+        BasicBlock* advance = block("for.advance");
+        if (stmt->isInclusive) {
+            builder.CreateCondBr(builder.CreateICmpEQ(last, high), end, advance);
+        } else {
+            builder.CreateBr(advance);
+        }
+        builder.SetInsertPoint(advance);
+        Value* following = builder.CreateAdd(last, llvm::ConstantInt::get(number, 1), "", !type->isSigned,
+                                             type->isSigned);
+        if (type->is(TypeKind::Character) && type->bits == 32) {
+            // Steps over the surrogates, which a char32 never holds.
+            following = builder.CreateSelect(
+                builder.CreateICmpEQ(following, llvm::ConstantInt::get(number, 0xD800)),
+                llvm::ConstantInt::get(number, 0xE000), following);
+        }
+        store(following, counter, type);
+        builder.CreateBr(test);
+        builder.SetInsertPoint(end);
+    }
+
+    void forEach(const Stmt* stmt) {
+        const Type* type = stmt->value->type->element;
+        Value* slice = nullptr;
+        if (stmt->value->kind == ExprKind::ArraySlice && !stmt->byPointer) {
+            // Loops over the array as it was when the loop started.
+            const Expr* array = stmt->value->a;
+            const bool viaPointer = array->kind == ExprKind::Dereference;
+            slice = makeSlice(viaPointer ? address(array) : snapshot(array), size(array->type->length));
+        } else {
+            slice = value(stmt->value);
+        }
+        Value* data = builder.CreateExtractValue(slice, 0);
+        Value* length = builder.CreateExtractValue(slice, 1);
+        Value* counter = allocateSize();
+        Value* indexSlot = allocateSize();
+        Value* item = allocate(stmt->local->type, stmt->local->name);
+        builder.CreateStore(size(0), counter);
+        BasicBlock* test = block("for");
+        BasicBlock* body = block("for.body");
+        BasicBlock* next = block("for.next");
+        BasicBlock* end = block("for.end");
+        builder.CreateBr(test);
+        builder.SetInsertPoint(test);
+        builder.CreateCondBr(builder.CreateICmpULT(builder.CreateLoad(sizeType, counter), length), body, end);
+        builder.SetInsertPoint(body);
+        Value* index = builder.CreateLoad(sizeType, counter);
+        Value* place = element(type, data, index);
+        if (stmt->byPointer) {
+            builder.CreateStore(place, item);
+        } else if (isAggregate(type)) {
+            copy(item, place, type);
+        } else {
+            store(load(type, place), item, type);
+        }
+        locals[stmt->local] = item;
+        if (stmt->index != nullptr) {
+            builder.CreateStore(index, indexSlot);
+            locals[stmt->index] = indexSlot;
+        }
+        loops[stmt] = {next, end, scopes.size()};
+        statement(stmt->body);
+        builder.CreateBr(next);
+        builder.SetInsertPoint(next);
+        builder.CreateStore(builder.CreateNUWAdd(builder.CreateLoad(sizeType, counter), size(1)), counter);
+        builder.CreateBr(test);
+        builder.SetInsertPoint(end);
+    }
+
+    Value* allocateSize() { return llvm::IRBuilder<>(allocations).CreateAlloca(sizeType); }
+};
+
+void optimize(llvm::Module& module, llvm::TargetMachine& target, BuildMode mode) {
+    llvm::LoopAnalysisManager loops;
+    llvm::FunctionAnalysisManager functions;
+    llvm::CGSCCAnalysisManager components;
+    llvm::ModuleAnalysisManager modules;
+    llvm::PassBuilder passes(&target);
+    passes.registerModuleAnalyses(modules);
+    passes.registerCGSCCAnalyses(components);
+    passes.registerFunctionAnalyses(functions);
+    passes.registerLoopAnalyses(loops);
+    passes.crossRegisterProxies(loops, functions, components, modules);
+    using Level = llvm::OptimizationLevel;
+    llvm::ModulePassManager pipeline = mode == BuildMode::Debug ? passes.buildO0DefaultPipeline(Level::O0)
+                                       : passes.buildPerModuleDefaultPipeline(
+                                             mode == BuildMode::ReleaseFast ? Level::O3 : Level::O2);
+    pipeline.run(module, modules);
+}
+
+} // namespace
+
+std::unique_ptr<llvm::TargetMachine> createTarget(const TargetOptions& options, std::string& problem) {
+    static const bool isReady = [] {
+        llvm::InitializeAllTargetInfos();
+        llvm::InitializeAllTargets();
+        llvm::InitializeAllTargetMCs();
+        llvm::InitializeAllAsmPrinters();
+        llvm::InitializeAllAsmParsers();
+        return true;
+    }();
+    static_cast<void>(isReady);
+    const llvm::Triple triple(options.triple.empty() ? llvm::sys::getDefaultTargetTriple()
+                                                     : llvm::Triple::normalize(options.triple));
+    if (triple.getArch() != llvm::Triple::x86_64 && triple.getArch() != llvm::Triple::aarch64) {
+        problem = std::format("the target '{}' is not supported; use x86_64 or aarch64", triple.str());
+        return nullptr;
+    }
+    const llvm::Target* target = llvm::TargetRegistry::lookupTarget(triple, problem);
+    if (target == nullptr) {
+        return nullptr;
+    }
+    const auto level = options.mode == BuildMode::Debug         ? llvm::CodeGenOptLevel::None
+                       : options.mode == BuildMode::ReleaseSafe ? llvm::CodeGenOptLevel::Default
+                                                                : llvm::CodeGenOptLevel::Aggressive;
+    // The oldest processors that systems still support.
+    const char* processor = triple.isX86() ? "x86-64" : triple.isOSDarwin() ? "apple-m1" : "generic";
+    llvm::TargetOptions machineOptions;
+    machineOptions.FunctionSections = true;
+    machineOptions.DataSections = true;
+    return std::unique_ptr<llvm::TargetMachine>(target->createTargetMachine(
+        triple, processor, "", machineOptions, llvm::Reloc::PIC_, std::nullopt, level));
+}
+
+std::unique_ptr<llvm::Module> generate(const Program& program, llvm::LLVMContext& context,
+                                       llvm::TargetMachine& target, BuildMode mode, std::string& problem) {
+    std::unique_ptr<llvm::Module> module = Generator(program, context, target, mode).run();
+    llvm::raw_string_ostream stream(problem);
+    if (llvm::verifyModule(*module, &stream)) {
+        return nullptr;
+    }
+    optimize(*module, target, mode);
+    return module;
+}
+
+bool writeObject(llvm::Module& module, llvm::TargetMachine& target, const std::string& path,
+                 std::string& problem) {
+    std::error_code failure;
+    llvm::raw_fd_ostream stream(path, failure, llvm::sys::fs::OF_None);
+    if (failure) {
+        problem = std::format("cannot write '{}': {}", path, failure.message());
+        return false;
+    }
+    llvm::legacy::PassManager passes;
+    if (target.addPassesToEmitFile(passes, stream, nullptr, llvm::CodeGenFileType::ObjectFile)) {
+        problem = "this target cannot write object files";
+        return false;
+    }
+    passes.run(module);
+    stream.close();
+    if (stream.has_error()) {
+        problem = std::format("cannot write '{}': {}", path, stream.error().message());
+        stream.clear_error();
+        return false;
+    }
+    return true;
+}
+
+} // namespace crucio

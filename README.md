@@ -7,20 +7,40 @@ A small, modern systems language between C and C++, with its compiler, language 
 
 ## Status
 
-The compiler reads Crucio code and reports syntax errors. It does not check types or produce programs yet.
+The compiler builds and runs programs of one file. What works so far:
+
+- Functions, globals, structs with methods, and calls to and from C
+- All numbers, characters, `bool`, strings, pointers, arrays, slices and optionals
+- `if`, `while`, `for`, labels, `defer` and `unsafe`
+- The `debug`, `release-safe` and `release-fast` modes, with checks for overflow, bounds, division, shifts and casts
+- Executables for the system it runs on, and object files for Linux, macOS and Windows on x86-64 and ARM64
+
+Everything else in the reference gives an error that says it is not supported yet: enums and `switch`, error results, generics, interfaces, imports, inline functions, vectors, compile-time code, text formatting and the standard library.
+
+One safety rule is still missing. The compiler does not yet stop a pointer or slice from outliving the variable it points to.
 
 ## Building
 
-You need CMake 3.25 and a compiler with C++23.
+You need CMake 3.25, a compiler with C++23, and the LLVM package for your system from [CompilerBackend](https://github.com/AlpineJoyrider/CompilerBackend/releases), unpacked.
 
 ```
-cmake -S . -B build
+cmake -S . -B build -DCMAKE_PREFIX_PATH=<folder of the package>
 cmake --build build
-ctest --test-dir build
-build/crucio check file.cru
+build/crucio run tests/programs/basics.cru
 ```
 
-Two more checks need Python and `pip install lark==1.3.1`:
+Without the package the result can only check syntax. Linking a program needs the C library of the system: on Linux the `libc6-dev` and `gcc` packages, on macOS the Xcode command line tools.
+
+## Testing
+
+```
+ctest --test-dir build                       # the parser
+python tests/run.py build/crucio             # programs, traps and error messages
+python tests/arithmetic.py build/crucio      # integer arithmetic against exact results
+python tests/fuzz.py build/crucio 60         # damaged programs, for 60 seconds
+```
+
+Two more need `pip install lark==1.3.1`:
 
 ```
 python tools/check_grammar.py                         # the grammar against the reference

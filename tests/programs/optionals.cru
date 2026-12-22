@@ -1,0 +1,81 @@
+// Optionals of every shape, and what the compiler knows after a check.
+extern "C" int32 printf(*char8 format, ...);
+
+struct Node { int32 value; ?*Node next = null; }
+struct Pair { int32 a; int64 b; }
+
+?int32 find([]int32 list, int32 wanted) {
+    for (i, item in list) {
+        if (item == wanted) { return cast<int32>(i); }
+    }
+    return null;
+}
+?Pair pair(bool present) { return if (present) Pair { a = 1, b = 2 } else null; }
+?string name(int32 n) { return if (n > 0) "positive" else null; }
+
+void number(int64 n) { _ = unsafe printf("%lld\n", n); }
+void show(string text) { _ = unsafe printf("%.*s\n", cast<int32>(text.length), text.pointer); }
+
+int32 sum(?*Node first) {
+    var total = 0;
+    var node = first;
+    while (true) {
+        val current = node ?? break;
+        total += current.value;
+        node = current.next;
+    }
+    return total;
+}
+
+int32 checked(?int32 a, ?int32 b) {
+    if (a == null || b == null) { return -1; }
+    return a * b;
+}
+
+int32 nested(?int32 a) {
+    if (!(a != null && a > 5)) { return 0; }
+    return a;
+}
+
+int32 looped(?int32 a) {
+    while (a == null) { return 7; }
+    return a;
+}
+
+void ignore(int32 n) {}
+
+void main() {
+    val list = [4, 5, 6];
+    number(find(list[..], 6) ?? -1);             // output: 2
+    number(find(list[..], 7) ?? -1);             // output: -1
+    val third = Node { value = 3 };
+    val second = Node { value = 20, next = &third };
+    val first = Node { value = 100, next = &second };
+    number(sum(&first));                         // output: 123
+    number(sum(null));                           // output: 0
+    number(checked(6, 7));                       // output: 42
+    number(checked(6, null));                    // output: -1
+    number(nested(6)); number(nested(5)); number(nested(null)); // output: 6 0 0
+    number(looped(null)); number(looped(3));     // output: 7 3
+    number((pair(true) ?? Pair { a = 5, b = 6 }).b); // output: 2
+    number((pair(false) ?? Pair { a = 5, b = 6 }).b); // output: 6
+    val p = pair(true);
+    if (p != null) { number(p.a); }              // output: 1
+    val both = pair(false) ?? pair(true);
+    show(if (both == pair(true)) "equal" else "not equal"); // output: equal
+    show(name(1) ?? "none"); show(name(0) ?? "none"); // output: positive none
+    show(if (name(1) == "positive") "equal" else "not equal"); // output: equal
+    ?(void(int32)) callback = null;
+    show(if (callback == null) "absent" else "present"); // output: absent
+    ?(void(int32)) other = ignore;
+    show(if (other == null) "absent" else "present"); // output: present
+    ??int32 inner = null;
+    ?int32 nothing = null;
+    ??int32 outer = nothing;
+    show(if (inner == null) "absent" else "present"); // output: absent
+    show(if (outer == null) "absent" else "present"); // output: present
+    var ?int32 changing = 5;
+    changing = null;
+    number(changing ?? 8);                       // output: 8
+    number(cast<int64>(sizeOf<?*Node>() + sizeOf<?int32>())); // output: 16
+}

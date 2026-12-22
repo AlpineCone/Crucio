@@ -99,7 +99,7 @@ Everything else is written:
 
 | Function | Effect |
 | --- | --- |
-| `cast<T>(x)` | Converts numbers, characters, and enums to or from integers. Traps if the value does not fit. A float is rounded toward zero |
+| `cast<T>(x)` | Converts numbers, characters, and enums to or from integers. Traps if the value does not fit. A float becomes an integer by dropping its fraction, and a shorter float by rounding to the nearest value |
 | `truncate<T>(x)` | Keeps the low bits of an integer |
 | `bitCast<T>(x)` | Reinterprets the bytes. Unsafe |
 
@@ -159,7 +159,7 @@ From tightest to loosest:
 - Both sides must have the same type after the implicit conversions of 2.3. Mixing signed and unsigned values of the same width is an error.
 - `+`, `-`, `*`, unary `-` and `/` trap when the result does not fit. `/` and `%` trap when dividing by zero.
 - `+%`, `-%` and `*%` wrap around in every build mode.
-- Integer division rounds toward zero.
+- Integer division rounds toward zero, and `%` has the sign of the left side.
 - A shift by the width of the type or more traps. `>>` keeps the sign of a signed value.
 - Float arithmetic follows IEEE 754 and does not trap.
 
@@ -185,6 +185,7 @@ writable[0] = 1;
 - An index or range outside the array traps, or is an error when the compiler can see it.
 - `a[i..j]` is read-only. `&var a[i..j]` is writable and needs a mutable `a`.
 - `x.y` works on a struct and on a pointer to one.
+- Arrays and slices have a `.length`. A slice also has a `.pointer` to its first element, for C.
 - Pointer arithmetic is unsafe. It uses `offset(p, n)`, and `sliceFrom(p, n)` builds a slice from a pointer.
 
 ### 4.5 Null
@@ -513,7 +514,7 @@ unsafe {
 }
 ```
 
-`unsafe` allows pointer arithmetic, `bitCast`, `uninitialized`, reading unions, casting away read-only access, dereferencing `*void` after a cast, and calling functions marked `unsafe`. C functions that take or return pointers are `unsafe` to call, whether imported or declared by hand. All other checks stay active inside.
+`unsafe` allows pointer arithmetic, `bitCast`, `uninitialized`, reading unions, casting away read-only access, dereferencing `*void` after a cast, and calling functions marked `unsafe`. C functions that take or return pointers, or take `...`, are `unsafe` to call, whether imported or declared by hand. Using any of these functions as a value needs `unsafe` too, because its type no longer shows the danger. All other checks stay active inside.
 
 ### 9.4 Build modes
 

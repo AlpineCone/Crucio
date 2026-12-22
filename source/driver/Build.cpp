@@ -1,0 +1,214 @@
+#include "driver/Build.h"
+
+#include "backend/CodeGenerator.h"
+#include "backend/Linker.h"
+#include "driver/Files.h"
+#include "semantic/Checker.h"
+#include "syntax/Parser.h"
+
+#include <llvm/ADT/ScopeExit.h>
+#include <llvm/Support/FileSystem.h>
+#include <llvm/Support/Path.h>
+#include <llvm/Support/Program.h>
+#include <llvm/Support/raw_ostream.h>
+#include <llvm/TargetParser/Host.h>
+
+#include <iostream>
+#include <optional>
+
+namespace crucio {
+
+namespace {
+
+enum class Output : uint8_t { Executable, Object, Llvm, Nothing };
+
+struct Options {
+    std::string source;
+    std::string output;
+    std::string sysroot;
+    std::vector<std::string> libraries;
+    std::vector<std::string> programArguments;
+    TargetOptions target;
+    Output kind = Output::Executable;
+};
+
+bool fail(const std::string& message) {
+    std::cerr << "crucio: " << message << (message.ends_with('\n') ? "" : "\n");
+    return false;
+}
+
+bool parseOptions(const std::vector<std::string>& arguments, bool runs, Options& options) {
+    for (size_t i = 0; i < arguments.size(); ++i) {
+        const std::string& argument = arguments[i];
+        if (!argument.starts_with("-") || argument == "-") {
+            if (options.source.empty()) {
+                options.source = argument;
+                if (runs) {
+                    options.programArguments.assign(arguments.begin() + static_cast<ptrdiff_t>(i) + 1,
+                                                    arguments.end());
+                    return true;
+                }
+                continue;
+            }
+            return fail("only one file can be built at a time for now");
+        }
+        if (argument == "--emit-llvm" && !runs) {
+            options.kind = Output::Llvm;
+            continue;
+        }
+        if (argument.starts_with("-l") && argument.size() > 2) {
+            options.libraries.push_back(argument.substr(2));
+            continue;
+        }
+        // The other options have a value, as `--name value` or `--name=value`.
+        const size_t equals = argument.find('=');
+        const std::string name = argument.substr(0, equals);
+        const bool isKnown = name == "-o" || name == "--mode" || name == "--kind" || name == "--target" ||
+                             name == "--sysroot";
+        if (!isKnown || (runs && name != "--mode")) {
+            return fail("unknown option '" + argument + "'");
+        }
+        if (equals == std::string::npos && i + 1 == arguments.size()) {
+            return fail("'" + name + "' needs a value");
+        }
+        const std::string value = equals != std::string::npos ? argument.substr(equals + 1) : arguments[++i];
+        if (name == "-o") {
+            options.output = value;
+        } else if (name == "--target") {
+            options.target.triple = value;
+        } else if (name == "--sysroot") {
+            options.sysroot = value;
+        } else if (name == "--mode") {
+            if (value == "debug") {
+                options.target.mode = BuildMode::Debug;
+            } else if (value == "release-safe") {
+                options.target.mode = BuildMode::ReleaseSafe;
+            } else if (value == "release-fast") {
+                options.target.mode = BuildMode::ReleaseFast;
+            } else {
+                return fail("the mode is debug, release-safe or release-fast, not '" + value + "'");
+            }
+        } else if (value == "object") {
+            options.kind = Output::Object;
+        } else if (value != "executable") {
+            return fail("the kind is executable or object for now, not '" + value + "'");
+        }
+    }
+    return !options.source.empty() || fail("no file given");
+}
+
+/// Builds one program. `options.output` must be set.
+bool compile(const Options& options) {
+    std::string text;
+    if (!readSource(options.source, text)) {
+        return false;
+    }
+    const SourceFile file(options.source, std::move(text));
+    Diagnostics diagnostics;
+    SyntaxTree tree;
+    parse(file, diagnostics, tree, ParseMode::File);
+    Program program(64);
+    // Broken syntax would only lead to more errors about the same places.
+    if (!diagnostics.hasErrors()) {
+        check(tree, diagnostics, program);
+    }
+    std::cerr << diagnostics.render(file);
+    if (diagnostics.hasErrors()) {
+        return false;
+    }
+    if (options.kind == Output::Executable && program.main == nullptr) {
+        return fail("'" + options.source + "' has no function 'main'");
+    }
+
+    std::string problem;
+    const std::unique_ptr<llvm::TargetMachine> target = createTarget(options.target, problem);
+    if (target == nullptr) {
+        return fail(problem);
+    }
+    llvm::LLVMContext context;
+    const std::unique_ptr<llvm::Module> module =
+        generate(program, context, *target, options.target.mode, problem);
+    if (module == nullptr) {
+        return fail("this is a bug in the compiler: it made code that is not valid\n" + problem);
+    }
+
+    if (options.kind == Output::Llvm) {
+        std::error_code failure;
+        llvm::raw_fd_ostream stream(options.output, failure, llvm::sys::fs::OF_Text);
+        if (failure) {
+            return fail("cannot write '" + options.output + "': " + failure.message());
+        }
+        module->print(stream, nullptr);
+        return true;
+    }
+    if (options.kind == Output::Object) {
+        return writeObject(*module, *target, options.output, problem) || fail(problem);
+    }
+
+    llvm::SmallString<128> object;
+    if (const std::error_code failure = llvm::sys::fs::createTemporaryFile("crucio", "o", object)) {
+        return fail("cannot make a temporary file: " + failure.message());
+    }
+    const llvm::scope_exit cleanup([&] { llvm::sys::fs::remove(object); });
+    if (!writeObject(*module, *target, std::string(object), problem)) {
+        return fail(problem);
+    }
+    LinkOptions linking;
+    linking.objects = {std::string(object)};
+    linking.libraries = options.libraries;
+    if (!target->getTargetTriple().isOSWindows()) {
+        linking.libraries.push_back("m");
+    }
+    linking.output = options.output;
+    linking.sysroot = options.sysroot;
+    linking.keepsDebugInfo = options.target.mode == BuildMode::Debug;
+    return link(linking, target->getTargetTriple(), problem) || fail("linking failed\n" + problem);
+}
+
+} // namespace
+
+int build(const std::vector<std::string>& arguments, bool runs) {
+    Options options;
+    if (!parseOptions(arguments, runs, options)) {
+        return 2;
+    }
+    const llvm::Triple triple(options.target.triple.empty() ? llvm::sys::getDefaultTargetTriple()
+                                                            : llvm::Triple::normalize(options.target.triple));
+    const std::string suffix = options.kind == Output::Llvm     ? ".ll"
+                               : options.kind == Output::Object ? (triple.isOSWindows() ? ".obj" : ".o")
+                               : triple.isOSWindows()           ? ".exe"
+                                                                : "";
+    if (!runs) {
+        if (options.output.empty()) {
+            options.output = llvm::sys::path::stem(options.source).str() + suffix;
+            if (options.output == options.source) {
+                fail("choose a name for the output with '-o'");
+                return 2;
+            }
+        }
+        return compile(options) ? 0 : 1;
+    }
+
+    llvm::SmallString<128> path;
+    if (llvm::sys::fs::createTemporaryFile("crucio-run", triple.isOSWindows() ? "exe" : "", path)) {
+        fail("cannot make a temporary file");
+        return 1;
+    }
+    const llvm::scope_exit cleanup([&] { llvm::sys::fs::remove(path); });
+    options.output = std::string(path);
+    if (!compile(options)) {
+        return 1;
+    }
+    std::vector<llvm::StringRef> command = {options.source};
+    command.insert(command.end(), options.programArguments.begin(), options.programArguments.end());
+    std::string problem;
+    const int result = llvm::sys::ExecuteAndWait(options.output, command, std::nullopt, {}, 0, 0, &problem);
+    if (result < 0) {
+        // The shell reports a program that was stopped by a signal in this way.
+        fail(problem.empty() ? "the program could not be run" : "the program stopped: " + problem);
+        return 134;
+    }
+    return result;
+}
+
+} // namespace crucio

@@ -1,0 +1,3006 @@
+#include "semantic/Checker.h"
+
+#include <llvm/ADT/SmallString.h>
+#include <llvm/Support/Error.h>
+
+#include <algorithm>
+#include <format>
+#include <optional>
+#include <set>
+#include <utility>
+
+namespace crucio {
+
+namespace {
+
+using llvm::APFloat;
+using llvm::APInt;
+using llvm::APSInt;
+
+// Arithmetic on literals happens in this width, so it does not overflow for
+// any value that a type can hold.
+constexpr unsigned literalBits = 256;
+
+constexpr uint64_t largestArray = uint64_t{1} << 47;
+
+const llvm::fltSemantics& semanticsOf(const Type* type) {
+    switch (type->bits) {
+    case 16: return APFloat::IEEEhalf();
+    case 32: return APFloat::IEEEsingle();
+    case 64: return APFloat::IEEEdouble();
+    default: return APFloat::IEEEquad();
+    }
+}
+
+class Checker {
+public:
+    Checker(const SyntaxTree& tree, Diagnostics& diagnostics, Program& program)
+        : tree(tree), diagnostics(diagnostics), program(program), types(program.types) {}
+
+    void run() {
+        program.file = tree.file;
+        declareAll();
+        for (auto& [name, symbol] : symbols) {
+            resolveAlias(name, symbol);
+        }
+        for (StructInfo& info : program.structs) {
+            resolveStruct(info);
+        }
+        for (const auto& [type, range] : pendingArrays) {
+            checkArraySize(type, range);
+        }
+        structsDone = true;
+        for (StructInfo& info : program.structs) {
+            checkFieldDefaults(info);
+        }
+        for (Function& function : program.functions) {
+            resolveSignature(function);
+        }
+        for (auto& [declaration, global] : globalDeclarations) {
+            resolveGlobal(*global);
+        }
+        for (Function& function : program.functions) {
+            checkBody(function);
+        }
+        checkMain();
+    }
+
+private:
+    const SyntaxTree& tree;
+    Diagnostics& diagnostics;
+    Program& program;
+    TypeTable& types;
+
+    /// What a name in the module stands for.
+    struct Symbol {
+        Function* function = nullptr;
+        Global* global = nullptr;
+        const Type* type = nullptr;
+        const AliasDecl* alias = nullptr;
+        SourceRange range{};
+        bool isBusy = false;
+    };
+    std::map<std::string_view, Symbol> symbols;
+    std::vector<std::pair<const GlobalDecl*, Global*>> globalDeclarations;
+    /// Array types met before all structs were known, whose size is still to be
+    /// checked.
+    std::vector<std::pair<const Type*, SourceRange>> pendingArrays;
+    bool structsDone = false;
+    std::map<const Global*, bool> globalsDone; ///< False while being resolved.
+    StructInfo* currentStruct = nullptr;
+    /// The expression that is being called, rather than used as a value.
+    const Node* calledNode = nullptr;
+
+    // ------------------------------------------------------------ helpers
+
+    SourceRange rangeOf(const Node* node) const {
+        const auto& tokens = tree.source.tokens;
+        const uint32_t begin = tokens[node->firstToken].range.begin;
+        if (node->endToken <= node->firstToken) {
+            return {begin, begin};
+        }
+        return {begin, tokens[node->endToken - 1].range.end};
+    }
+    SourceRange rangeOf(const Name& name) const { return tree.source.tokens[name.token].range; }
+
+    template <typename... Parts>
+    void error(SourceRange range, std::format_string<Parts...> message, Parts&&... parts) {
+        diagnostics.error(range, std::format(message, std::forward<Parts>(parts)...));
+    }
+    void errorWithHint(SourceRange range, std::string message, std::string hint) {
+        diagnostics.error(range, std::move(message), std::move(hint));
+    }
+    void unsupported(const Node* node, std::string_view what) {
+        errorWithHint(rangeOf(node), std::format("{} not supported by the compiler yet", what),
+                      "it is part of the language and is being built");
+    }
+    static std::string quoted(const Type* type) { return std::format("'{}'", toString(type)); }
+
+    Expr* make(ExprKind kind, const Type* type, SourceRange range) {
+        Expr* expr = program.arena.create<Expr>();
+        expr->kind = kind;
+        expr->type = type;
+        expr->range = range;
+        return expr;
+    }
+    Expr* make(ExprKind kind, const Type* type, SourceRange range, Expr* a, Expr* b = nullptr) {
+        Expr* expr = make(kind, type, range);
+        expr->a = a;
+        expr->b = b;
+        return expr;
+    }
+    /// Stands for code that was already reported.
+    Expr* errorExpr(SourceRange range) {
+        if (!diagnostics.hasErrors()) {
+            // Never lets code through that the compiler did not understand.
+            error(range, "this is a bug in the compiler: it cannot check this code");
+        }
+        return make(ExprKind::Error, types.error, range);
+    }
+    Expr* convert(Expr* value, Conversion conversion, const Type* type) {
+        Expr* expr = make(ExprKind::Convert, type, value->range, value);
+        expr->conversion = conversion;
+        return expr;
+    }
+    Expr* integerExpr(APSInt value, const Type* type, SourceRange range) {
+        Expr* expr = make(ExprKind::Integer, type, range);
+        expr->integer = &program.integers.emplace_back(std::move(value));
+        return expr;
+    }
+    Expr* realExpr(APFloat value, const Type* type, SourceRange range) {
+        Expr* expr = make(ExprKind::Float, type, range);
+        expr->real = &program.reals.emplace_back(std::move(value));
+        return expr;
+    }
+    Expr* booleanExpr(bool value, SourceRange range) {
+        return integerExpr(APSInt(APInt(1, value), true), types.boolean, range);
+    }
+    Stmt* makeStmt(StmtKind kind, SourceRange range) {
+        Stmt* stmt = program.arena.create<Stmt>();
+        stmt->kind = kind;
+        stmt->range = range;
+        return stmt;
+    }
+
+    // ------------------------------------------------------------ declarations
+
+    void declare(const Name& name, Symbol symbol) {
+        symbol.range = rangeOf(name);
+        if (types.find(name.text) != nullptr || name.text == "Self" || name.text == "vector") {
+            error(symbol.range, "'{}' is the name of a built-in type", name.text);
+            return;
+        }
+        if (name.text == "_") {
+            error(symbol.range, "'_' is not a name that can be declared");
+            return;
+        }
+        if (isBuiltinFunction(name.text)) {
+            error(symbol.range, "'{}' is the name of a built-in function", name.text);
+            return;
+        }
+        const auto [found, isNew] = symbols.emplace(name.text, symbol);
+        if (!isNew) {
+            const uint32_t line = tree.file->lineColumn(found->second.range.begin).line;
+            error(symbol.range, "'{}' is already declared on line {}", name.text, line);
+        }
+    }
+
+    void checkModifiers(const Modifiers& modifiers) {
+        for (const Attribute& attribute : modifiers.attributes) {
+            errorWithHint(rangeOf(attribute.name),
+                          std::format("'{}' is not supported by the compiler yet", attribute.name.text),
+                          "remove it for now");
+        }
+    }
+
+    void declareAll() {
+        for (const Node* item : tree.items) {
+            declareItem(item, false);
+        }
+    }
+
+    void declareItem(const Node* item, bool isExtern) {
+        switch (item->kind) {
+        case NodeKind::ErrorNode: break;
+        case NodeKind::FunctionDecl: {
+            const auto& declaration = *as<FunctionDecl>(item);
+            Function* function = declareFunction(declaration, nullptr, isExtern);
+            if (declaration.name) {
+                declare(declaration.name, {.function = function});
+            }
+            break;
+        }
+        case NodeKind::StructDecl: {
+            const auto& declaration = *as<StructDecl>(item);
+            checkModifiers(declaration.modifiers);
+            if (!declaration.generics.empty()) {
+                unsupported(item, "generic types are");
+                break;
+            }
+            if (declaration.isResource) {
+                unsupported(item, "resources are");
+                break;
+            }
+            if (!declaration.bases.empty()) {
+                unsupported(declaration.bases[0], "interfaces are");
+            }
+            StructInfo& info = program.structs.emplace_back();
+            info.name = declaration.name.text;
+            info.declaration = &declaration;
+            info.type = types.structure(info.name, &info);
+            if (declaration.name) {
+                declare(declaration.name, {.type = info.type});
+            }
+            break;
+        }
+        case NodeKind::GlobalDecl: {
+            const auto& declaration = *as<GlobalDecl>(item);
+            checkModifiers(declaration.modifiers);
+            Global& global = program.globals.emplace_back();
+            global.name = declaration.name.text;
+            global.isMutable = declaration.isMutable;
+            globalDeclarations.emplace_back(&declaration, &global);
+            if (declaration.name) {
+                declare(declaration.name, {.global = &global});
+            }
+            break;
+        }
+        case NodeKind::AliasDecl: {
+            const auto& declaration = *as<AliasDecl>(item);
+            checkModifiers(declaration.modifiers);
+            if (!declaration.generics.empty() || declaration.isComputed) {
+                unsupported(item, "generic and computed aliases are");
+                break;
+            }
+            if (declaration.name) {
+                declare(declaration.name, {.alias = &declaration});
+            }
+            break;
+        }
+        case NodeKind::ExternBlock:
+            for (const Node* member : as<ExternBlock>(item)->members) {
+                declareItem(member, true);
+            }
+            break;
+        case NodeKind::ImportDecl:
+        case NodeKind::HeaderImportDecl: unsupported(item, "imports are"); break;
+        case NodeKind::EnumDecl: unsupported(item, "enums are"); break;
+        case NodeKind::UnionDecl: unsupported(item, "unions are"); break;
+        case NodeKind::InterfaceDecl: unsupported(item, "interfaces are"); break;
+        case NodeKind::TestDecl: unsupported(item, "tests are"); break;
+        default: unsupported(item, "compile-time blocks are"); break;
+        }
+    }
+
+    Function* declareFunction(const FunctionDecl& declaration, StructInfo* owner, bool isExtern) {
+        checkModifiers(declaration.modifiers);
+        Function& function = program.functions.emplace_back();
+        function.name = declaration.name.text;
+        function.declaration = &declaration;
+        function.owner = owner;
+        isExtern |= declaration.externToken != 0;
+        function.isExtern = isExtern && declaration.body == nullptr;
+        function.isExported = isExtern && declaration.body != nullptr;
+        function.linkName = isExtern ? std::string(function.name)
+                            : owner  ? std::format("crucio.{}.{}", owner->name, function.name)
+                                     : std::format("crucio.{}", function.name);
+        return &function;
+    }
+
+    // ------------------------------------------------------------ types
+
+    const Type* resolveType(const Node* node) {
+        switch (node->kind) {
+        case NodeKind::NamedType: return resolveNamed(*as<NamedType>(node));
+        case NodeKind::PointerType: {
+            const auto& pointer = *as<PointerType>(node);
+            return types.pointer(resolveType(pointer.target), pointer.isMutable);
+        }
+        case NodeKind::SliceType: {
+            const auto& slice = *as<SliceType>(node);
+            return types.slice(resolveValueType(slice.element, "a slice holds"), slice.isMutable);
+        }
+        case NodeKind::ArrayType: {
+            const auto& array = *as<ArrayType>(node);
+            const Type* element = resolveValueType(array.element, "an array holds");
+            const std::optional<uint64_t> length = arrayLength(array.length);
+            if (!length) {
+                return types.error;
+            }
+            const Type* type = types.array(element, *length);
+            if (!structsDone) {
+                pendingArrays.emplace_back(type, rangeOf(node));
+                return type;
+            }
+            return checkArraySize(type, rangeOf(node)) ? type : types.error;
+        }
+        case NodeKind::OptionalType:
+            return types.optional(resolveValueType(as<OptionalType>(node)->value, "an optional holds"));
+        case NodeKind::FunctionType: {
+            const auto& function = *as<FunctionType>(node);
+            const Type* result = resolveType(function.result);
+            std::vector<const Type*> parameters;
+            for (const Node* parameter : function.parameters) {
+                parameters.push_back(resolveValueType(parameter, "a parameter is"));
+            }
+            return types.function(result, parameters);
+        }
+        case NodeKind::ResultType: unsupported(node, "error results are"); return types.error;
+        case NodeKind::ErrorNode: return types.error;
+        default: error(rangeOf(node), "expected a type"); return types.error;
+        }
+    }
+
+    /// Resolves a type that must have values, so not `void` or `never`.
+    const Type* resolveValueType(const Node* node, std::string_view use) {
+        const Type* type = resolveType(node);
+        if (type->is(TypeKind::Void) || type->is(TypeKind::Never)) {
+            error(rangeOf(node), "{} a value, and {} has none", use, quoted(type));
+            return types.error;
+        }
+        return type;
+    }
+
+    void resolveAlias(std::string_view name, Symbol& symbol) {
+        if (symbol.alias == nullptr || symbol.type != nullptr) {
+            return;
+        }
+        if (symbol.isBusy) {
+            error(symbol.range, "the alias '{}' refers to itself", name);
+            symbol.type = types.error;
+            return;
+        }
+        symbol.isBusy = true;
+        StructInfo* const outer = std::exchange(currentStruct, nullptr);
+        const Type* target = resolveType(symbol.alias->target);
+        currentStruct = outer;
+        if (symbol.type == nullptr) {
+            symbol.type = target;
+        }
+    }
+
+    const Type* resolveNamed(const NamedType& named) {
+        const Name& name = named.path[0];
+        if (!name) {
+            return types.error;
+        }
+        if (named.path.size() > 1) {
+            unsupported(&named, "names from other modules are");
+            return types.error;
+        }
+        if (name.text == "vector") {
+            unsupported(&named, "vectors are");
+            return types.error;
+        }
+        if (!named.arguments.empty()) {
+            unsupported(&named, "generic types are");
+            return types.error;
+        }
+        if (name.text == "Self") {
+            if (currentStruct == nullptr) {
+                error(rangeOf(&named), "'Self' has a meaning only inside a type");
+                return types.error;
+            }
+            return currentStruct->type;
+        }
+        if (const Type* builtin = types.find(name.text)) {
+            return builtin;
+        }
+        const auto found = symbols.find(name.text);
+        if (found == symbols.end()) {
+            std::string hint = suggestType(name.text);
+            errorWithHint(rangeOf(&named), std::format("there is no type '{}'", name.text), hint);
+            return types.error;
+        }
+        Symbol& symbol = found->second;
+        resolveAlias(name.text, symbol);
+        if (symbol.type == nullptr) {
+            error(rangeOf(&named), "'{}' is not a type", name.text);
+            return types.error;
+        }
+        return symbol.type;
+    }
+
+    /// Helps people who come from C and similar languages.
+    static std::string suggestType(std::string_view name) {
+        constexpr std::pair<std::string_view, std::string_view> known[] = {
+            {"int", "int32"},     {"long", "int64"},      {"short", "int16"},  {"char", "char8"},
+            {"float", "float32"}, {"double", "float64"},  {"size_t", "usize"}, {"byte", "uint8"},
+            {"unsigned", "uint32"}, {"boolean", "bool"},  {"let", "val"},      {"const", "val"},
+            {"auto", "val"},      {"String", "string"},   {"u8", "uint8"},     {"i32", "int32"},
+        };
+        for (const auto& [theirs, ours] : known) {
+            if (name == theirs) {
+                return std::format("use '{}'", ours);
+            }
+        }
+        return {};
+    }
+
+    /// Keeps every size and offset inside what LLVM and the target can count.
+    bool checkArraySize(const Type* type, SourceRange range) {
+        if (type->isError() || layoutOf(type).size < largestArray) {
+            return true;
+        }
+        error(range, "this array is too large");
+        return false;
+    }
+
+    std::optional<uint64_t> arrayLength(const Node* node) {
+        Expr* value = checkConstant(node, types.usize, "the length of an array");
+        if (value->kind != ExprKind::Integer) {
+            return std::nullopt;
+        }
+        if (value->integer->getActiveBits() > 47) {
+            error(value->range, "this array is too large");
+            return std::nullopt;
+        }
+        return value->integer->getZExtValue();
+    }
+
+    void resolveStruct(StructInfo& info) {
+        if (info.state != StructInfo::State::New) {
+            return;
+        }
+        info.state = StructInfo::State::Busy;
+        StructInfo* const outer = std::exchange(currentStruct, &info);
+        std::vector<Field> fields;
+        for (const Node* member : info.declaration->members) {
+            if (const auto* method = as<FunctionDecl>(member)) {
+                Function* function = declareFunction(*method, &info, false);
+                if (method->name && !info.methods.emplace(method->name.text, function).second) {
+                    error(rangeOf(method->name), "'{}' already has a method '{}'", info.name,
+                          method->name.text);
+                }
+                continue;
+            }
+            const auto* declaration = as<FieldDecl>(member);
+            if (declaration == nullptr || !declaration->name) {
+                continue;
+            }
+            checkModifiers(declaration->modifiers);
+            Field field{declaration->name.text, resolveValueType(declaration->type, "a field is"), nullptr};
+            if (std::ranges::contains(fields, field.name, &Field::name)) {
+                error(rangeOf(declaration->name), "'{}' already has a field '{}'", info.name, field.name);
+                continue;
+            }
+            if (!isFinite(field.type, declaration->type)) {
+                field.type = types.error;
+            }
+            fields.push_back(field);
+        }
+        for (const Field& field : fields) {
+            if (const auto method = info.methods.find(field.name); method != info.methods.end()) {
+                error(rangeOf(method->second->declaration->name),
+                      "'{}' already has a field with this name", info.name);
+            }
+        }
+        info.fields = program.arena.copy(fields);
+        info.state = StructInfo::State::Done;
+        currentStruct = outer;
+    }
+
+    /// Makes sure that the size of a struct used by value is known, or reports
+    /// that it cannot be.
+    bool isFinite(const Type* type, const Node* node) {
+        while (type->is(TypeKind::Array) || type->is(TypeKind::Optional)) {
+            type = type->element;
+        }
+        if (!type->is(TypeKind::Struct)) {
+            return true;
+        }
+        if (type->structure->state == StructInfo::State::Busy) {
+            errorWithHint(rangeOf(node), std::format("'{}' would contain itself", type->name),
+                          std::format("hold a pointer, as in '?*{}'", type->name));
+            return false;
+        }
+        resolveStruct(*type->structure);
+        return true;
+    }
+
+    void checkFieldDefaults(StructInfo& info) {
+        if (info.defaults != StructInfo::State::New) {
+            return;
+        }
+        info.defaults = StructInfo::State::Busy;
+        StructInfo* const outer = std::exchange(currentStruct, &info);
+        for (const Node* member : info.declaration->members) {
+            const auto* field = as<FieldDecl>(member);
+            if (field == nullptr || field->defaultValue == nullptr) {
+                continue;
+            }
+            for (Field& target : info.fields) {
+                if (target.name == field->name.text) {
+                    target.defaultValue = checkConstant(field->defaultValue, target.type,
+                                                        "the default of a field");
+                }
+            }
+        }
+        info.defaults = StructInfo::State::Done;
+        currentStruct = outer;
+    }
+
+    void resolveSignature(Function& function) {
+        if (function.result != nullptr) {
+            return;
+        }
+        const FunctionDecl& declaration = *function.declaration;
+        StructInfo* const outer = std::exchange(currentStruct, function.owner);
+        if (!declaration.generics.empty()) {
+            unsupported(&declaration, "generic functions are");
+        }
+        function.isUnsafe = declaration.isUnsafe;
+        function.result = resolveType(declaration.result);
+        std::vector<const Type*> parameterTypes;
+        for (size_t i = 0; i < declaration.parameters.size(); ++i) {
+            const Parameter& parameter = declaration.parameters[i];
+            if (parameter.kind == Parameter::Kind::Variadic) {
+                function.isVariadic = true;
+                if (!function.isExtern) {
+                    error(rangeOf(declaration.name), "only an extern \"C\" function can take '...'");
+                }
+                continue;
+            }
+            Local* local = program.arena.create<Local>();
+            local->name = parameter.name.text;
+            Expr* defaultValue = nullptr;
+            if (parameter.kind != Parameter::Kind::Normal) {
+                if (i != 0 || function.owner == nullptr) {
+                    error(rangeOf(parameter.name),
+                          "'self' is allowed only as the first parameter of a method");
+                }
+                local->type = selfType(function, parameter.kind);
+            } else {
+                for (const Name& attribute : parameter.attributes) {
+                    error(rangeOf(attribute), "'{}' is not supported by the compiler yet", attribute.text);
+                }
+                local->type = resolveValueType(parameter.type, "a parameter is");
+                if (parameter.defaultValue != nullptr) {
+                    defaultValue = checkConstant(parameter.defaultValue, local->type,
+                                                 "the default of a parameter");
+                } else if (!function.defaults.empty() && function.defaults.back() != nullptr) {
+                    error(rangeOf(parameter.name), "a parameter after one with a default needs one too");
+                }
+            }
+            for (const Local* other : function.parameters) {
+                if (!other->name.empty() && other->name == local->name && local->name != "_") {
+                    error(rangeOf(parameter.name), "there are two parameters named '{}'", local->name);
+                }
+            }
+            if (symbols.contains(local->name)) {
+                error(rangeOf(parameter.name), "'{}' is already the name of something in this module",
+                      local->name);
+            }
+            function.parameters.push_back(local);
+            function.defaults.push_back(defaultValue);
+            parameterTypes.push_back(local->type);
+        }
+        function.type = types.function(function.result, parameterTypes);
+        if (function.isExtern || function.isExported) {
+            if (function.linkName == "main") {
+                error(rangeOf(declaration.name), "the name 'main' is used by the start of the program");
+            }
+        }
+        if (function.isExtern || function.isExported) {
+            checkExternSignature(function);
+        } else if (declaration.body == nullptr) {
+            errorWithHint(rangeOf(declaration.name), std::format("'{}' has no body", function.name),
+                          "write 'extern \"C\"' before it if it is defined in C");
+        }
+        currentStruct = outer;
+    }
+
+    const Type* selfType(const Function& function, Parameter::Kind kind) {
+        if (function.owner == nullptr) {
+            return types.error;
+        }
+        const Type* type = function.owner->type;
+        switch (kind) {
+        case Parameter::Kind::SelfPointer: return types.pointer(type, false);
+        case Parameter::Kind::SelfMutablePointer: return types.pointer(type, true);
+        default: return type;
+        }
+    }
+
+    void checkExternSignature(Function& function) {
+        bool hasPointer = false;
+        const auto examine = [&](const Type* type, const Node* node) {
+            const Type* inner = type->is(TypeKind::Optional) ? type->element : type;
+            const bool isPointer = inner->is(TypeKind::Pointer) || inner->is(TypeKind::Function);
+            hasPointer |= isPointer;
+            if (isPointer || type->isError() || type->is(TypeKind::Void) || type->is(TypeKind::Never) ||
+                type->is(TypeKind::Bool) || type->is(TypeKind::Character) ||
+                (type->isNumber() && type->bits != 16 && type->bits != 128) ||
+                (type->is(TypeKind::Integer) && type->bits <= 64)) {
+                return;
+            }
+            const bool never = type->is(TypeKind::Slice) || type->is(TypeKind::Optional);
+            errorWithHint(rangeOf(node),
+                          never ? std::format("C has no type like {}", quoted(type))
+                                : std::format("passing {} to or from C is not supported yet", quoted(type)),
+                          never && type->is(TypeKind::Slice) ? "pass its '.pointer' and '.length'"
+                                                             : "pass a pointer to it");
+        };
+        const FunctionDecl& declaration = *function.declaration;
+        examine(function.result, declaration.result);
+        for (size_t i = 0; i < function.parameters.size(); ++i) {
+            const Node* node = declaration.parameters[i].type;
+            examine(function.parameters[i]->type, node != nullptr ? node : declaration.result);
+        }
+        // The compiler cannot see what C does with a pointer.
+        function.isUnsafe |= function.isExtern && (hasPointer || function.isVariadic);
+    }
+
+    void resolveGlobal(Global& global) {
+        const auto [state, isNew] = globalsDone.emplace(&global, false);
+        if (!isNew) {
+            return;
+        }
+        const auto entry = std::ranges::find(globalDeclarations, &global,
+                                             &std::pair<const GlobalDecl*, Global*>::second);
+        const GlobalDecl& declaration = *entry->first;
+        StructInfo* const outer = std::exchange(currentStruct, nullptr);
+        const Type* wanted = declaration.type != nullptr
+                                 ? resolveValueType(declaration.type, "a global is")
+                                 : nullptr;
+        global.type = wanted;
+        global.value = checkConstant(declaration.value, wanted, "the value of a global");
+        if (wanted == nullptr) {
+            global.type = global.value->type;
+        }
+        globalsDone[&global] = true;
+        currentStruct = outer;
+    }
+
+    void checkMain() {
+        const auto found = symbols.find("main");
+        if (found == symbols.end() || found->second.function == nullptr) {
+            return;
+        }
+        Function* main = found->second.function;
+        const SourceRange range = rangeOf(main->declaration->name);
+        if (main->isExtern || main->isExported) {
+            // Reported with its signature.
+        } else if (!main->parameters.empty()) {
+            error(range, "'main' takes no parameters");
+        } else if (!main->result->is(TypeKind::Void) && main->result != types.int32 &&
+                   !main->result->isError() && !main->result->is(TypeKind::Never)) {
+            error(range, "'main' returns void or int32, not {}", quoted(main->result));
+        }
+        program.main = main;
+    }
+
+    // ------------------------------------------------------------ constants
+
+    static bool isConstant(const Expr* expr) {
+        switch (expr->kind) {
+        case ExprKind::Integer:
+        case ExprKind::Float:
+        case ExprKind::Null:
+        case ExprKind::String:
+        case ExprKind::Function: return true;
+        case ExprKind::Struct:
+        case ExprKind::Array: return std::ranges::all_of(expr->items, isConstant);
+        case ExprKind::Fill: return isConstant(expr->a);
+        case ExprKind::Convert:
+            return (expr->conversion == Conversion::Wrap || expr->conversion == Conversion::Relax) &&
+                   isConstant(expr->a);
+        default: return false;
+        }
+    }
+
+    static bool isZero(const Expr* expr) {
+        switch (expr->kind) {
+        case ExprKind::Integer: return expr->integer->isZero();
+        case ExprKind::Float: return expr->real->isPosZero();
+        case ExprKind::Null: return true;
+        case ExprKind::Struct:
+        case ExprKind::Array: return std::ranges::all_of(expr->items, isZero);
+        case ExprKind::Fill: return expr->type->length == 0 || isZero(expr->a);
+        default: return false;
+        }
+    }
+    /// Whether a constant would take more than 16 MiB of the program.
+    bool isHugeConstant(const Expr* expr) {
+        return layoutOf(expr->type).size > (1u << 24) && !isZero(expr);
+    }
+
+    /// Checks a value that must be known while compiling. `wanted` may be null.
+    Expr* checkConstant(const Node* node, const Type* wanted, std::string_view what) {
+        // Such a value stands outside every function.
+        const auto saved = std::exchange(body, Body{});
+        Expr* value = checkValue(node, wanted);
+        value = wanted != nullptr ? coerce(value, wanted) : settle(value);
+        body = saved;
+        if (value->kind == ExprKind::Error || value->type->isError()) {
+            return errorExpr(rangeOf(node));
+        }
+        if (isHugeConstant(value)) {
+            errorWithHint(rangeOf(node), "this constant would make the program very large",
+                          "only an array of zeros may be this long");
+            return errorExpr(rangeOf(node));
+        }
+        if (!isConstant(value)) {
+            errorWithHint(rangeOf(node), std::format("{} must be a constant", what),
+                          "the compiler cannot run functions while compiling yet");
+            return errorExpr(rangeOf(node));
+        }
+        return value;
+    }
+
+    // ------------------------------------------------------------ scopes and flow
+
+    struct Loop {
+        Stmt* stmt;
+        std::string_view label;
+        bool hasBreak = false;
+        /// What was known at each `break`, reduced to what they agree on.
+        std::vector<const Local*> atBreak;
+    };
+
+    /// The state while checking one function.
+    struct Body {
+        Function* function = nullptr;
+        std::vector<Local*> locals;
+        std::vector<Loop> loops;
+        /// Immutable optional locals that are known not to be null here.
+        std::vector<const Local*> present;
+        bool isReachable = true;
+        bool reportedUnreachable = false;
+        bool inUnsafe = false;
+        /// Inside `defer`, the number of loops outside of it, or -1.
+        int deferLoops = -1;
+    };
+    Body body;
+
+    using Facts = std::vector<const Local*>;
+
+    static Facts unite(Facts a, const Facts& b) {
+        for (const Local* local : b) {
+            if (!std::ranges::contains(a, local)) {
+                a.push_back(local);
+            }
+        }
+        return a;
+    }
+    static Facts common(const Facts& a, const Facts& b) {
+        Facts result;
+        std::ranges::copy_if(a, std::back_inserter(result),
+                             [&](const Local* local) { return std::ranges::contains(b, local); });
+        return result;
+    }
+
+    struct ConditionFacts {
+        Facts whenTrue;
+        Facts whenFalse;
+    };
+    static ConditionFacts factsOf(const Expr* condition) {
+        switch (condition->kind) {
+        case ExprKind::Unary: {
+            ConditionFacts facts = factsOf(condition->a);
+            std::swap(facts.whenTrue, facts.whenFalse);
+            return facts;
+        }
+        case ExprKind::And: {
+            const ConditionFacts a = factsOf(condition->a);
+            const ConditionFacts b = factsOf(condition->b);
+            return {unite(a.whenTrue, b.whenTrue), common(a.whenFalse, b.whenFalse)};
+        }
+        case ExprKind::Or: {
+            const ConditionFacts a = factsOf(condition->a);
+            const ConditionFacts b = factsOf(condition->b);
+            return {common(a.whenTrue, b.whenTrue), unite(a.whenFalse, b.whenFalse)};
+        }
+        case ExprKind::Binary: {
+            const Expr* value = condition->b->kind == ExprKind::Null   ? condition->a
+                                : condition->a->kind == ExprKind::Null ? condition->b
+                                                                       : nullptr;
+            if (value == nullptr || value->kind != ExprKind::Local || value->local->isMutable) {
+                return {};
+            }
+            if (condition->binary == BinaryOperator::NotEqual) {
+                return {{value->local}, {}};
+            }
+            if (condition->binary == BinaryOperator::Equal) {
+                return {{}, {value->local}};
+            }
+            return {};
+        }
+        default: return {};
+        }
+    }
+
+    /// What holds after two branches, given how each of them ended.
+    void joinBranches(bool firstReachable, const Facts& first) {
+        if (!body.isReachable) {
+            body.present = first;
+        } else if (firstReachable) {
+            body.present = common(first, body.present);
+        }
+        body.isReachable |= firstReachable;
+    }
+
+    Local* findLocal(std::string_view name) const {
+        for (size_t i = body.locals.size(); i-- > 0;) {
+            if (body.locals[i]->name == name) {
+                return body.locals[i];
+            }
+        }
+        return nullptr;
+    }
+
+    Local* declareLocal(const Name& name, const Type* type, bool isMutable) {
+        Local* local = program.arena.create<Local>();
+        local->name = name.text;
+        local->type = type;
+        local->isMutable = isMutable;
+        if (!name || name.text == "_") {
+            return local;
+        }
+        if (findLocal(name.text) != nullptr) {
+            error(rangeOf(name), "'{}' is already declared in this function", name.text);
+        } else if (symbols.contains(name.text)) {
+            error(rangeOf(name), "'{}' is already the name of something in this module", name.text);
+        } else if (types.find(name.text) != nullptr || isBuiltinFunction(name.text)) {
+            error(rangeOf(name), "'{}' is a built-in name", name.text);
+        }
+        body.locals.push_back(local);
+        return local;
+    }
+
+    // ------------------------------------------------------------ bodies
+
+    void checkBody(Function& function) {
+        if (function.declaration->body == nullptr) {
+            return;
+        }
+        currentStruct = function.owner;
+        body = {};
+        body.function = &function;
+        for (Local* parameter : function.parameters) {
+            if (parameter->name != "_") {
+                body.locals.push_back(parameter);
+            }
+        }
+        function.body = checkBlock(*function.declaration->body);
+        const SourceRange name = rangeOf(function.declaration->name);
+        if (body.isReachable && !function.result->isError()) {
+            if (function.result->is(TypeKind::Never)) {
+                error(name, "'{}' returns never, but its end can be reached", function.name);
+            } else if (!function.result->is(TypeKind::Void)) {
+                error(name, "'{}' must return {} on every path", function.name,
+                      withArticle(function.result));
+            }
+        }
+        currentStruct = nullptr;
+    }
+
+    Stmt* checkBlock(const Block& block) {
+        Stmt* stmt = makeStmt(StmtKind::Block, rangeOf(&block));
+        const size_t scope = body.locals.size();
+        std::vector<Stmt*> statements;
+        for (const Node* node : block.statements) {
+            if (!body.isReachable && !body.reportedUnreachable && node->kind != NodeKind::ErrorNode) {
+                error(rangeOf(node), "this code can never run");
+                body.reportedUnreachable = true;
+            }
+            if (Stmt* statement = checkStatement(node)) {
+                statements.push_back(statement);
+            }
+        }
+        body.locals.resize(scope);
+        stmt->statements = program.arena.copy(statements);
+        return stmt;
+    }
+
+    /// Returns null for a statement that is not usable because of an error.
+    Stmt* checkStatement(const Node* node) {
+        const SourceRange range = rangeOf(node);
+        switch (node->kind) {
+        case NodeKind::ErrorNode: return nullptr;
+        case NodeKind::Block: return checkBlock(*as<Block>(node));
+        case NodeKind::LocalStmt: return checkLocal(*as<LocalStmt>(node));
+        case NodeKind::AssignStmt: return checkAssign(*as<AssignStmt>(node));
+        case NodeKind::CallStmt: return checkCallStatement(*as<CallStmt>(node));
+        case NodeKind::JumpExpr: return checkJump(*as<JumpExpr>(node));
+        case NodeKind::IfStmt: return checkIf(*as<IfStmt>(node));
+        case NodeKind::WhileStmt: return checkWhile(*as<WhileStmt>(node));
+        case NodeKind::ForStmt: return checkFor(*as<ForStmt>(node));
+        case NodeKind::DeferStmt: {
+            const auto& defer = *as<DeferStmt>(node);
+            if (defer.onErrorOnly) {
+                unsupported(node, "'errdefer' is");
+                return nullptr;
+            }
+            Stmt* stmt = makeStmt(StmtKind::Defer, range);
+            const int outer = std::exchange(body.deferLoops, static_cast<int>(body.loops.size()));
+            const Facts before = body.present;
+            const size_t errorCount = diagnostics.all().size();
+            stmt->body = checkStatement(defer.body);
+            if (!body.isReachable) {
+                // A jump out of it was reported already.
+                if (diagnostics.all().size() == errorCount) {
+                    error(range, "a 'defer' must reach its end");
+                }
+                body.isReachable = true;
+            }
+            body.present = before;
+            body.deferLoops = outer;
+            return stmt->body != nullptr ? stmt : nullptr;
+        }
+        case NodeKind::UnsafeStmt: {
+            const Node* inner = as<UnsafeStmt>(node)->body;
+            if (inner->kind != NodeKind::Block) {
+                unsupported(node, "inline assembly is");
+                return nullptr;
+            }
+            const bool outer = std::exchange(body.inUnsafe, true);
+            Stmt* stmt = checkBlock(*as<Block>(inner));
+            body.inUnsafe = outer;
+            return stmt;
+        }
+        case NodeKind::SwitchExpr: unsupported(node, "'switch' is"); return nullptr;
+        case NodeKind::AsmStmt: unsupported(node, "inline assembly is"); return nullptr;
+        default: unsupported(node, "'comptime' is"); return nullptr;
+        }
+    }
+
+    Stmt* checkLocal(const LocalStmt& node) {
+        const Type* wanted = node.type != nullptr ? resolveValueType(node.type, "a variable is") : nullptr;
+        Expr* value = checkValue(node.value, wanted);
+        if (wanted != nullptr) {
+            value = coerce(value, wanted);
+        } else {
+            value = settle(value);
+            if (value->kind == ExprKind::Null) {
+                errorWithHint(value->range, "the type of 'null' is not known here",
+                              "write the type, as in '?int32 name = null;'");
+                value = errorExpr(value->range);
+            } else if (value->type->is(TypeKind::Void) || value->type->is(TypeKind::Never)) {
+                error(value->range, "this gives no value");
+                value = errorExpr(value->range);
+            }
+        }
+        // Declared after its value is checked, so it cannot refer to itself.
+        Stmt* stmt = makeStmt(StmtKind::Local, rangeOf(&node));
+        stmt->local = declareLocal(node.name, wanted != nullptr ? wanted : value->type, node.isMutable);
+        stmt->value = value;
+        if (node.name.text == "_") {
+            errorWithHint(rangeOf(node.name), "'_' cannot be declared", "write '_ = ...;' to discard a value");
+        }
+        return stmt;
+    }
+
+    Stmt* checkAssign(const AssignStmt& node) {
+        Stmt* stmt = makeStmt(StmtKind::Assign, rangeOf(&node));
+        const auto* name = as<NameExpr>(node.target);
+        if (name != nullptr && name->name.text == "_") {
+            if (node.isCompound) {
+                error(rangeOf(node.target), "'_' has no value");
+            }
+            stmt->kind = StmtKind::Expr;
+            stmt->value = settle(checkValue(node.value, nullptr));
+            if (stmt->value->type->is(TypeKind::Void) || stmt->value->type->is(TypeKind::Never) ||
+                stmt->value->kind == ExprKind::Null) {
+                error(stmt->value->range, "there is no value here to discard");
+            }
+            return stmt;
+        }
+        // The target keeps its declared type, even where it is known not to be
+        // null.
+        Expr* target = checkPlace(node.target);
+        if (!requireMutable(target, "assign to")) {
+            checkValue(node.value, target->type);
+            return nullptr;
+        }
+        stmt->target = target;
+        if (!node.isCompound) {
+            stmt->value = coerce(checkValue(node.value, target->type), target->type);
+            return stmt;
+        }
+        stmt->isCompound = true;
+        stmt->binary = node.op;
+        Expr* right = checkValue(node.value, target->type);
+        if (isShift(node.op)) {
+            right = settle(right);
+        }
+        // Checks the types as for `target op value`.
+        Expr* whole = binaryOperation(node.op, target, right, rangeOf(&node));
+        if (whole->type->isError()) {
+            return nullptr;
+        }
+        if (whole->type != target->type) {
+            error(rangeOf(&node), "the result is {}, which does not fit back into {}",
+                  withArticle(whole->type), withArticle(target->type));
+            return nullptr;
+        }
+        stmt->value = whole->b;
+        return stmt;
+    }
+
+    Stmt* checkCallStatement(const CallStmt& node) {
+        if (node.call->kind == NodeKind::CatchExpr) {
+            unsupported(node.call, "'catch' is");
+            return nullptr;
+        }
+        Expr* value = checkValue(node.call, nullptr);
+        const Type* type = value->type;
+        if (!type->isError() && !type->is(TypeKind::Void) && !type->is(TypeKind::Never)) {
+            errorWithHint(value->range, std::format("this call gives {} that is not used", withArticle(type)),
+                          "write '_ = ...;' to discard it");
+        }
+        Stmt* stmt = makeStmt(StmtKind::Expr, rangeOf(&node));
+        stmt->value = value;
+        return stmt;
+    }
+
+    Expr* checkCondition(const Node* node) {
+        Expr* value = checkValue(node, types.boolean);
+        if (!value->type->isError() && !value->type->is(TypeKind::Bool) && !value->type->is(TypeKind::Never)) {
+            std::string hint;
+            if (value->type->is(TypeKind::Optional)) {
+                hint = "write '!= null'";
+            } else if (value->type->is(TypeKind::Integer)) {
+                hint = "write '!= 0'";
+            }
+            errorWithHint(value->range,
+                          std::format("a condition is a bool, and this is {}",
+                                      value->isUntyped ? "a number" : withArticle(value->type)),
+                          hint);
+            return errorExpr(value->range);
+        }
+        return coerce(value, types.boolean);
+    }
+
+    Stmt* checkIf(const IfStmt& first) {
+        // A loop, so a long `else if` chain does not use up the stack.
+        struct Branch {
+            bool isReachable;
+            Facts present;
+        };
+        std::vector<Branch> branches;
+        Stmt* result = nullptr;
+        Stmt* previous = nullptr;
+        const Node* node = &first;
+        while (const auto* branch = as<IfStmt>(node)) {
+            Stmt* stmt = makeStmt(StmtKind::If, rangeOf(branch));
+            stmt->value = checkCondition(branch->condition);
+            const ConditionFacts facts = factsOf(stmt->value);
+            const Facts before = body.present;
+            const bool reachable = body.isReachable;
+            body.present = unite(before, facts.whenTrue);
+            stmt->body = checkBlock(*branch->thenBody);
+            branches.push_back({body.isReachable, body.present});
+            body.isReachable = reachable;
+            body.present = unite(before, facts.whenFalse);
+            (previous != nullptr ? previous->elseBody : result) = stmt;
+            previous = stmt;
+            node = branch->elseBody;
+        }
+        if (node != nullptr) {
+            previous->elseBody = checkBlock(*as<Block>(node));
+        }
+        for (const Branch& branch : branches) {
+            joinBranches(branch.isReachable, branch.present);
+        }
+        return result;
+    }
+
+    void checkLabel(const Name& label) {
+        for (const Loop& loop : body.loops) {
+            if (label && loop.label == label.text) {
+                error(rangeOf(label), "there is already a loop named '{}' around this one", label.text);
+            }
+        }
+    }
+
+    Stmt* checkWhile(const WhileStmt& node) {
+        checkLabel(node.label);
+        Stmt* stmt = makeStmt(StmtKind::While, rangeOf(&node));
+        stmt->value = checkCondition(node.condition);
+        const ConditionFacts facts = factsOf(stmt->value);
+        const Facts before = body.present;
+        const bool isEndless = stmt->value->kind == ExprKind::Integer && stmt->value->integer->getBoolValue();
+        const bool reachable = body.isReachable;
+        body.loops.push_back({stmt, node.label.text, false, {}});
+        body.present = unite(before, facts.whenTrue);
+        stmt->body = checkBlock(*node.body);
+        const Loop loop = std::move(body.loops.back());
+        body.loops.pop_back();
+        body.present = unite(before, facts.whenFalse);
+        body.isReachable = reachable && !isEndless;
+        if (loop.hasBreak) {
+            joinBranches(true, loop.atBreak);
+        }
+        return stmt;
+    }
+
+    Stmt* checkFor(const ForStmt& node) {
+        checkLabel(node.label);
+        Stmt* stmt = makeStmt(node.isRange ? StmtKind::ForRange : StmtKind::ForEach, rangeOf(&node));
+        const size_t scope = body.locals.size();
+        const Type* itemType = types.error;
+        if (node.isRange) {
+            itemType = checkRange(node, *stmt);
+        } else {
+            itemType = checkSequence(node, *stmt);
+        }
+        if (node.index) {
+            if (node.isRange) {
+                error(rangeOf(node.index), "a loop over a range has no separate index");
+            }
+            stmt->index = declareLocal(node.index, types.usize, false);
+        }
+        stmt->local = declareLocal(node.item.name, itemType, false);
+        const Facts before = body.present;
+        const bool reachable = body.isReachable;
+        body.loops.push_back({stmt, node.label.text, false, {}});
+        stmt->body = checkBlock(*node.body);
+        body.loops.pop_back();
+        // The body may not run at all, so it proves nothing.
+        body.present = before;
+        body.isReachable = reachable;
+        body.locals.resize(scope);
+        return stmt;
+    }
+
+    const Type* checkRange(const ForStmt& node, Stmt& stmt) {
+        stmt.isInclusive = node.isInclusive;
+        Expr* low = checkValue(node.sequence, nullptr);
+        Expr* high = checkValue(node.rangeEnd, nullptr);
+        if (node.item.kind != BindingKind::Value) {
+            error(rangeOf(node.item.name), "the numbers of a range have no address");
+        }
+        if (!unify(low, high)) {
+            return types.error;
+        }
+        const Type* type = low->type;
+        if (!type->isError() && !type->is(TypeKind::Integer) && !type->is(TypeKind::Character)) {
+            error(low->range, "a range counts integers or characters, not {}", quoted(type));
+            return types.error;
+        }
+        stmt.value = low;
+        stmt.end = high;
+        return type;
+    }
+
+    const Type* checkSequence(const ForStmt& node, Stmt& stmt) {
+        Expr* sequence = settle(checkValue(node.sequence, nullptr));
+        const Type* type = sequence->type;
+        bool isAddress = false;
+        bool isMutable = false;
+        if (type->is(TypeKind::Pointer) && type->element->is(TypeKind::Array)) {
+            isAddress = true;
+            isMutable = type->isMutable;
+            sequence = make(ExprKind::Dereference, type->element, sequence->range, sequence);
+            type = type->element;
+        } else if (type->is(TypeKind::Slice)) {
+            isAddress = true;
+            isMutable = type->isMutable;
+        }
+        if (type->isError()) {
+            return type;
+        }
+        if (!type->is(TypeKind::Array) && !type->is(TypeKind::Slice)) {
+            error(sequence->range, "a loop goes over a range, an array or a slice, not {}", quoted(type));
+            return types.error;
+        }
+        const Type* element = type->element;
+        if (type->is(TypeKind::Array)) {
+            sequence = make(ExprKind::ArraySlice, types.slice(element, isMutable), sequence->range, sequence);
+        }
+        stmt.value = sequence;
+        if (node.item.kind == BindingKind::Value) {
+            return element;
+        }
+        stmt.byPointer = true;
+        const bool wantsMutable = node.item.kind == BindingKind::MutablePointer;
+        if (!isAddress || (wantsMutable && !isMutable)) {
+            errorWithHint(rangeOf(node.item.name), "the elements cannot be reached through this pointer",
+                          wantsMutable ? "loop over '&var ...'" : "loop over '&...'");
+        }
+        return types.pointer(element, wantsMutable);
+    }
+
+    Stmt* checkJump(const JumpExpr& node) {
+        const SourceRange range = rangeOf(&node);
+        if (body.function == nullptr) {
+            error(range, "this is allowed only inside a function");
+            return nullptr;
+        }
+        Stmt* stmt = nullptr;
+        switch (node.jump) {
+        case JumpKind::Fail: unsupported(&node, "'fail' is"); break;
+        case JumpKind::Return: stmt = checkReturn(node); break;
+        case JumpKind::Break:
+        case JumpKind::Continue: stmt = checkLoopJump(node); break;
+        }
+        body.isReachable = false;
+        return stmt;
+    }
+
+    Stmt* checkReturn(const JumpExpr& node) {
+        const SourceRange range = rangeOf(&node);
+        Stmt* stmt = makeStmt(StmtKind::Return, range);
+        const Type* result = body.function->result;
+        if (body.deferLoops >= 0) {
+            error(range, "'return' is not allowed inside 'defer'");
+        }
+        if (result->is(TypeKind::Never)) {
+            error(range, "'{}' returns never, so it cannot return", body.function->name);
+        }
+        if (node.value == nullptr) {
+            if (!result->is(TypeKind::Void) && !result->is(TypeKind::Never) && !result->isError()) {
+                error(range, "'{}' must return {}", body.function->name, withArticle(result));
+            }
+            return stmt;
+        }
+        Expr* value = checkValue(node.value, result);
+        if (result->is(TypeKind::Void)) {
+            if (!value->type->is(TypeKind::Void) && !value->type->isError()) {
+                error(value->range, "'{}' returns nothing", body.function->name);
+            }
+            stmt->value = value;
+            return stmt;
+        }
+        stmt->value = result->is(TypeKind::Never) ? value : coerce(value, result);
+        return stmt;
+    }
+
+    Stmt* checkLoopJump(const JumpExpr& node) {
+        const SourceRange range = rangeOf(&node);
+        const bool isBreak = node.jump == JumpKind::Break;
+        const std::string_view word = isBreak ? "break" : "continue";
+        for (size_t i = body.loops.size(); i-- > 0;) {
+            Loop& loop = body.loops[i];
+            if (node.label && loop.label != node.label.text) {
+                continue;
+            }
+            if (static_cast<int>(i) < body.deferLoops) {
+                error(range, "'{}' cannot leave a 'defer'", word);
+                return nullptr;
+            }
+            if (isBreak) {
+                loop.atBreak = loop.hasBreak ? common(loop.atBreak, body.present) : body.present;
+                loop.hasBreak = true;
+            }
+            Stmt* stmt = makeStmt(isBreak ? StmtKind::Break : StmtKind::Continue, range);
+            stmt->loop = loop.stmt;
+            return stmt;
+        }
+        if (node.label) {
+            error(rangeOf(node.label), "there is no loop named '{}' around this", node.label.text);
+        } else {
+            error(range, "'{}' is allowed only inside a loop", word);
+        }
+        return nullptr;
+    }
+
+    // ------------------------------------------------------------ conversions
+
+    /// Gives a literal its type if nothing else decides it.
+    Expr* settle(Expr* value) {
+        if (!value->isUntyped) {
+            return value;
+        }
+        if (value->kind == ExprKind::Float) {
+            return coerce(value, types.float64);
+        }
+        if (value->type->is(TypeKind::Character)) {
+            return coerce(value, value->integer->getActiveBits() <= 7 ? types.char8 : types.char32);
+        }
+        const unsigned needed = value->integer->getSignificantBits();
+        if (needed > 64) {
+            errorWithHint(value->range, "this number is too large for int64",
+                          "write the type of the variable, such as uint64 or int128");
+            return errorExpr(value->range);
+        }
+        return coerce(value, needed <= 32 ? types.int32 : types.int64);
+    }
+
+    static APSInt widened(const APSInt& value) { return APSInt(value.extend(literalBits), false); }
+
+    /// `value` must have the width of a literal.
+    static bool fits(const APSInt& value, const Type* type) {
+        if (type->is(TypeKind::Character)) {
+            if (value.isNegative()) {
+                return false;
+            }
+            const uint64_t code = value.getActiveBits() > 32 ? UINT64_MAX : value.getZExtValue();
+            const bool isSurrogate = code >= 0xD800 && code <= 0xDFFF;
+            return type->bits == 8    ? code <= 0xFF
+                   : type->bits == 16 ? code <= 0xFFFF
+                                      : code <= 0x10FFFF && !isSurrogate;
+        }
+        return type->isSigned ? value.getSignificantBits() <= type->bits
+                              : value.isNonNegative() && value.getActiveBits() <= type->bits;
+    }
+
+    Expr* typedInteger(const APSInt& value, const Type* type, SourceRange range) {
+        const bool isUnsigned = !type->isSigned;
+        return integerExpr(APSInt(value.extOrTrunc(type->bits), isUnsigned), type, range);
+    }
+
+    /// The lexer has checked the form of the digits.
+    static APFloat parseReal(const std::string& digits, const llvm::fltSemantics& semantics) {
+        APFloat value(semantics);
+        llvm::Expected<APFloat::opStatus> status =
+            value.convertFromString(digits, APFloat::rmNearestTiesToEven);
+        if (!status) {
+            llvm::consumeError(status.takeError());
+        }
+        return value;
+    }
+
+    Expr* coerceLiteral(Expr* value, const Type* type) {
+        const SourceRange range = value->range;
+        if (value->kind == ExprKind::Float) {
+            if (!type->is(TypeKind::Float)) {
+                return nullptr;
+            }
+            APFloat real = *value->real;
+            if (!value->text.empty()) {
+                // Rounds once, from the digits as written.
+                std::string digits(value->text);
+                std::erase(digits, '_');
+                real = parseReal(digits, semanticsOf(type));
+                if (value->real->isNegative()) {
+                    real.changeSign();
+                }
+            } else {
+                bool lost = false;
+                real.convert(semanticsOf(type), APFloat::rmNearestTiesToEven, &lost);
+            }
+            if (!real.isFinite()) {
+                error(range, "this number is too large for {}", quoted(type));
+                return errorExpr(range);
+            }
+            return realExpr(real, type, range);
+        }
+        const bool isCharacter = value->type->is(TypeKind::Character);
+        if (isCharacter ? !type->is(TypeKind::Character) : !type->isNumber()) {
+            return nullptr;
+        }
+        const APSInt& number = *value->integer;
+        if (type->is(TypeKind::Float)) {
+            APFloat real(semanticsOf(type));
+            real.convertFromAPInt(number, true, APFloat::rmNearestTiesToEven);
+            APSInt back(literalBits, false);
+            bool exact = false;
+            real.convertToInteger(back, APFloat::rmTowardZero, &exact);
+            if (!exact || back != number) {
+                errorWithHint(range, std::format("{} cannot hold this number exactly", quoted(type)),
+                              "write it with a decimal point to accept rounding");
+                return errorExpr(range);
+            }
+            return realExpr(real, type, range);
+        }
+        // An escape such as '\xFF' may be any byte, but a real character beyond
+        // ASCII takes several of them.
+        const bool isEscape = value->text.starts_with("'\\x");
+        if (!fits(number, type) || (isCharacter && type->bits == 8 && !isEscape && number.getActiveBits() > 7)) {
+            llvm::SmallString<80> digits;
+            number.toString(digits, 10);
+            if (isCharacter) {
+                error(range, "this character does not fit in one {}", toString(type));
+            } else {
+                error(range, "{} does not fit in {}", std::string_view(digits), quoted(type));
+            }
+            return errorExpr(range);
+        }
+        return typedInteger(number, type, range);
+    }
+
+    static bool widens(const Type* from, const Type* to) {
+        if (from->is(TypeKind::Float) && to->is(TypeKind::Float)) {
+            return from->bits < to->bits;
+        }
+        if (!from->is(TypeKind::Integer) || !to->is(TypeKind::Integer)) {
+            return false;
+        }
+        // usize and isize count as between 32 and 64 bits wide, so that the same
+        // code is valid on every target.
+        const int least = to->isPointerSized ? 32 : to->bits;
+        const int most = from->isPointerSized ? 64 : from->bits;
+        if (from->isPointerSized && to->isPointerSized) {
+            return false;
+        }
+        if (from->isSigned == to->isSigned) {
+            return from->isPointerSized || to->isPointerSized ? most <= least : most < least;
+        }
+        return !from->isSigned && most < least;
+    }
+
+    /// Converts to a type where that needs no cast. Returns null if it does.
+    Expr* tryCoerce(Expr* value, const Type* type) {
+        const Type* from = value->type;
+        if (type->isError() || from->isError()) {
+            return errorExpr(value->range);
+        }
+        if (value->isUntyped) {
+            if (type->is(TypeKind::Optional)) {
+                Expr* inner = tryCoerce(value, type->element);
+                return inner == nullptr || inner->kind == ExprKind::Error
+                           ? inner
+                           : convert(inner, Conversion::Wrap, type);
+            }
+            return coerceLiteral(value, type);
+        }
+        if (from == type) {
+            return value;
+        }
+        if (value->kind == ExprKind::Null) {
+            return type->is(TypeKind::Optional) ? make(ExprKind::Null, type, value->range) : nullptr;
+        }
+        if (from->is(TypeKind::Never)) {
+            // Never gives a value, so any type will do.
+            return make(ExprKind::Never, type, value->range, value);
+        }
+        if (value->kind == ExprKind::Integer && from->is(TypeKind::Integer) && widens(from, type)) {
+            return typedInteger(widened(*value->integer), type, value->range);
+        }
+        if (widens(from, type)) {
+            return convert(value, Conversion::Widen, type);
+        }
+        const bool sameShape = (from->is(TypeKind::Pointer) && type->is(TypeKind::Pointer)) ||
+                               (from->is(TypeKind::Slice) && type->is(TypeKind::Slice));
+        if (sameShape && from->element == type->element && from->isMutable) {
+            return convert(value, Conversion::Relax, type);
+        }
+        // A string literal ends with a zero byte, so C can read it.
+        if (value->kind == ExprKind::String && type->is(TypeKind::Pointer) && !type->isMutable &&
+            type->element == types.char8) {
+            Expr* text = make(ExprKind::String, type, value->range);
+            text->text = value->text;
+            return text;
+        }
+        if (type->is(TypeKind::Optional)) {
+            if (Expr* inner = tryCoerce(value, type->element)) {
+                return inner->kind == ExprKind::Error ? inner : convert(inner, Conversion::Wrap, type);
+            }
+        }
+        return nullptr;
+    }
+
+    Expr* coerce(Expr* value, const Type* type) {
+        if (Expr* result = tryCoerce(value, type)) {
+            return result;
+        }
+        const Type* from = value->type;
+        std::string found = value->isUntyped                   ? describeLiteral(value)
+                            : value->kind == ExprKind::Null    ? "null"
+                            : from->is(TypeKind::Void)         ? "nothing"
+                                                               : withArticle(from);
+        std::string hint;
+        if (from->is(TypeKind::Optional) && from->element == type) {
+            hint = "it can be null; check it first, or use '\?\?'";
+        } else if (!value->isUntyped && castable(from, type)) {
+            hint = std::format("write 'cast<{}>(...)' to convert it with a check", toString(type));
+        } else if (from->is(TypeKind::Array) && type->is(TypeKind::Slice) && from->element == type->element) {
+            hint = type->isMutable ? "write '&var name[..]'" : "write 'name[..]'";
+        } else if (type->is(TypeKind::Pointer) && type->element == from) {
+            hint = type->isMutable ? "write '&var' before it" : "write '&' before it";
+        }
+        errorWithHint(value->range, std::format("expected {}, found {}", withArticle(type), found), hint);
+        return errorExpr(value->range);
+    }
+
+    static std::string describeLiteral(const Expr* value) {
+        return value->kind == ExprKind::Float                 ? "a number with a fraction"
+               : value->type->is(TypeKind::Character) ? "a character"
+                                                              : "a whole number";
+    }
+
+    static bool castable(const Type* from, const Type* to) {
+        const auto isPlain = [](const Type* type) {
+            return type->isNumber() || type->is(TypeKind::Character);
+        };
+        return isPlain(from) && isPlain(to) &&
+               !(from->is(TypeKind::Character) && to->is(TypeKind::Float)) &&
+               !(from->is(TypeKind::Float) && to->is(TypeKind::Character));
+    }
+
+    /// Brings two operands to one type, or reports that this is impossible.
+    bool unify(Expr*& left, Expr*& right) {
+        if (left->isUntyped && right->isUntyped) {
+            // An integer literal next to a float literal becomes a float.
+            if (left->kind != right->kind) {
+                (left->kind == ExprKind::Float ? right : left) = asReal(left->kind == ExprKind::Float ? right : left);
+            }
+            if (left->type != right->type) {
+                error(right->range, "a character and a number do not mix");
+                return false;
+            }
+            left = settle(left);
+            right = settle(right);
+            // `0..3000000000` needs the wider of the two.
+            if (left->type != right->type) {
+                if (Expr* wider = tryCoerce(right, left->type)) {
+                    right = wider;
+                } else {
+                    left = coerce(left, right->type);
+                }
+            }
+            return left->kind != ExprKind::Error && right->kind != ExprKind::Error;
+        }
+        if (left->isUntyped) {
+            left = coerce(left, right->type);
+        } else if (right->isUntyped) {
+            right = coerce(right, left->type);
+        } else if (Expr* wider = tryCoerce(right, left->type)) {
+            right = wider;
+        } else if (Expr* other = tryCoerce(left, right->type)) {
+            left = other;
+        } else {
+            std::string hint;
+            if (left->type->is(TypeKind::Integer) && right->type->is(TypeKind::Integer)) {
+                hint = "one is signed and the other is not, or neither holds every value of the other; "
+                       "use 'cast'";
+            } else if (castable(left->type, right->type)) {
+                hint = "use 'cast' on one of them";
+            }
+            errorWithHint({left->range.begin, right->range.end},
+                          std::format("{} and {} do not mix", quoted(left->type), quoted(right->type)), hint);
+            return false;
+        }
+        return left->kind != ExprKind::Error && right->kind != ExprKind::Error;
+    }
+
+    Expr* asReal(Expr* integer) {
+        APFloat real(APFloat::IEEEquad());
+        real.convertFromAPInt(*integer->integer, true, APFloat::rmNearestTiesToEven);
+        Expr* result = realExpr(real, types.float64, integer->range);
+        result->isUntyped = true;
+        return result;
+    }
+
+    // ------------------------------------------------------------ places
+
+    static bool isPlace(const Expr* expr) {
+        switch (expr->kind) {
+        case ExprKind::Local:
+        case ExprKind::Global:
+        case ExprKind::Dereference:
+        case ExprKind::SliceElement: return true;
+        case ExprKind::Field:
+        case ExprKind::Element: return isPlace(expr->a);
+        default: return false;
+        }
+    }
+
+    /// Why a place cannot be changed, or an empty string if it can.
+    static std::string whyImmutable(const Expr* place) {
+        switch (place->kind) {
+        case ExprKind::Local:
+            return place->local->isMutable ? "" : std::format("'{}' is immutable", place->local->name);
+        case ExprKind::Global:
+            return place->global->isMutable ? "" : std::format("'{}' is immutable", place->global->name);
+        case ExprKind::Dereference:
+            return place->a->type->isMutable ? "" : "this pointer is read-only";
+        case ExprKind::SliceElement: return place->a->type->isMutable ? "" : "this slice is read-only";
+        case ExprKind::Field:
+        case ExprKind::Element: return whyImmutable(place->a);
+        default: return "this is a temporary value";
+        }
+    }
+
+    bool requireMutable(const Expr* place, std::string_view action) {
+        if (place->type->isError()) {
+            return false;
+        }
+        const std::string reason = whyImmutable(place);
+        if (reason.empty()) {
+            return true;
+        }
+        const Expr* root = place;
+        while (root->kind == ExprKind::Field || root->kind == ExprKind::Element) {
+            root = root->a;
+        }
+        std::string hint;
+        if (root->kind == ExprKind::Local) {
+            const bool isParameter = body.function != nullptr &&
+                                     std::ranges::contains(body.function->parameters, root->local);
+            hint = isParameter ? "copy it to a 'var' first" : "declare it with 'var'";
+        } else if (root->kind == ExprKind::Global) {
+            hint = "declare it with 'var'";
+        } else if (root->kind == ExprKind::Dereference || root->kind == ExprKind::SliceElement) {
+            hint = std::format("it would need the type '{}'",
+                               toString(root->a->type->is(TypeKind::Pointer)
+                                            ? types.pointer(root->a->type->element, true)
+                                            : types.slice(root->a->type->element, true)));
+        }
+        errorWithHint(place->range, std::format("cannot {} this: {}", action, reason), hint);
+        return false;
+    }
+
+    /// Checks an expression whose address or declared type matters.
+    Expr* checkPlace(const Node* node) {
+        const auto* name = as<NameExpr>(node);
+        if (name != nullptr && findLocal(name->name.text) == nullptr) {
+            const auto found = symbols.find(name->name.text);
+            if (found != symbols.end() && found->second.global != nullptr) {
+                // A constant is a value elsewhere, but here its address counts.
+                Expr* value = globalValue(*found->second.global, rangeOf(node));
+                if (value->kind != ExprKind::Error && value->kind != ExprKind::Global) {
+                    value = make(ExprKind::Global, found->second.global->type, rangeOf(node));
+                    value->global = found->second.global;
+                }
+                return value;
+            }
+        }
+        Expr* value = checkValue(node, nullptr);
+        return value->kind == ExprKind::Convert && value->conversion == Conversion::Unwrap ? value->a : value;
+    }
+
+    // ------------------------------------------------------------ expressions
+
+    /// Checks an expression. `wanted` is the type the surrounding code would
+    /// like, or null. It only helps to give literals a type: the result may
+    /// have another type, and the caller must still call coerce.
+    Expr* checkValue(const Node* node, const Type* wanted) {
+        Expr* value = checkExpr(node, wanted);
+        if (value->type->is(TypeKind::Never) && body.isReachable) {
+            body.isReachable = false;
+        }
+        return value;
+    }
+
+    Expr* checkExpr(const Node* node, const Type* wanted) {
+        const SourceRange range = rangeOf(node);
+        // `?T` around a literal wants the same as T.
+        while (wanted != nullptr && wanted->is(TypeKind::Optional) && node->kind != NodeKind::NameExpr) {
+            wanted = wanted->element;
+        }
+        switch (node->kind) {
+        case NodeKind::ErrorNode: return errorExpr(range);
+        case NodeKind::LiteralExpr: return checkLiteral(*as<LiteralExpr>(node));
+        case NodeKind::NameExpr: return checkName(*as<NameExpr>(node));
+        case NodeKind::SelfExpr:
+            if (Local* self = findLocal("self")) {
+                Expr* value = make(ExprKind::Local, self->type, range);
+                value->local = self;
+                return value;
+            }
+            error(range, "there is no 'self' here");
+            return errorExpr(range);
+        case NodeKind::MemberExpr: return checkMember(*as<MemberExpr>(node));
+        case NodeKind::IndexExpr: return checkIndex(*as<IndexExpr>(node));
+        case NodeKind::SliceExpr: return checkSlice(*as<SliceExpr>(node), false);
+        case NodeKind::CallExpr: return checkCall(*as<CallExpr>(node));
+        case NodeKind::UnaryExpr: return checkUnary(*as<UnaryExpr>(node), wanted);
+        case NodeKind::BinaryExpr: return checkBinary(*as<BinaryExpr>(node), wanted);
+        case NodeKind::IfExpr: return checkIfExpr(*as<IfExpr>(node), wanted);
+        case NodeKind::ArrayLiteral: return checkArray(*as<ArrayLiteral>(node), wanted);
+        case NodeKind::ArrayFill: return checkFill(*as<ArrayFill>(node), wanted);
+        case NodeKind::StructLiteral: return checkStruct(*as<StructLiteral>(node));
+        case NodeKind::JumpExpr: {
+            Expr* expr = make(ExprKind::Jump, types.never, range);
+            expr->jump = checkJump(*as<JumpExpr>(node));
+            return expr->jump != nullptr ? expr : errorExpr(range);
+        }
+        case NodeKind::VariantExpr: unsupported(node, "enums are"); break;
+        case NodeKind::CatchExpr: unsupported(node, "'catch' is"); break;
+        case NodeKind::SwitchExpr: unsupported(node, "'switch' is"); break;
+        case NodeKind::InlineFunction: unsupported(node, "inline functions are"); break;
+        default: unsupported(node, "this is"); break;
+        }
+        return errorExpr(range);
+    }
+
+    Expr* checkLiteral(const LiteralExpr& node) {
+        const SourceRange range = rangeOf(&node);
+        const std::string_view text = tree.file->text(range);
+        switch (node.literal) {
+        case TokenKind::True: return booleanExpr(true, range);
+        case TokenKind::False: return booleanExpr(false, range);
+        case TokenKind::Null: return make(ExprKind::Null, types.optional(types.voidType), range);
+        case TokenKind::Integer: {
+            std::string digits(text);
+            std::erase(digits, '_');
+            uint8_t base = 10;
+            if (digits.size() > 1 && digits[0] == '0') {
+                base = digits[1] == 'x' ? 16 : digits[1] == 'b' ? 2 : digits[1] == 'o' ? 8 : 10;
+                digits.erase(0, base == 10 ? 0 : 2);
+            }
+            APInt value;
+            if (digits.empty() || llvm::StringRef(digits).getAsInteger(base, value) ||
+                value.getActiveBits() > 128) {
+                error(range, "no integer type can hold this number");
+                return errorExpr(range);
+            }
+            Expr* expr = integerExpr(APSInt(value.zextOrTrunc(literalBits), false), types.int32, range);
+            expr->isUntyped = true;
+            return expr;
+        }
+        case TokenKind::Float: {
+            std::string digits(text);
+            std::erase(digits, '_');
+            const APFloat value = parseReal(digits, APFloat::IEEEquad());
+            Expr* expr = realExpr(value, types.float64, range);
+            expr->text = text;
+            expr->isUntyped = true;
+            return expr;
+        }
+        case TokenKind::Character: {
+            const std::string bytes = unescape(text.substr(1, text.size() - 2));
+            uint32_t code = static_cast<unsigned char>(bytes[0]);
+            if (!text.starts_with("'\\x") && code >= 0x80) {
+                const int extra = code >= 0xF0 ? 3 : code >= 0xE0 ? 2 : 1;
+                code &= 0x3Fu >> extra;
+                for (int i = 1; i <= extra; ++i) {
+                    code = code << 6 | (static_cast<unsigned char>(bytes[static_cast<size_t>(i)]) & 0x3Fu);
+                }
+            }
+            Expr* expr = integerExpr(APSInt(APInt(literalBits, code), false), types.char32, range);
+            expr->text = text;
+            expr->isUntyped = true;
+            return expr;
+        }
+        default: {
+            Expr* expr = make(ExprKind::String, types.string, range);
+            const bool isRaw = node.literal == TokenKind::RawString;
+            expr->text = program.texts.emplace_back(isRaw ? std::string(text.substr(3, text.size() - 6))
+                                                          : unescape(text.substr(1, text.size() - 2)));
+            return expr;
+        }
+        }
+    }
+
+    /// Replaces the escapes of a literal. The lexer has checked that they are valid.
+    static std::string unescape(std::string_view text) {
+        std::string out;
+        for (size_t i = 0; i < text.size(); ++i) {
+            if (text[i] != '\\') {
+                out += text[i];
+                continue;
+            }
+            const char kind = text[++i];
+            switch (kind) {
+            case 'n': out += '\n'; break;
+            case 'r': out += '\r'; break;
+            case 't': out += '\t'; break;
+            case '0': out += '\0'; break;
+            case 'x':
+                out += static_cast<char>(std::stoi(std::string(text.substr(i + 1, 2)), nullptr, 16));
+                i += 2;
+                break;
+            case 'u': {
+                const size_t end = text.find('}', i);
+                appendUtf8(out, static_cast<uint32_t>(
+                                    std::stoul(std::string(text.substr(i + 2, end - i - 2)), nullptr, 16)));
+                i = end;
+                break;
+            }
+            default: out += kind; break;
+            }
+        }
+        return out;
+    }
+    static void appendUtf8(std::string& out, uint32_t code) {
+        if (code < 0x80) {
+            out += static_cast<char>(code);
+        } else if (code < 0x800) {
+            out += static_cast<char>(0xC0 | code >> 6);
+            out += static_cast<char>(0x80 | (code & 0x3F));
+        } else if (code < 0x10000) {
+            out += static_cast<char>(0xE0 | code >> 12);
+            out += static_cast<char>(0x80 | (code >> 6 & 0x3F));
+            out += static_cast<char>(0x80 | (code & 0x3F));
+        } else {
+            out += static_cast<char>(0xF0 | code >> 18);
+            out += static_cast<char>(0x80 | (code >> 12 & 0x3F));
+            out += static_cast<char>(0x80 | (code >> 6 & 0x3F));
+            out += static_cast<char>(0x80 | (code & 0x3F));
+        }
+    }
+
+    Expr* checkName(const NameExpr& node) {
+        const SourceRange range = rangeOf(&node);
+        const std::string_view name = node.name.text;
+        if (name.empty()) {
+            return errorExpr(range);
+        }
+        if (name == "_") {
+            error(range, "'_' has no value");
+            return errorExpr(range);
+        }
+        if (Local* local = findLocal(name)) {
+            Expr* value = make(ExprKind::Local, local->type, range);
+            value->local = local;
+            if (std::ranges::contains(body.present, local)) {
+                return convert(value, Conversion::Unwrap, local->type->element);
+            }
+            return value;
+        }
+        if (isBuiltinFunction(name)) {
+            error(range, "'{}' is built in and can only be called", name);
+            return errorExpr(range);
+        }
+        const auto found = symbols.find(name);
+        if (found == symbols.end()) {
+            error(range, "there is no '{}' here", name);
+            return errorExpr(range);
+        }
+        if (!node.arguments.empty()) {
+            unsupported(&node, "generic functions are");
+            return errorExpr(range);
+        }
+        const Symbol& symbol = found->second;
+        if (symbol.function != nullptr) {
+            return functionValue(*symbol.function, range, calledNode == &node);
+        }
+        if (symbol.global != nullptr) {
+            return globalValue(*symbol.global, range);
+        }
+        error(range, "'{}' is a type, and a value is needed here", name);
+        return errorExpr(range);
+    }
+
+    Expr* functionValue(Function& function, SourceRange range, bool isCalled) {
+        resolveSignature(function);
+        if (function.type == nullptr) {
+            error(range, "the parameters of '{}' depend on '{}' itself", function.name, function.name);
+            return errorExpr(range);
+        }
+        if (function.type->isError()) {
+            return errorExpr(range);
+        }
+        if (!isCalled && function.isVariadic) {
+            error(range, "a function with '...' can only be called");
+            return errorExpr(range);
+        }
+        if (!isCalled && function.isUnsafe && !body.inUnsafe) {
+            errorWithHint(range, std::format("'{}' is unsafe, and its type does not show that", function.name),
+                          "write 'unsafe' before it");
+        }
+        Expr* value = make(ExprKind::Function, function.type, range);
+        value->function = &function;
+        return value;
+    }
+
+    Expr* globalValue(Global& global, SourceRange range) {
+        resolveGlobal(global);
+        if (!globalsDone[&global]) {
+            error(range, "the value of '{}' depends on itself", global.name);
+            return errorExpr(range);
+        }
+        if (global.type->isError() || global.value->kind == ExprKind::Error) {
+            return errorExpr(range);
+        }
+        // An immutable number is as good as a literal, for example as a length.
+        const Expr* value = global.value;
+        if (!global.isMutable && (value->kind == ExprKind::Integer || value->kind == ExprKind::Float)) {
+            Expr* copy = program.arena.create<Expr>(*value);
+            copy->range = range;
+            return copy;
+        }
+        if (body.function == nullptr && !global.isMutable && isConstant(value)) {
+            Expr* copy = program.arena.create<Expr>(*value);
+            copy->range = range;
+            return copy;
+        }
+        Expr* expr = make(ExprKind::Global, global.type, range);
+        expr->global = &global;
+        return expr;
+    }
+
+    /// Follows a pointer to a struct, array or slice, so that x.y works on it.
+    Expr* followPointer(Expr* value) {
+        if (value->type->is(TypeKind::Pointer)) {
+            const Type* target = value->type->element;
+            if (target->is(TypeKind::Struct) || target->is(TypeKind::Array) || target->is(TypeKind::Slice)) {
+                return make(ExprKind::Dereference, target, value->range, value);
+            }
+        }
+        return value;
+    }
+
+    Expr* checkMember(const MemberExpr& node) {
+        const SourceRange range = rangeOf(&node);
+        const std::string_view name = node.name.text;
+        if (name.empty()) {
+            checkValue(node.base, nullptr);
+            return errorExpr(range);
+        }
+        if (const Type* type = asTypeName(node.base)) {
+            if (type->isError()) {
+                return errorExpr(range);
+            }
+            if (type->is(TypeKind::Struct)) {
+                resolveStruct(*type->structure);
+                const auto found = type->structure->methods.find(name);
+                if (found != type->structure->methods.end()) {
+                    return functionValue(*found->second, range, calledNode == &node);
+                }
+            }
+            error(rangeOf(node.name), "{} has no function '{}'", quoted(type), name);
+            return errorExpr(range);
+        }
+        Expr* base = followPointer(settle(checkValue(node.base, nullptr)));
+        const Type* type = base->type;
+        if (type->isError()) {
+            return errorExpr(range);
+        }
+        if (type->is(TypeKind::Array) && name == "length") {
+            return typedInteger(APSInt(APInt(64, type->length), true), types.usize, range);
+        }
+        if (type->is(TypeKind::Slice) && name == "length") {
+            return make(ExprKind::Length, types.usize, range, base);
+        }
+        if (type->is(TypeKind::Slice) && name == "pointer") {
+            return make(ExprKind::Data, types.pointer(type->element, type->isMutable), range, base);
+        }
+        if (type->is(TypeKind::Struct)) {
+            resolveStruct(*type->structure);
+            const List<Field> fields = type->structure->fields;
+            for (size_t i = 0; i < fields.size(); ++i) {
+                if (fields[i].name == name) {
+                    if (fields[i].type->isError()) {
+                        return errorExpr(range);
+                    }
+                    Expr* field = make(ExprKind::Field, fields[i].type, range, base);
+                    field->index = i;
+                    return field;
+                }
+            }
+            if (type->structure->methods.contains(name)) {
+                error(rangeOf(node.name), "'{}' is a method and must be called", name);
+                return errorExpr(range);
+            }
+        }
+        std::string hint;
+        if (type->is(TypeKind::Optional)) {
+            hint = "it can be null; check it first, or use '\?\?'";
+        }
+        errorWithHint(rangeOf(node.name), std::format("{} has no '{}'", withArticle(type), name), hint);
+        return errorExpr(range);
+    }
+
+    /// The type that a name stands for, or null if it stands for a value.
+    const Type* asTypeName(const Node* node) {
+        const auto* name = as<NameExpr>(node);
+        if (name == nullptr || !name->arguments.empty() || findLocal(name->name.text) != nullptr) {
+            return nullptr;
+        }
+        if (name->name.text == "Self" && currentStruct != nullptr) {
+            return currentStruct->type;
+        }
+        if (const Type* builtin = types.find(name->name.text)) {
+            return builtin;
+        }
+        const auto found = symbols.find(name->name.text);
+        if (found == symbols.end() || (found->second.type == nullptr && found->second.alias == nullptr)) {
+            return nullptr;
+        }
+        NamedType* named = program.arena.create<NamedType>();
+        named->firstToken = node->firstToken;
+        named->endToken = node->endToken;
+        named->path = program.arena.copy(std::vector<Name>{name->name});
+        return resolveNamed(*named);
+    }
+
+    Expr* checkIndex(const IndexExpr& node) {
+        const SourceRange range = rangeOf(&node);
+        Expr* base = followPointer(settle(checkValue(node.base, nullptr)));
+        Expr* index = checkIndexValue(node.index);
+        const Type* type = base->type;
+        if (type->isError() || index->kind == ExprKind::Error) {
+            return errorExpr(range);
+        }
+        if (type->is(TypeKind::Array)) {
+            if (index->kind == ExprKind::Integer &&
+                (index->integer->isNegative() || index->integer->getActiveBits() > 64 ||
+                 index->integer->getZExtValue() >= type->length)) {
+                error(index->range, "this index is outside the array, which has {} elements", type->length);
+                return errorExpr(range);
+            }
+            return make(ExprKind::Element, type->element, range, base, index);
+        }
+        if (type->is(TypeKind::Slice)) {
+            return make(ExprKind::SliceElement, type->element, range, base, index);
+        }
+        error(base->range, "{} has no elements", withArticle(type));
+        return errorExpr(range);
+    }
+
+    Expr* checkIndexValue(const Node* node) {
+        Expr* index = checkValue(node, types.usize);
+        if (index->isUntyped && index->kind == ExprKind::Integer && !index->type->is(TypeKind::Character)) {
+            return coerce(index, types.usize);
+        }
+        index = settle(index);
+        if (!index->type->is(TypeKind::Integer) && !index->type->isError()) {
+            error(index->range, "an index is an integer, not {}", quoted(index->type));
+            return errorExpr(index->range);
+        }
+        return index;
+    }
+
+    Expr* checkSlice(const SliceExpr& node, bool isMutable) {
+        const SourceRange range = rangeOf(&node);
+        Expr* base = followPointer(settle(checkValue(node.base, nullptr)));
+        Expr* low = node.low != nullptr ? checkIndexValue(node.low) : nullptr;
+        Expr* high = node.high != nullptr ? checkIndexValue(node.high) : nullptr;
+        const Type* type = base->type;
+        if (type->isError() || (low != nullptr && low->kind == ExprKind::Error) ||
+            (high != nullptr && high->kind == ExprKind::Error)) {
+            return errorExpr(range);
+        }
+        if (type->is(TypeKind::Array)) {
+            if (!isPlace(base)) {
+                errorWithHint(base->range, "this array is a temporary value and has no address",
+                              "store it in a variable first");
+                return errorExpr(range);
+            }
+            if (isMutable && !requireMutable(base, "change")) {
+                return errorExpr(range);
+            }
+            for (const Expr* bound : {low, high}) {
+                if (bound != nullptr && bound->kind == ExprKind::Integer &&
+                    (bound->integer->isNegative() || bound->integer->getActiveBits() > 64 ||
+                     bound->integer->getZExtValue() > type->length)) {
+                    error(bound->range, "this is outside the array, which has {} elements", type->length);
+                    return errorExpr(range);
+                }
+            }
+            base = make(ExprKind::ArraySlice, types.slice(type->element, isMutable), base->range, base);
+        } else if (type->is(TypeKind::Slice)) {
+            if (isMutable && !type->isMutable) {
+                errorWithHint(base->range, "this slice is read-only",
+                              std::format("it would need the type '{}'",
+                                          toString(types.slice(type->element, true))));
+                return errorExpr(range);
+            }
+        } else {
+            error(base->range, "{} has no elements", withArticle(type));
+            return errorExpr(range);
+        }
+        Expr* slice = make(ExprKind::SliceOf, types.slice(type->element, isMutable), range, base, low);
+        slice->c = high;
+        return slice;
+    }
+
+    // ------------------------------------------------------------ calls
+
+    static bool isBuiltinFunction(std::string_view name) {
+        constexpr std::string_view names[] = {
+            "cast", "truncate", "bitCast", "sizeOf", "alignOf", "typeInfo", "typeName", "embed",
+            "compileError", "uninitialized", "offset", "sliceFrom", "volatileRead", "volatileWrite",
+        };
+        return std::ranges::contains(names, name);
+    }
+
+    Expr* checkCall(const CallExpr& node) {
+        const SourceRange range = rangeOf(&node);
+        if (const auto* name = as<NameExpr>(node.callee);
+            name != nullptr && isBuiltinFunction(name->name.text) && findLocal(name->name.text) == nullptr) {
+            return checkBuiltinCall(node, *name);
+        }
+        Expr* self = nullptr;
+        Expr* callee = nullptr;
+        if (const auto* member = as<MemberExpr>(node.callee);
+            member != nullptr && asTypeName(member->base) == nullptr) {
+            Expr* base = settle(checkValue(member->base, nullptr));
+            const Type* owner = base->type->is(TypeKind::Pointer) ? base->type->element : base->type;
+            if (owner->is(TypeKind::Struct)) {
+                resolveStruct(*owner->structure);
+                const auto found = owner->structure->methods.find(member->name.text);
+                if (found != owner->structure->methods.end()) {
+                    Function& method = *found->second;
+                    resolveSignature(method);
+                    if (!member->arguments.empty()) {
+                        unsupported(member, "generic functions are");
+                        return errorExpr(range);
+                    }
+                    self = selfArgument(method, base, member->name);
+                    if (self == nullptr) {
+                        return errorExpr(range);
+                    }
+                    callee = functionValue(method, rangeOf(member->name), true);
+                }
+            }
+        }
+        if (callee == nullptr) {
+            const Node* const outer = std::exchange(calledNode, node.callee);
+            callee = settle(checkValue(node.callee, nullptr));
+            calledNode = outer;
+        }
+        if (callee->type->isError()) {
+            for (const Node* argument : node.arguments) {
+                checkValue(argument, nullptr);
+            }
+            return errorExpr(range);
+        }
+        if (!callee->type->is(TypeKind::Function)) {
+            error(callee->range, "{} cannot be called", withArticle(callee->type));
+            return errorExpr(range);
+        }
+        Function* function = callee->kind == ExprKind::Function ? callee->function : nullptr;
+        if (function != nullptr && function->isUnsafe && !body.inUnsafe) {
+            errorWithHint(range, std::format("calling '{}' is unsafe", function->name),
+                          function->isExtern
+                              ? "the compiler cannot check what C does with a pointer; write 'unsafe' before the call"
+                              : "write 'unsafe' before the call");
+        }
+        std::vector<Expr*> arguments;
+        if (!checkArguments(node, callee->type, function, self, arguments)) {
+            return errorExpr(range);
+        }
+        Expr* call = make(ExprKind::Call, callee->type->element, range, callee);
+        call->items = program.arena.copy(arguments);
+        return call;
+    }
+
+    /// The first argument of a method call, or null after an error.
+    Expr* selfArgument(const Function& method, Expr* base, const Name& name) {
+        const auto parameters = method.declaration->parameters;
+        if (parameters.empty() || parameters[0].kind == Parameter::Kind::Normal ||
+            parameters[0].kind == Parameter::Kind::Variadic) {
+            errorWithHint(rangeOf(name), std::format("'{}' has no 'self'", method.name),
+                          std::format("call it as '{}.{}(...)'", method.owner->name, method.name));
+            return nullptr;
+        }
+        const bool isPointer = base->type->is(TypeKind::Pointer);
+        if (parameters[0].kind == Parameter::Kind::Self) {
+            return isPointer ? make(ExprKind::Dereference, method.owner->type, base->range, base) : base;
+        }
+        const bool wantsMutable = parameters[0].kind == Parameter::Kind::SelfMutablePointer;
+        const Type* type = types.pointer(method.owner->type, wantsMutable);
+        if (isPointer) {
+            if (wantsMutable && !base->type->isMutable) {
+                error(base->range, "'{}' changes the value, and this pointer is read-only", method.name);
+                return nullptr;
+            }
+            return coerce(base, type);
+        }
+        if (wantsMutable && !requireMutable(base, std::format("call '{}' on", method.name))) {
+            return nullptr;
+        }
+        return make(ExprKind::Address, type, base->range, base);
+    }
+
+    bool checkArguments(const CallExpr& node, const Type* type, const Function* function, Expr* self,
+                        std::vector<Expr*>& arguments) {
+        bool good = true;
+        if (self != nullptr) {
+            arguments.push_back(self);
+        }
+        const size_t wanted = type->parameters.size();
+        for (const Node* argument : node.arguments) {
+            const size_t index = arguments.size();
+            Expr* value = checkValue(argument, index < wanted ? type->parameters[index] : nullptr);
+            if (index < wanted) {
+                value = coerce(value, type->parameters[index]);
+            } else if (function != nullptr && function->isVariadic) {
+                value = variadicArgument(value);
+            } else if (index == wanted) {
+                const size_t hidden = self != nullptr ? 1 : 0;
+                error(rangeOf(argument), "too many arguments: this takes {}, and {} are given",
+                      wanted - hidden, node.arguments.size());
+                good = false;
+            }
+            good &= value->kind != ExprKind::Error;
+            arguments.push_back(value);
+        }
+        for (size_t i = arguments.size(); i < wanted; ++i) {
+            Expr* defaultValue = function != nullptr ? function->defaults[i] : nullptr;
+            if (defaultValue == nullptr) {
+                const std::string which = function != nullptr
+                                              ? std::format("'{}'", function->parameters[i]->name)
+                                              : std::format("number {}", i + 1);
+                error(rangeOf(&node), "the argument {} is missing", which);
+                return false;
+            }
+            good &= defaultValue->kind != ExprKind::Error;
+            arguments.push_back(defaultValue);
+        }
+        return good;
+    }
+
+    /// Converts as C does for the arguments behind `...`.
+    Expr* variadicArgument(Expr* value) {
+        if (value->kind == ExprKind::String) {
+            return coerce(value, types.pointer(types.char8, false));
+        }
+        value = settle(value);
+        const Type* type = value->type;
+        if (type->isError()) {
+            return value;
+        }
+        if (type->is(TypeKind::Float) && type->bits < 64) {
+            return coerce(value, types.float64);
+        }
+        if (type->is(TypeKind::Integer) && type->bits < 32) {
+            return coerce(value, types.int32);
+        }
+        if ((type->is(TypeKind::Character) || type->is(TypeKind::Bool)) && type->bits < 32) {
+            return convert(value, Conversion::Cast, types.int32);
+        }
+        if (type->isNullable() || type->is(TypeKind::Pointer) || type->is(TypeKind::Character) ||
+            (type->isNumber() && type->bits <= 64)) {
+            return value;
+        }
+        errorWithHint(value->range, std::format("{} cannot be passed to C here", withArticle(type)),
+                      type->is(TypeKind::Slice) ? "pass its '.pointer' and '.length'" : "");
+        return errorExpr(value->range);
+    }
+
+    Expr* checkBuiltinCall(const CallExpr& node, const NameExpr& callee) {
+        const SourceRange range = rangeOf(&node);
+        const std::string_view name = callee.name.text;
+        const bool isSize = name == "sizeOf" || name == "alignOf";
+        const bool isCast = name == "cast" || name == "truncate";
+        if (name == "offset" || name == "sliceFrom") {
+            return checkPointerCall(node, name);
+        }
+        if (!isSize && !isCast && name != "bitCast") {
+            error(rangeOf(&callee), "'{}' is not supported by the compiler yet", name);
+            return errorExpr(range);
+        }
+        if (callee.arguments.size() != 1) {
+            error(rangeOf(&callee), "write the type, as in '{}<int32>{}'", name, isSize ? "()" : "(x)");
+            return errorExpr(range);
+        }
+        if (node.arguments.size() != (isSize ? 0u : 1u)) {
+            error(range, "'{}' takes {}", name, isSize ? "no arguments" : "one argument");
+            return errorExpr(range);
+        }
+        const Type* type = resolveValueType(callee.arguments[0], isSize ? "a size belongs to" : "a cast gives");
+        if (isSize) {
+            if (type->isError()) {
+                return errorExpr(range);
+            }
+            sawUnfinished = false;
+            const Layout layout = layoutOf(type);
+            if (sawUnfinished) {
+                error(range, "the size of {} depends on itself", quoted(type));
+                return errorExpr(range);
+            }
+            const uint64_t result = name == "sizeOf" ? layout.size : layout.alignment;
+            return typedInteger(APSInt(APInt(64, result), true), types.usize, range);
+        }
+        Expr* value = checkValue(node.arguments[0], type);
+        if (name == "cast" && value->isUntyped) {
+            // A literal already has the right type, unless a character becomes
+            // a number or the other way round.
+            if (Expr* direct = tryCoerce(value, type)) {
+                return direct;
+            }
+        }
+        value = settle(value);
+        const Type* from = value->type;
+        if (type->isError() || from->isError()) {
+            return errorExpr(range);
+        }
+        if (name == "bitCast") {
+            requireUnsafe(range, name);
+            const auto isScalar = [](const Type* t) {
+                return t->isNumber() || t->is(TypeKind::Character) || t->is(TypeKind::Pointer) ||
+                       t->isNullable();
+            };
+            if (!isScalar(from) || !isScalar(type)) {
+                error(range, "'bitCast' from {} to {} is not supported by the compiler yet", quoted(from),
+                      quoted(type));
+                return errorExpr(range);
+            }
+            if (layoutOf(from).size != layoutOf(type).size) {
+                error(range, "{} and {} have different sizes", quoted(from), quoted(type));
+                return errorExpr(range);
+            }
+            return place(convert(value, Conversion::Reinterpret, type), range);
+        }
+        if (name == "truncate") {
+            if (!from->is(TypeKind::Integer) || !type->is(TypeKind::Integer) || type->bits > from->bits) {
+                error(range, "'truncate' makes an integer shorter, and cannot turn {} into {}", quoted(from),
+                      quoted(type));
+                return errorExpr(range);
+            }
+            return place(convert(value, Conversion::Truncate, type), range);
+        }
+        if (!castable(from, type)) {
+            error(range, "there is no conversion from {} to {}", quoted(from), quoted(type));
+            return errorExpr(range);
+        }
+        if (value->kind == ExprKind::Integer && !type->is(TypeKind::Float)) {
+            const APSInt number = widened(*value->integer);
+            if (!fits(number, type)) {
+                error(range, "this value does not fit in {}", quoted(type));
+                return errorExpr(range);
+            }
+            return typedInteger(number, type, range);
+        }
+        return place(convert(value, Conversion::Cast, type), range);
+    }
+
+    void requireUnsafe(SourceRange range, std::string_view name) {
+        if (!body.inUnsafe) {
+            errorWithHint(range, std::format("'{}' is unsafe", name), "write 'unsafe' before the call");
+        }
+    }
+
+    /// `offset(pointer, count)` and `sliceFrom(pointer, length)`
+    Expr* checkPointerCall(const CallExpr& node, std::string_view name) {
+        const SourceRange range = rangeOf(&node);
+        const bool isOffset = name == "offset";
+        if (node.arguments.size() != 2) {
+            error(range, "'{}' takes a pointer and a {}", name, isOffset ? "distance" : "length");
+            return errorExpr(range);
+        }
+        requireUnsafe(range, name);
+        Expr* pointer = settle(checkValue(node.arguments[0], nullptr));
+        const Type* wanted = isOffset ? types.isize : types.usize;
+        Expr* count = checkValue(node.arguments[1], wanted);
+        // The length of a slice is a natural distance too.
+        if (!isOffset || count->type != types.usize) {
+            count = coerce(count, wanted);
+        }
+        const Type* type = pointer->type;
+        if (type->isError() || count->kind == ExprKind::Error) {
+            return errorExpr(range);
+        }
+        if (!type->is(TypeKind::Pointer) || type->element->is(TypeKind::Void)) {
+            error(pointer->range, "'{}' needs a pointer to a value, not {}", name, quoted(type));
+            return errorExpr(range);
+        }
+        return isOffset ? make(ExprKind::Offset, type, range, pointer, count)
+                        : make(ExprKind::MakeSlice, types.slice(type->element, type->isMutable), range,
+                               pointer, count);
+    }
+
+    static Expr* place(Expr* expr, SourceRange range) {
+        expr->range = range;
+        return expr;
+    }
+
+    struct Layout {
+        uint64_t size;
+        uint64_t alignment;
+    };
+    static constexpr uint64_t hugeSize = uint64_t{1} << 60;
+    /// Set when a layout was asked for before all fields were known.
+    bool sawUnfinished = false;
+    /// Size and alignment on 64-bit targets. The code generator checks that LLVM
+    /// agrees.
+    Layout layoutOf(const Type* type) {
+        const auto padded = [](uint64_t size, uint64_t alignment) {
+            return (size + alignment - 1) / alignment * alignment;
+        };
+        switch (type->kind) {
+        case TypeKind::Bool: return {1, 1};
+        case TypeKind::Integer:
+        case TypeKind::Float:
+        case TypeKind::Character: return {type->bits / 8u, type->bits / 8u};
+        case TypeKind::Slice: return {16, 8};
+        case TypeKind::Array: {
+            const Layout element = layoutOf(type->element);
+            // Sizes stop growing here, so they cannot overflow.
+            const bool isHuge = element.size != 0 && type->length > hugeSize / element.size;
+            return {isHuge ? hugeSize : element.size * type->length, element.alignment};
+        }
+        case TypeKind::Optional: {
+            if (type->isNullable()) {
+                return {8, 8};
+            }
+            const Layout value = layoutOf(type->element);
+            return {std::min(padded(value.size + 1, value.alignment), hugeSize), value.alignment};
+        }
+        case TypeKind::Struct: {
+            resolveStruct(*type->structure);
+            sawUnfinished |= type->structure->state != StructInfo::State::Done;
+            Layout result{0, 1};
+            for (const Field& field : type->structure->fields) {
+                const Layout layout = layoutOf(field.type);
+                result.size = std::min(padded(result.size, layout.alignment) + layout.size, hugeSize);
+                result.alignment = std::max(result.alignment, layout.alignment);
+            }
+            result.size = padded(result.size, result.alignment);
+            return result;
+        }
+        default: return {8, 8};
+        }
+    }
+
+    // ------------------------------------------------------------ operators
+
+    static bool isShift(BinaryOperator op) {
+        return op == BinaryOperator::ShiftLeft || op == BinaryOperator::ShiftRight;
+    }
+    static bool isComparison(BinaryOperator op) {
+        return op >= BinaryOperator::Equal && op <= BinaryOperator::GreaterEqual;
+    }
+    static bool isBitwise(BinaryOperator op) {
+        return op == BinaryOperator::BitAnd || op == BinaryOperator::BitOr || op == BinaryOperator::BitXor;
+    }
+    static bool isWrapping(BinaryOperator op) {
+        return op == BinaryOperator::WrapAdd || op == BinaryOperator::WrapSubtract ||
+               op == BinaryOperator::WrapMultiply;
+    }
+
+    Expr* checkUnary(const UnaryExpr& node, const Type* wanted) {
+        const SourceRange range = rangeOf(&node);
+        switch (node.op) {
+        case UnaryOperator::Try: unsupported(&node, "'try' is"); return errorExpr(range);
+        case UnaryOperator::Comptime: unsupported(&node, "'comptime' is"); return errorExpr(range);
+        case UnaryOperator::Unsafe: {
+            const bool outer = std::exchange(body.inUnsafe, true);
+            Expr* value = checkValue(node.operand, wanted);
+            body.inUnsafe = outer;
+            return value;
+        }
+        case UnaryOperator::Address: return checkAddress(node, false);
+        case UnaryOperator::MutableAddress: return checkAddress(node, true);
+        case UnaryOperator::Dereference: {
+            Expr* pointer = settle(checkValue(node.operand, nullptr));
+            if (pointer->type->isError()) {
+                return errorExpr(range);
+            }
+            if (!pointer->type->is(TypeKind::Pointer)) {
+                errorWithHint(range, std::format("'*' follows a pointer, and this is {}", withArticle(pointer->type)),
+                              pointer->type->isNullable() ? "it can be null; check it first, or use '\?\?'" : "");
+                return errorExpr(range);
+            }
+            if (pointer->type->element->is(TypeKind::Void)) {
+                error(range, "a pointer to void has no value; convert it first");
+                return errorExpr(range);
+            }
+            return make(ExprKind::Dereference, pointer->type->element, range, pointer);
+        }
+        default: break;
+        }
+
+        Expr* value = checkValue(node.operand, wanted);
+        const Type* type = value->type;
+        if (type->isError()) {
+            return errorExpr(range);
+        }
+        const bool isInteger = type->is(TypeKind::Integer);
+        const bool valid = node.op == UnaryOperator::Negate       ? type->isNumber()
+                           : node.op == UnaryOperator::Complement ? isInteger
+                                                                  : type->is(TypeKind::Bool);
+        if (!valid) {
+            error(range, "'{}' does not work on {}", spelling(node.op),
+                  value->isUntyped ? describeLiteral(value) : quoted(type));
+            return errorExpr(range);
+        }
+        if (node.op == UnaryOperator::Negate && isInteger && !value->isUntyped && !type->isSigned) {
+            errorWithHint(range, std::format("{} cannot be negative", withArticle(type)),
+                          "write '0 -% x' for the bit pattern");
+            return errorExpr(range);
+        }
+        if (value->kind == ExprKind::Integer) {
+            APSInt number = *value->integer;
+            if (node.op == UnaryOperator::Not) {
+                return booleanExpr(!number.getBoolValue(), range);
+            }
+            if (node.op == UnaryOperator::Complement) {
+                number = APSInt(~number, number.isUnsigned());
+            } else if (!value->isUntyped && number.isMinSignedValue()) {
+                error(range, "the result does not fit in {}", quoted(type));
+                return errorExpr(range);
+            } else {
+                number = APSInt(-static_cast<const APInt&>(number), number.isUnsigned());
+            }
+            Expr* result = integerExpr(number, type, range);
+            result->isUntyped = value->isUntyped;
+            return result;
+        }
+        if (value->kind == ExprKind::Float) {
+            APFloat number = *value->real;
+            number.changeSign();
+            Expr* result = realExpr(number, type, range);
+            result->isUntyped = value->isUntyped;
+            result->text = value->text;
+            return result;
+        }
+        Expr* result = make(ExprKind::Unary, type, range, value);
+        result->unary = node.op;
+        return result;
+    }
+
+    Expr* checkAddress(const UnaryExpr& node, bool isMutable) {
+        const SourceRange range = rangeOf(&node);
+        if (const auto* slice = as<SliceExpr>(node.operand)) {
+            if (!isMutable) {
+                errorWithHint(range, "a slice is already an address", "leave out '&'");
+                return errorExpr(range);
+            }
+            return checkSlice(*slice, true);
+        }
+        Expr* value = settle(checkPlace(node.operand));
+        if (value->type->isError()) {
+            return errorExpr(range);
+        }
+        if (!isPlace(value)) {
+            errorWithHint(range, "this is a temporary value and has no address", "store it in a variable first");
+            return errorExpr(range);
+        }
+        if (isMutable && !requireMutable(value, "take a mutable address of")) {
+            return errorExpr(range);
+        }
+        return make(ExprKind::Address, types.pointer(value->type, isMutable), range, value);
+    }
+
+    Expr* checkBinary(const BinaryExpr& node, const Type* wanted) {
+        const SourceRange range = rangeOf(&node);
+        switch (node.op) {
+        case BinaryOperator::And:
+        case BinaryOperator::Or: {
+            Expr* left = checkCondition(node.left);
+            const ConditionFacts facts = factsOf(left);
+            const bool isAnd = node.op == BinaryOperator::And;
+            const Facts before = body.present;
+            const bool reachable = body.isReachable;
+            body.present = unite(before, isAnd ? facts.whenTrue : facts.whenFalse);
+            Expr* right = checkCondition(node.right);
+            // The right side may not run, so nothing it does is certain.
+            body.present = before;
+            body.isReachable = reachable;
+            if (left->kind == ExprKind::Error || right->kind == ExprKind::Error) {
+                return errorExpr(range);
+            }
+            return make(isAnd ? ExprKind::And : ExprKind::Or, types.boolean, range, left, right);
+        }
+        case BinaryOperator::Coalesce: return checkCoalesce(node, wanted);
+        default: break;
+        }
+        const Type* operand = isComparison(node.op) ? nullptr : wanted;
+        Expr* left = checkValue(node.left, operand);
+        Expr* right = checkValue(node.right, isShift(node.op) ? nullptr : operand);
+        return binaryOperation(node.op, left, right, range);
+    }
+
+    Expr* binaryOperation(BinaryOperator op, Expr* left, Expr* right, SourceRange range) {
+        if (left->type->isError() || right->type->isError()) {
+            return errorExpr(range);
+        }
+        if (isShift(op)) {
+            return shift(op, left, right, range);
+        }
+        const bool isNullTest = left->kind == ExprKind::Null || right->kind == ExprKind::Null;
+        if (isNullTest) {
+            Expr*& other = left->kind == ExprKind::Null ? right : left;
+            Expr*& null = left->kind == ExprKind::Null ? left : right;
+            if ((op != BinaryOperator::Equal && op != BinaryOperator::NotEqual) ||
+                other->kind == ExprKind::Null) {
+                error(range, "'null' can only be compared with an optional, using '==' or '!='");
+                return errorExpr(range);
+            }
+            other = settle(other);
+            if (!other->type->is(TypeKind::Optional)) {
+                error(other->range, "this can never be null, because its type is {}", quoted(other->type));
+                return errorExpr(range);
+            }
+            null = make(ExprKind::Null, other->type, null->range);
+        } else if (left->isUntyped && right->isUntyped) {
+            return literalOperation(op, left, right, range);
+        } else if (!unify(left, right)) {
+            return errorExpr(range);
+        }
+
+        const Type* type = left->type;
+        const bool isEquality = op == BinaryOperator::Equal || op == BinaryOperator::NotEqual;
+        const bool isInteger = type->is(TypeKind::Integer);
+        const bool valid = isNullTest                ? true
+                           : isEquality              ? isComparable(type)
+                           : isComparison(op)        ? type->isNumber() || type->is(TypeKind::Character)
+                           : isBitwise(op)           ? isInteger || type->is(TypeKind::Bool)
+                           : isWrapping(op)          ? isInteger
+                           : op == BinaryOperator::Subtract
+                               ? type->isNumber() || type->is(TypeKind::Character)
+                               : type->isNumber();
+        if (!valid) {
+            error(range, "'{}' does not work on {}", spelling(op), quoted(type));
+            return errorExpr(range);
+        }
+        const Type* resultType = isComparison(op) ? types.boolean : type;
+        if (type->is(TypeKind::Character) && !isComparison(op)) {
+            // The distance between two characters is a number.
+            resultType = types.find(type->bits == 8 ? "uint8" : type->bits == 16 ? "uint16" : "uint32");
+        }
+        if (left->kind == ExprKind::Integer && right->kind == ExprKind::Integer) {
+            return foldIntegers(op, *left->integer, *right->integer, resultType, range);
+        }
+        if ((op == BinaryOperator::Divide || op == BinaryOperator::Remainder) &&
+            right->kind == ExprKind::Integer && right->integer->isZero()) {
+            error(right->range, "this divides by zero");
+            return errorExpr(range);
+        }
+        Expr* result = make(ExprKind::Binary, resultType, range, left, right);
+        result->binary = op;
+        return result;
+    }
+
+    Expr* shift(BinaryOperator op, Expr* left, Expr* right, SourceRange range) {
+        const bool isLiteral = left->isUntyped && right->isUntyped;
+        if (!isLiteral) {
+            left = settle(left);
+        }
+        right = settle(right);
+        if (left->kind == ExprKind::Error || right->kind == ExprKind::Error) {
+            return errorExpr(range);
+        }
+        if (!left->type->is(TypeKind::Integer) || left->kind == ExprKind::Float ||
+            !right->type->is(TypeKind::Integer)) {
+            error(range, "'{}' works on integers", spelling(op));
+            return errorExpr(range);
+        }
+        const unsigned width = isLiteral ? 128 : left->type->bits;
+        if (right->kind == ExprKind::Integer) {
+            if (right->integer->isNegative() || right->integer->getActiveBits() > 32 ||
+                right->integer->getZExtValue() >= width) {
+                error(right->range, "a shift of a {}-bit value must be less than {}", width, width);
+                return errorExpr(range);
+            }
+            if (left->kind == ExprKind::Integer) {
+                const auto count = static_cast<unsigned>(right->integer->getZExtValue());
+                const APSInt& value = *left->integer;
+                const APSInt result = op == BinaryOperator::ShiftLeft ? value << count : value >> count;
+                Expr* expr = integerExpr(result, left->type, range);
+                expr->isUntyped = isLiteral;
+                if (isLiteral && result.getSignificantBits() > 129) {
+                    error(range, "no integer type can hold the result");
+                    return errorExpr(range);
+                }
+                return expr;
+            }
+        }
+        Expr* result = make(ExprKind::Binary, left->type, range, left, right);
+        result->binary = op;
+        return result;
+    }
+
+    Expr* literalOperation(BinaryOperator op, Expr* left, Expr* right, SourceRange range) {
+        const bool characters = left->type->is(TypeKind::Character) || right->type->is(TypeKind::Character);
+        if (characters) {
+            if (!unify(left, right)) {
+                return errorExpr(range);
+            }
+            return binaryOperation(op, left, right, range);
+        }
+        if (left->kind == ExprKind::Integer && right->kind == ExprKind::Integer) {
+            Expr* result = foldIntegers(op, *left->integer, *right->integer,
+                                        isComparison(op) ? types.boolean : types.int32, range, true);
+            if (result->kind == ExprKind::Integer && !isComparison(op)) {
+                result->isUntyped = true;
+                if (result->integer->getSignificantBits() > 129) {
+                    error(range, "no integer type can hold the result");
+                    return errorExpr(range);
+                }
+            }
+            return result;
+        }
+        if (left->kind == ExprKind::Integer) {
+            left = asReal(left);
+        }
+        if (right->kind == ExprKind::Integer) {
+            right = asReal(right);
+        }
+        APFloat value = *left->real;
+        const APFloat& other = *right->real;
+        constexpr auto rounding = APFloat::rmNearestTiesToEven;
+        using enum BinaryOperator;
+        switch (op) {
+        case Add: value.add(other, rounding); break;
+        case Subtract: value.subtract(other, rounding); break;
+        case Multiply: value.multiply(other, rounding); break;
+        case Divide: value.divide(other, rounding); break;
+        case Remainder: value.mod(other); break;
+        case Equal: return booleanExpr(value == other, range);
+        case NotEqual: return booleanExpr(value != other, range);
+        case Less: return booleanExpr(value < other, range);
+        case LessEqual: return booleanExpr(value <= other, range);
+        case Greater: return booleanExpr(value > other, range);
+        case GreaterEqual: return booleanExpr(value >= other, range);
+        default:
+            error(range, "'{}' does not work on numbers with a fraction", spelling(op));
+            return errorExpr(range);
+        }
+        if (!value.isFinite()) {
+            error(range, "this has no finite result");
+            return errorExpr(range);
+        }
+        Expr* result = realExpr(value, types.float64, range);
+        result->isUntyped = true;
+        return result;
+    }
+
+    /// Computes with two constants, and reports a result that does not fit.
+    Expr* foldIntegers(BinaryOperator op, const APSInt& left, const APSInt& right, const Type* type,
+                       SourceRange range, bool isLiteral = false) {
+        using enum BinaryOperator;
+        bool overflow = false;
+        APInt value;
+        const bool isSigned = left.isSigned();
+        switch (op) {
+        case Equal: return booleanExpr(left == right, range);
+        case NotEqual: return booleanExpr(left != right, range);
+        case Less: return booleanExpr(left < right, range);
+        case LessEqual: return booleanExpr(left <= right, range);
+        case Greater: return booleanExpr(left > right, range);
+        case GreaterEqual: return booleanExpr(left >= right, range);
+        case Add: value = isSigned ? left.sadd_ov(right, overflow) : left.uadd_ov(right, overflow); break;
+        case Subtract: value = isSigned ? left.ssub_ov(right, overflow) : left.usub_ov(right, overflow); break;
+        case Multiply: value = isSigned ? left.smul_ov(right, overflow) : left.umul_ov(right, overflow); break;
+        case WrapAdd: value = static_cast<const APInt&>(left) + right; break;
+        case WrapSubtract: value = static_cast<const APInt&>(left) - right; break;
+        case WrapMultiply: value = static_cast<const APInt&>(left) * right; break;
+        case BitAnd: value = static_cast<const APInt&>(left) & right; break;
+        case BitOr: value = static_cast<const APInt&>(left) | right; break;
+        case BitXor: value = static_cast<const APInt&>(left) ^ right; break;
+        case Divide:
+        case Remainder:
+            if (right.isZero()) {
+                error(range, "this divides by zero");
+                return errorExpr(range);
+            }
+            if (op == Divide) {
+                value = isSigned ? left.sdiv_ov(right, overflow) : left.udiv(right);
+            } else {
+                value = isSigned ? left.srem(right) : left.urem(right);
+            }
+            break;
+        default: return errorExpr(range);
+        }
+        if (isWrapping(op) && isLiteral) {
+            errorWithHint(range, std::format("'{}' needs a type to wrap around in", spelling(op)),
+                          "use a variable with a type");
+            return errorExpr(range);
+        }
+        if (overflow) {
+            error(range, "the result does not fit in {}", quoted(type));
+            return errorExpr(range);
+        }
+        return integerExpr(APSInt(value, !isSigned), type, range);
+    }
+
+    /// Whether '==' works on a type.
+    bool isComparable(const Type* type) {
+        std::set<const Type*> visited;
+        return isComparable(type, visited);
+    }
+    bool isComparable(const Type* type, std::set<const Type*>& visited) {
+        switch (type->kind) {
+        case TypeKind::Bool:
+        case TypeKind::Integer:
+        case TypeKind::Float:
+        case TypeKind::Character:
+        case TypeKind::Pointer: return true;
+        case TypeKind::Slice:
+        case TypeKind::Array:
+        case TypeKind::Optional: return isComparable(type->element, visited);
+        case TypeKind::Struct:
+            resolveStruct(*type->structure);
+            // A slice in a struct may lead back to that struct.
+            return !visited.insert(type).second ||
+                   std::ranges::all_of(type->structure->fields, [&](const Field& field) {
+                       return isComparable(field.type, visited);
+                   });
+        default: return false;
+        }
+    }
+
+    /// Checks two branches of which only one runs, and joins what they prove.
+    template <typename First, typename Second>
+    void checkBranches(const ConditionFacts& facts, First first, Second second) {
+        const Facts before = body.present;
+        const bool reachable = body.isReachable;
+        body.present = unite(before, facts.whenTrue);
+        first();
+        const bool firstReachable = body.isReachable;
+        const Facts firstPresent = body.present;
+        body.isReachable = reachable;
+        body.present = unite(before, facts.whenFalse);
+        second();
+        joinBranches(firstReachable, firstPresent);
+    }
+
+    Expr* checkCoalesce(const BinaryExpr& node, const Type* wanted) {
+        const SourceRange range = rangeOf(&node);
+        Expr* left = settle(checkPlace(node.left));
+        const Type* type = left->type;
+        if (left->kind == ExprKind::Null || (!type->isError() && !type->is(TypeKind::Optional))) {
+            error(left->range, "'\?\?' needs an optional on its left, and this can never be null");
+            checkValue(node.right, wanted);
+            return errorExpr(range);
+        }
+        Expr* right = nullptr;
+        const Type* inner = type->isError() ? nullptr : type->element;
+        checkBranches({}, [] {}, [&] { right = checkValue(node.right, inner); });
+        if (type->isError() || right->type->isError()) {
+            return errorExpr(range);
+        }
+        // `a ?? b` is an optional again when b is one.
+        Expr* value = right->kind != ExprKind::Null ? tryCoerce(right, inner) : nullptr;
+        if (value == nullptr && !right->isUntyped) {
+            value = tryCoerce(right, type);
+        }
+        if (value == nullptr) {
+            value = coerce(right, inner);
+        }
+        if (value->kind == ExprKind::Error) {
+            return errorExpr(range);
+        }
+        return make(ExprKind::Coalesce, value->type, range, left, value);
+    }
+
+    Expr* checkIfExpr(const IfExpr& node, const Type* wanted) {
+        const SourceRange range = rangeOf(&node);
+        Expr* condition = checkCondition(node.condition);
+        Expr* thenValue = nullptr;
+        Expr* elseValue = nullptr;
+        checkBranches(
+            factsOf(condition), [&] { thenValue = checkValue(node.thenValue, wanted); },
+            [&] { elseValue = checkValue(node.elseValue, wanted); });
+        if (condition->kind == ExprKind::Error || thenValue->type->isError() || elseValue->type->isError()) {
+            return errorExpr(range);
+        }
+        if (wanted != nullptr && !wanted->is(TypeKind::Void)) {
+            // Each branch may convert on its own when the target is known.
+            Expr* first = tryCoerce(thenValue, wanted);
+            Expr* second = tryCoerce(elseValue, wanted);
+            if (first != nullptr && second != nullptr) {
+                thenValue = first;
+                elseValue = second;
+            }
+        }
+        if (thenValue->type->is(TypeKind::Void) || elseValue->type->is(TypeKind::Void)) {
+            error(range, "both branches must give a value");
+            return errorExpr(range);
+        }
+        if (thenValue->kind == ExprKind::Null && elseValue->kind == ExprKind::Null &&
+            thenValue->type == elseValue->type) {
+            return thenValue;
+        }
+        if (thenValue->kind == ExprKind::Null || elseValue->kind == ExprKind::Null) {
+            Expr*& other = thenValue->kind == ExprKind::Null ? elseValue : thenValue;
+            Expr*& null = thenValue->kind == ExprKind::Null ? thenValue : elseValue;
+            other = settle(other);
+            if (other->kind == ExprKind::Error) {
+                return errorExpr(range);
+            }
+            const Type* type = other->type->is(TypeKind::Optional) ? other->type : types.optional(other->type);
+            other = coerce(other, type);
+            null = coerce(null, type);
+        } else if (thenValue->type != elseValue->type || thenValue->isUntyped || elseValue->isUntyped) {
+            if (!unify(thenValue, elseValue)) {
+                return errorExpr(range);
+            }
+        }
+        Expr* result = make(ExprKind::If, thenValue->type, range, condition, thenValue);
+        result->c = elseValue;
+        return result;
+    }
+
+    // ------------------------------------------------------------ compound values
+
+    Expr* checkArray(const ArrayLiteral& node, const Type* wanted) {
+        const SourceRange range = rangeOf(&node);
+        const Type* element = wanted != nullptr && (wanted->is(TypeKind::Array) || wanted->is(TypeKind::Slice))
+                                  ? wanted->element
+                                  : nullptr;
+        if (wanted != nullptr && wanted->isError() && node.elements.empty()) {
+            return errorExpr(range);
+        }
+        if (node.elements.empty() && element == nullptr) {
+            errorWithHint(range, "the type of this empty array is not known", "write the type of the variable");
+            return errorExpr(range);
+        }
+        std::vector<Expr*> items;
+        bool good = true;
+        for (const Node* item : node.elements) {
+            Expr* value = checkValue(item, element);
+            if (element == nullptr) {
+                value = settle(value);
+                if (value->kind == ExprKind::Null) {
+                    error(value->range, "the type of 'null' is not known here");
+                    return errorExpr(range);
+                }
+                element = value->type;
+            }
+            value = coerce(value, element);
+            good &= value->kind != ExprKind::Error;
+            items.push_back(value);
+        }
+        if (!good || element->isError()) {
+            return errorExpr(range);
+        }
+        if (element->is(TypeKind::Void) || element->is(TypeKind::Never)) {
+            error(range, "an array holds values");
+            return errorExpr(range);
+        }
+        Expr* array = make(ExprKind::Array, types.array(element, items.size()), range);
+        array->items = program.arena.copy(items);
+        return array;
+    }
+
+    Expr* checkFill(const ArrayFill& node, const Type* wanted) {
+        const SourceRange range = rangeOf(&node);
+        const Type* element = wanted != nullptr && wanted->is(TypeKind::Array) ? wanted->element : nullptr;
+        Expr* value = checkValue(node.value, element);
+        value = element != nullptr ? coerce(value, element) : settle(value);
+        const std::optional<uint64_t> length = arrayLength(node.count);
+        if (value->kind == ExprKind::Error || !length) {
+            return errorExpr(range);
+        }
+        if (value->kind == ExprKind::Null && value->type->element->is(TypeKind::Void)) {
+            error(value->range, "the type of 'null' is not known here");
+            return errorExpr(range);
+        }
+        if (value->type->is(TypeKind::Void) || value->type->is(TypeKind::Never)) {
+            error(value->range, "an array holds values");
+            return errorExpr(range);
+        }
+        const Type* type = types.array(value->type, *length);
+        if (!checkArraySize(type, range)) {
+            return errorExpr(range);
+        }
+        return make(ExprKind::Fill, type, range, value);
+    }
+
+    Expr* checkStruct(const StructLiteral& node) {
+        const SourceRange range = rangeOf(&node);
+        const Type* type = resolveType(node.type);
+        if (!type->is(TypeKind::Struct)) {
+            if (!type->isError()) {
+                error(rangeOf(node.type), "{} is not a struct", quoted(type));
+            }
+            for (const FieldValue& field : node.fields) {
+                checkValue(field.value, nullptr);
+            }
+            return errorExpr(range);
+        }
+        resolveStruct(*type->structure);
+        if (type->structure->state != StructInfo::State::Done) {
+            error(range, "the fields of '{}' depend on this value", type->name);
+            return errorExpr(range);
+        }
+        checkFieldDefaults(*type->structure);
+        const List<Field> fields = type->structure->fields;
+        std::vector<Expr*> given(fields.size(), nullptr);
+        bool good = true;
+        for (const FieldValue& item : node.fields) {
+            const auto found = std::ranges::find(fields, item.name.text, &Field::name);
+            if (found == fields.end()) {
+                if (item.name) {
+                    error(rangeOf(item.name), "'{}' has no field '{}'", type->name, item.name.text);
+                }
+                checkValue(item.value, nullptr);
+                good = false;
+                continue;
+            }
+            const auto index = static_cast<size_t>(found - fields.begin());
+            Expr* value = coerce(checkValue(item.value, found->type), found->type);
+            if (given[index] != nullptr) {
+                error(rangeOf(item.name), "the field '{}' is given twice", item.name.text);
+                good = false;
+            }
+            given[index] = value;
+            good &= value->kind != ExprKind::Error;
+        }
+        for (size_t i = 0; i < fields.size(); ++i) {
+            if (given[i] == nullptr) {
+                given[i] = fields[i].defaultValue;
+                if (given[i] == nullptr && good) {
+                    const bool isBusy = type->structure->defaults == StructInfo::State::Busy;
+                    errorWithHint(range, std::format("the field '{}' needs a value", fields[i].name),
+                                  isBusy ? "the defaults of this struct are not known yet here" : "");
+                    good = false;
+                }
+            }
+        }
+        if (!good) {
+            return errorExpr(range);
+        }
+        Expr* value = make(ExprKind::Struct, type, range);
+        value->items = program.arena.copy(given);
+        return value;
+    }
+};
+
+} // namespace
+
+void check(const SyntaxTree& tree, Diagnostics& diagnostics, Program& program) {
+    Checker(tree, diagnostics, program).run();
+}
+
+} // namespace crucio

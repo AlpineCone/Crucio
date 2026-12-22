@@ -1,0 +1,123 @@
+#!/usr/bin/env python3
+"""Runs every program in tests/programs in all build modes, checks that broken
+programs give exactly the expected errors, and that mistakes at run time stop the
+program with the right message.
+
+usage: run.py <crucio> [part of a name]
+"""
+
+import concurrent.futures
+import os
+import pathlib
+import re
+import subprocess
+import sys
+import tempfile
+
+TESTS = pathlib.Path(__file__).resolve().parent
+MODES = ["debug", "release-safe", "release-fast"]
+compiler = str(pathlib.Path(sys.argv[1]).resolve())
+wanted = sys.argv[2] if len(sys.argv) > 2 else ""
+
+
+def crucio(*arguments):
+    return subprocess.run([compiler, *arguments], capture_output=True, text=True, timeout=60)
+
+
+def program(path, mode):
+    """`// output: a b` stands for the lines a and b, `// exit: 3` for the exit code."""
+    text = path.read_text()
+    output = [word for line in re.findall(r"// output: (.*)", text) for word in line.split(" ")]
+    code = int((re.findall(r"// exit: (\d+)", text) or ["0"])[0])
+    result = crucio("run", "--mode", mode, str(path))
+    # Lines with several values are compared word by word as well.
+    printed = result.stdout.split()
+    problems = []
+    if [w for w in output if w] != printed:
+        first = next((i for i, (a, b) in enumerate(zip(output, printed)) if a != b), min(len(output), len(printed)))
+        problems.append(f"value {first + 1}: expected {output[first:first + 1]}, printed {printed[first:first + 1]}")
+    if result.returncode != code:
+        problems.append(f"exit code {result.returncode} instead of {code}")
+    if result.stderr:
+        problems.append(result.stderr.strip())
+    return problems
+
+
+def errors(path):
+    """`// error: text` expects an error on its line whose message has this text."""
+    expected = []
+    for number, line in enumerate(path.read_text().splitlines(), 1):
+        expected += [(number, message.strip()) for message in line.split("// error: ")[1:]]
+    result = crucio("check", str(path))
+    found = [(int(line), message) for line, message in re.findall(r"^.*?:(\d+):\d+: error: (.*)$", result.stderr, re.M)]
+    problems = []
+    for number, message in expected:
+        match = next((f for f in found if f[0] == number and message in f[1]), None)
+        if match:
+            found.remove(match)
+        else:
+            problems.append(f"line {number}: no error '{message}'")
+    problems += [f"line {number}: unexpected error '{message}'" for number, message in found]
+    if result.returncode != (1 if expected else 0):
+        problems.append(f"exit code {result.returncode}")
+    return problems
+
+
+TRAP_START = """struct Pair { int32 a; int32 b; }
+extern "C" int32 puts(*char8 text);
+void use(int64 x) {}
+int32 main() {
+    var int32 zero = 0;
+    var int32 one = 1;
+    var [4]int32 array = [1, 2, 3, 4];
+    val slice = array[..];
+"""
+
+
+def traps():
+    """Lines of traps.txt: `code => message`. The code runs after TRAP_START."""
+    for number, line in enumerate((TESTS / "traps.txt").read_text().splitlines(), 1):
+        if line and not line.startswith("#"):
+            code, message = line.rsplit(" => ", 1)
+            yield number, code, message
+
+
+def trap(code, message, mode):
+    with tempfile.TemporaryDirectory() as folder:
+        path = os.path.join(folder, "trap.cru")
+        with open(path, "w") as file:
+            file.write(TRAP_START + "    " + code + '\n    _ = unsafe puts("went on");\n    return 0;\n}\n')
+        output = os.path.join(folder, "trap")
+        built = crucio("build", "--mode", mode, "-o", output, path)
+        if built.returncode != 0:
+            return [built.stderr.strip()]
+        result = subprocess.run([output], capture_output=True, text=True, timeout=60)
+    # The program sees a signal on Unix systems and an exit code on Windows.
+    if not re.fullmatch(r".*trap\.cru:9:\d+: trap: " + re.escape(message) + r"\n", result.stderr):
+        return [f"printed '{result.stdout.strip()}{result.stderr.strip()}'"]
+    return [] if result.returncode in (-6, 3) and not result.stdout else [f"stopped with {result.returncode}"]
+
+
+def main():
+    jobs = {}
+    with concurrent.futures.ThreadPoolExecutor(os.cpu_count()) as pool:
+        for path in sorted((TESTS / "programs").glob("*.cru")):
+            for mode in MODES:
+                jobs[f"programs/{path.name} ({mode})"] = (program, path, mode)
+        for path in sorted((TESTS / "errors").glob("*.cru")):
+            jobs[f"errors/{path.name}"] = (errors, path)
+        for number, code, message in traps():
+            for mode in MODES[:2]:
+                jobs[f"traps.txt:{number} ({mode}): {code}"] = (trap, code, message, mode)
+        chosen = {name: pool.submit(*job) for name, job in jobs.items() if wanted in name}
+        failed = 0
+        for name, job in chosen.items():
+            for problem in job.result():
+                print(f"{name}: {problem}")
+            failed += bool(job.result())
+    print(f"{len(chosen)} tests, {failed} failed")
+    return failed != 0 or not chosen
+
+
+if __name__ == "__main__":
+    sys.exit(main())

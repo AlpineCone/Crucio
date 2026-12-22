@@ -1,0 +1,51 @@
+# Each line is code and the message that must stop it, in both checked modes.
+val x = 2147483647 + one; => result does not fit in int32
+val x = -2147483647 - one - one; => result does not fit in int32
+val x = 65536 * (65536 * one); => result does not fit in int32
+var y = -2147483648; val x = -y; => result does not fit in int32
+var y = -2147483648; val x = y / -one; => result does not fit in int32
+var uint8 y = 255; y += 1; => result does not fit in uint8
+var usize y = 0; y -= 1; => result does not fit in usize
+var int128 y = 170141183460469231731687303715884105727; y *= 2; => result does not fit in int128
+var uint128 y = 340282366920938463463374607431768211455; y *= y; => result does not fit in uint128
+val x = one / zero; => division by zero
+val x = one % zero; => division by zero
+var uint64 y = 0; val x = 5 / y; => division by zero
+val x = one << 31 + one; => shift of an int32 by its width or more
+val x = one >> -one; => shift of an int32 by its width or more
+var int8 y = 1; y <<= 8 * one; => shift of an int8 by its width or more
+val x = array[4 * one]; => index is out of range
+val x = array[-one]; => index is out of range
+array[3 + one] = 5; => index is out of range
+val x = slice[4]; => index is out of range
+var uint8 i = 200; val x = slice[i]; => index is out of range
+var int128 i = 18446744073709551616; val x = slice[i]; => index is out of range
+val x = "abc"[3]; => index is out of range
+val x = &slice[one * 4]; => index is out of range
+val x = slice[5..]; => end of the slice is out of range
+val x = slice[..5]; => end of the slice is out of range
+val x = array[-one..]; => end of the slice is out of range
+val x = slice[3..one]; => start of the slice is after its end
+val x = array[3..2]; => start of the slice is after its end
+val x = &var array[one..5 * one]; => end of the slice is out of range
+val x = cast<uint8>(-one); => value does not fit in uint8
+val x = cast<uint8>(256 * one); => value does not fit in uint8
+val x = cast<int8>(-129 * one); => value does not fit in int8
+val x = cast<uint32>(-one); => value does not fit in uint32
+var uint32 y = 2147483648; val x = cast<int32>(y); => value does not fit in int32
+var uint128 y = 18446744073709551616; val x = cast<uint64>(y); => value does not fit in uint64
+val x = cast<char32>(0xD800 * one); => value does not fit in char32
+val x = cast<char32>(0x110000 * one); => value does not fit in char32
+val x = cast<char32>(-one); => value does not fit in char32
+char16 c = '\xDC'; val x = cast<char8>(cast<char16>(cast<uint16>(256 * one))); => value does not fit in char8
+val x = cast<char32>(cast<char16>(cast<uint16>(0xDFFF * one))); => value does not fit in char32
+var y = 256.0; val x = cast<uint8>(y); => value does not fit in uint8
+var y = -1.0; val x = cast<uint8>(y); => value does not fit in uint8
+var y = -129.0; val x = cast<int8>(y); => value does not fit in int8
+var y = 2147483648.0; val x = cast<int32>(y); => value does not fit in int32
+var y = 9223372036854775808.0; val x = cast<int64>(y); => value does not fit in int64
+var y = -9223372036854777856.0; val x = cast<int64>(y); => value does not fit in int64
+var float32 y = 2147483648.0; val x = cast<int32>(y); => value does not fit in int32
+var y = 0.0; val x = cast<int32>(y / y); => value does not fit in int32
+var y = 0.0; val x = cast<uint128>(1 / y); => value does not fit in uint128
+var float16 y = 1.0; val x = cast<int8>(y * 200); => value does not fit in int8

@@ -1,0 +1,104 @@
+#pragma once
+
+#include "syntax/Arena.h"
+
+#include <cstdint>
+#include <map>
+#include <span>
+#include <string>
+#include <string_view>
+#include <tuple>
+#include <vector>
+
+namespace crucio {
+
+struct StructInfo;
+
+enum class TypeKind : uint8_t {
+    Error,     ///< Stands for code that was already reported. Goes with anything.
+    Void,
+    Never,
+    Bool,
+    Integer,
+    Float,
+    Character,
+    Pointer,
+    Slice,
+    Array,
+    Optional,
+    Function,
+    Struct,
+};
+
+/// Types are unique: two types are the same exactly when their pointers are.
+struct Type {
+    TypeKind kind = TypeKind::Error;
+    uint16_t bits = 0;            ///< Integer, Float and Character.
+    bool isSigned = false;        ///< Integer.
+    bool isPointerSized = false;  ///< usize and isize.
+    bool isMutable = false;       ///< Pointer and Slice: whether it can be written through.
+    const Type* element = nullptr; ///< Pointer, Slice, Array and Optional; result of Function.
+    uint64_t length = 0;          ///< Array.
+    std::span<const Type* const> parameters{}; ///< Function.
+    StructInfo* structure = nullptr;         ///< Struct.
+    std::string_view name{};      ///< Built-in types and structs.
+
+    bool is(TypeKind wanted) const { return kind == wanted; }
+    bool isError() const { return kind == TypeKind::Error; }
+    bool isNumber() const { return kind == TypeKind::Integer || kind == TypeKind::Float; }
+    /// An optional that needs no flag, because null can stand for "absent".
+    bool isNullable() const {
+        return kind == TypeKind::Optional &&
+               (element->kind == TypeKind::Pointer || element->kind == TypeKind::Function);
+    }
+};
+
+/// Creates types and keeps them unique.
+class TypeTable {
+public:
+    explicit TypeTable(uint16_t pointerBits);
+    TypeTable(const TypeTable&) = delete;
+    TypeTable& operator=(const TypeTable&) = delete;
+
+    const Type* error;
+    const Type* voidType;
+    const Type* never;
+    const Type* boolean;
+    const Type* int32;
+    const Type* int64;
+    const Type* usize;
+    const Type* isize;
+    const Type* float64;
+    const Type* char8;
+    const Type* char32;
+    const Type* string; ///< []char8
+
+    /// A built-in type by name, or null.
+    const Type* find(std::string_view name) const;
+
+    const Type* pointer(const Type* target, bool isMutable);
+    const Type* slice(const Type* element, bool isMutable);
+    const Type* array(const Type* element, uint64_t length);
+    const Type* optional(const Type* value);
+    const Type* function(const Type* result, const std::vector<const Type*>& parameters);
+    /// Every call makes a new type, because structs are told apart by name.
+    const Type* structure(std::string_view name, StructInfo* info);
+
+private:
+    Arena arena;
+    std::map<std::string_view, const Type*> builtins;
+    using Key = std::tuple<TypeKind, bool, const Type*, uint64_t>;
+    std::map<Key, const Type*> compound;
+    std::map<std::pair<const Type*, std::vector<const Type*>>, const Type*> functions;
+
+    const Type* builtin(std::string_view name, Type type);
+    const Type* unique(TypeKind kind, bool isMutable, const Type* element, uint64_t length);
+};
+
+/// The type as it is written in code.
+std::string toString(const Type* type);
+
+/// The same with 'a' or 'an' in front.
+std::string withArticle(const Type* type);
+
+} // namespace crucio

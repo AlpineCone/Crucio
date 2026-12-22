@@ -1,0 +1,63 @@
+// Literals, conversions and floats. Integer arithmetic is in tests/arithmetic.py.
+extern "C" int32 printf(*char8 format, ...);
+
+void real(float64 x) { _ = unsafe printf("%.17g\n", x); }
+void number(int64 n) { _ = unsafe printf("%lld\n", n); }
+void natural(uint64 n) { _ = unsafe printf("%llu\n", n); }
+
+float64 nan() { var zero = 0.0; return zero / zero; }
+
+void main() {
+    number(1_000_000 + 0xFF + 0b101 + 0o17);     // output: 1000275
+    natural(18446744073709551615);               // output: 18446744073709551615
+    number(-9223372036854775808);                // output: -9223372036854775808
+    number(1 << 40);                             // output: 1099511627776
+    val wide = 3000000000;
+    number(cast<int64>(sizeOf<int64>()) + wide);  // output: 3000000008
+    real(0.1 + 0.2);                             // output: 0.29999999999999999
+    val a = 0.1;
+    real(a + 0.2);                               // output: 0.30000000000000004
+    float32 single = 0.1;
+    real(single);                                // output: 0.10000000149011612
+    float16 half = 0.1;
+    real(half);                                  // output: 0.0999755859375
+    float128 quad = 0.1;
+    real(cast<float64>(quad));                   // output: 0.10000000000000001
+    real(cast<float64>(quad * 3 - 0.3));         // output: 4.8148248609680896e-35
+    real(7);                                     // output: 7
+    real(1 / 2 + 0.5);                           // output: 0.5
+    var x = 7.5;
+    real(x % 2);                                 // output: 1.5
+    x /= 0;
+    real(x);                                     // output: inf
+    val n = nan();
+    number(if (n == n) 1 else 0);                // output: 0
+    number(if (n != n) 1 else 0);                // output: 1
+    number(if (n < 1 || n >= 1) 1 else 0);       // output: 0
+    var y = -2.9;
+    number(cast<int8>(y));                       // output: -2
+    y = 255.99;
+    number(cast<uint8>(y));                      // output: 255
+    y = -0.99;
+    natural(cast<uint64>(y));                    // output: 0
+    y = -128.5;
+    number(cast<int8>(y));                       // output: -128
+    var int32 big = -1;
+    number(truncate<uint8>(300 + big - big));    // output: 44
+    real(cast<float64>(big));                    // output: -1
+    var uint64 top = 18446744073709551615;
+    real(cast<float64>(top));                    // output: 1.8446744073709552e+19
+    var c = 'A';
+    number(cast<uint8>(c));                      // output: 65
+    val euro = '€';
+    number(cast<uint32>(euro));                  // output: 8364
+    number(cast<int64>("€\u{1F600}\x41\n".length)); // output: 9
+    char8 byte = '\xFF';
+    number(cast<uint8>(byte));                   // output: 255
+    var int128 huge = 170141183460469231731687303715884105727;
+    huge /= 1000000000000000000000;
+    number(cast<int64>(huge));                   // output: 170141183460469231
+    var bool flag = true;
+    flag ^= true;
+    number(if (flag | false) 1 else 0);          // output: 0
+}

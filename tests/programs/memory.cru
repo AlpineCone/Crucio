@@ -1,0 +1,62 @@
+// Pointers from C, and the functions for unsafe work with them.
+extern "C" {
+    ?*var void malloc(usize size);
+    ?*var void realloc(?*var void old, usize size);
+    void free(?*var void memory);
+    int32 printf(*char8 format, ...);
+    usize strlen(*char8 text);
+    void qsort(*var void base, usize count, usize size, int32(*void, *void) compare);
+}
+extern "C" int32 compareNumbers(*void a, *void b) {
+    val first = unsafe *bitCast<*int32>(a);
+    val second = unsafe *bitCast<*int32>(b);
+    return if (first < second) -1 else if (first > second) 1 else 0;
+}
+
+struct Numbers {
+    ?*var int32 data = null;
+    usize count = 0;
+    usize capacity = 0;
+
+    bool add(*var self, int32 value) {
+        if (self.count == self.capacity) {
+            val larger = self.capacity * 2 + 4;
+            val old = if (self.data != null) unsafe bitCast<?*var void>(self.data) else null;
+            val grown = unsafe realloc(old, larger * sizeOf<int32>()) ?? return false;
+            self.data = unsafe bitCast<*var int32>(grown);
+            self.capacity = larger;
+        }
+        val data = self.data ?? return false;
+        unsafe { *offset(data, cast<isize>(self.count)) = value; }
+        self.count += 1;
+        return true;
+    }
+
+    ?[]var int32 all(*var self) {
+        val data = self.data ?? return null;
+        return unsafe sliceFrom(data, self.count);
+    }
+
+    void close(*var self) {
+        if (self.data != null) { unsafe free(unsafe bitCast<?*var void>(self.data)); }
+        self.data = null;
+    }
+}
+
+int32 main() {
+    var numbers = Numbers {};
+    defer numbers.close();
+    for (i in 0..100) {
+        if (!numbers.add((i * 37) % 101)) { return 1; }
+    }
+    val all = numbers.all() ?? return 2;
+    unsafe qsort(unsafe bitCast<*var void>(all.pointer), all.length, sizeOf<int32>(), compareNumbers);
+    var sorted = true;
+    for (i in 1..all.length) { sorted = sorted && all[i - 1] < all[i]; }
+    _ = unsafe printf("%d %zu %d\n", sorted, all.length, all[99]); // output: 1 100 100
+    val text = "zero ends this";
+    _ = unsafe printf("%zu\n", strlen(text.pointer)); // output: 14
+    val bits = unsafe bitCast<uint32>(cast<float32>(1.0));
+    _ = unsafe printf("%x\n", bits);             // output: 3f800000
+    return 0;
+}
