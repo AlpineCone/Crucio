@@ -95,8 +95,8 @@ def work(number, programs, broken, end, folder):
             bad = result.returncode not in (0, 1) or "bug in the compiler" in result.stderr
             valid += result.returncode == 0
             message = f"exit code {result.returncode}\n{result.stderr[-1500:]}"
-            # Damaged code for C memory may do anything.
-            if result.returncode == 0 and "malloc" not in text:
+            # Damaged calls to C may do anything, such as sorting with a wrong size.
+            if result.returncode == 0 and "malloc" not in text and "import c " not in text:
                 debug, safe = behavior(path, "debug"), behavior(path, "release-safe")
                 if debug is not None and safe is not None and debug != safe:
                     bad, message = True, f"debug: {debug[-700:]}\nrelease-safe: {safe[-700:]}"
