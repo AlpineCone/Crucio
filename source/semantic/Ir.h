@@ -177,6 +177,8 @@ struct Program {
     explicit Program(uint16_t pointerBits) : types(pointerBits) {}
 
     const SourceFile* file = nullptr;
+    /// Whether the system has the functions that float128 arithmetic needs.
+    bool hasFloat128 = true;
     TypeTable types;
     Arena arena;
     std::deque<llvm::APSInt> integers;

@@ -9,6 +9,7 @@ usage: run.py <crucio> [part of a name]
 import concurrent.futures
 import os
 import pathlib
+import platform
 import re
 import subprocess
 import sys
@@ -25,7 +26,8 @@ def crucio(*arguments):
 
 
 def program(path, mode):
-    """`// output: a b` stands for the lines a and b, `// exit: 3` for the exit code."""
+    """`// output: a b` stands for the lines a and b, `// exit: 3` for the exit code,
+    and `// not on: Darwin` for a system that cannot run it."""
     text = path.read_text()
     output = [word for line in re.findall(r"// output: (.*)", text) for word in line.split(" ")]
     code = int((re.findall(r"// exit: (\d+)", text) or ["0"])[0])
@@ -102,6 +104,8 @@ def main():
     jobs = {}
     with concurrent.futures.ThreadPoolExecutor(os.cpu_count()) as pool:
         for path in sorted((TESTS / "programs").glob("*.cru")):
+            if f"// not on: {platform.system()}" in path.read_text():
+                continue
             for mode in MODES:
                 jobs[f"programs/{path.name} ({mode})"] = (program, path, mode)
         for path in sorted((TESTS / "errors").glob("*.cru")):

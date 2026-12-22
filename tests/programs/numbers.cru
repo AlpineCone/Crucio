@@ -21,9 +21,6 @@ void main() {
     real(single);                                // output: 0.10000000149011612
     float16 half = 0.1;
     real(half);                                  // output: 0.0999755859375
-    float128 quad = 0.1;
-    real(cast<float64>(quad));                   // output: 0.10000000000000001
-    real(cast<float64>(quad * 3 - 0.3));         // output: 4.8148248609680896e-35
     real(7);                                     // output: 7
     real(1 / 2 + 0.5);                           // output: 0.5
     var x = 7.5;

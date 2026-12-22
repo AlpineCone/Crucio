@@ -1,0 +1,16 @@
+// not on: Darwin
+// not on: Windows
+extern "C" int32 printf(*char8 format, ...);
+
+void real(float128 x) { _ = unsafe printf("%.17g\n", cast<float64>(x)); }
+
+void main() {
+    float128 tenth = 0.1;
+    real(tenth);                                 // output: 0.10000000000000001
+    real(tenth * 3 - 0.3);                       // output: 4.8148248609680896e-35
+    var float128 x = 7.5;
+    real(x % 2);                                 // output: 1.5
+    real(-x / 3 + x);                            // output: 5
+    _ = unsafe printf("%d\n", cast<int32>(x));   // output: 7
+    _ = unsafe printf("%d\n", if (x > tenth) 1 else 0); // output: 1
+}

@@ -9,6 +9,7 @@ usage: fuzz.py <crucio> [seconds] [seed]
 import concurrent.futures
 import os
 import pathlib
+import platform
 import random
 import re
 import subprocess
@@ -106,7 +107,8 @@ def work(number, programs, broken, end, folder):
 
 
 def main():
-    programs = [split(path) for path in sorted((TESTS / "programs").glob("*.cru"))]
+    programs = [split(path) for path in sorted((TESTS / "programs").glob("*.cru"))
+                if f"// not on: {platform.system()}" not in path.read_text()]
     # These can never build, so they are chosen less often.
     broken = [split(path) for path in sorted((TESTS / "errors").glob("*.cru"))]
     end = time.time() + seconds

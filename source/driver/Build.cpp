@@ -108,6 +108,9 @@ bool compile(const Options& options) {
     SyntaxTree tree;
     parse(file, diagnostics, tree, ParseMode::File);
     Program program(64);
+    const llvm::Triple triple(options.target.triple.empty() ? llvm::sys::getDefaultTargetTriple()
+                                                            : llvm::Triple::normalize(options.target.triple));
+    program.hasFloat128 = !triple.isOSDarwin() && !triple.isOSWindows();
     // Broken syntax would only lead to more errors about the same places.
     if (!diagnostics.hasErrors()) {
         check(tree, diagnostics, program);

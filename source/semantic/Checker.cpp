@@ -384,6 +384,10 @@ private:
             return currentStruct->type;
         }
         if (const Type* builtin = types.find(name.text)) {
+            if (builtin->is(TypeKind::Float) && builtin->bits == 128 && !program.hasFloat128) {
+                error(rangeOf(&named), "'float128' is not supported on this system yet");
+                return types.error;
+            }
             return builtin;
         }
         const auto found = symbols.find(name.text);
