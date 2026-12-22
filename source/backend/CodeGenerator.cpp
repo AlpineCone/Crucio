@@ -497,6 +497,11 @@ private:
             captured->setMetadata(llvm::LLVMContext::MD_nonnull, llvm::MDNode::get(context, {}));
             locals[function.captures[i]] = captured;
         }
+        if (function.module != nullptr && function.module->isLibrary && function.module->name == "std.atomics" &&
+            defineAtomic(function)) {
+            finish();
+            return;
+        }
         statement(function.body);
         if (function.success->is(TypeKind::Void)) {
             succeed(nullptr);
@@ -504,6 +509,55 @@ private:
             builder.CreateUnreachable();
         }
         finish();
+    }
+
+    /// The functions of `std.atomics` that are an instruction. Returns false for
+    /// all others.
+    bool defineAtomic(const Function& function) {
+        const std::string_view name = function.declaration->name.text;
+        const bool isLoad = name == "loadWithOrder";
+        const bool isStore = name == "storeWithOrder";
+        const bool isExchange = name == "exchangeWithOrder";
+        const bool isAdd = name == "addWithOrder";
+        const bool isComparing = name == "exchangeExpected";
+        if (!isLoad && !isStore && !isExchange && !isAdd && !isComparing) {
+            return false;
+        }
+        using enum llvm::AtomicOrdering;
+        const int64_t number = isComparing ? 2 : function.arguments[1].value->integer->getExtValue();
+        const llvm::AtomicOrdering order = number == 0   ? Monotonic
+                                           : number == 2 ? SequentiallyConsistent
+                                           : isLoad      ? Acquire
+                                           : isStore     ? Release
+                                                         : AcquireRelease;
+        const Type* const type = function.arguments[0].type;
+        llvm::Type* const whole = lower(type);
+        // These instructions work on whole bytes.
+        llvm::Type* const unit = whole->isIntegerTy(1) ? builder.getInt8Ty() : whole;
+        const llvm::Align alignment = layout.getABITypeAlign(unit);
+        const auto given = [&](size_t i) {
+            const Local* const parameter = function.parameters[i];
+            Value* const value = load(parameter->type, locals[parameter]);
+            return i > 0 && unit != whole ? builder.CreateZExt(value, unit) : value;
+        };
+        Value* result = nullptr;
+        if (isLoad) {
+            llvm::LoadInst* const read = builder.CreateAlignedLoad(unit, given(0), alignment);
+            read->setAtomic(order);
+            result = read;
+        } else if (isStore) {
+            builder.CreateAlignedStore(given(1), given(0), alignment)->setAtomic(order);
+            builder.CreateRetVoid();
+            return true;
+        } else if (isComparing) {
+            result = builder.CreateExtractValue(
+                builder.CreateAtomicCmpXchg(given(0), given(1), given(2), alignment, order, order), 0);
+        } else {
+            result = builder.CreateAtomicRMW(isAdd ? llvm::AtomicRMWInst::Add : llvm::AtomicRMWInst::Xchg, given(0), given(1),
+                                             alignment, order);
+        }
+        builder.CreateRet(unit != whole ? builder.CreateTrunc(result, whole) : result);
+        return true;
     }
 
     void begin(llvm::Function& function) {

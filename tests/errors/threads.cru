@@ -1,0 +1,25 @@
+import std.threads;
+import std.atomics;
+
+struct Large { int32 a; int32 b; int32 c; }
+var *int32 kept = &zero;
+int32 zero = 0;
+var threads.Guarded<int32> guarded = threads.Guarded<int32>.create(1);
+
+int32 start() {
+    var number = 1;
+    val thread = threads.startThread(&var number, void(*var int32 value) { *value = 2; }) catch (_) { return 1; }; // error: this may point to 'number'
+    thread.waitForEnd();
+    return 0;
+}
+
+int32 main() {
+    var large = atomics.Atomic<Large>.fromValue(Large { a = 1, b = 2, c = 3 }); // error: only integers
+    _ = large.load();
+    guarded.use(void(*var int32 value) { kept = value; });  // error: which may
+    return 0;
+}
+
+void forget() {
+    val forgotten = threads.Lock.create();                  // error: is not used up
+}

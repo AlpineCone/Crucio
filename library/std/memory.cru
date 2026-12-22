@@ -4,6 +4,7 @@
 // their memory. This module is for writing such types.
 
 import std.console;
+import std.threads;
 
 extern "C"
 {
@@ -176,6 +177,9 @@ int32 newByte = 0xAA;
 int32 releasedByte = 0xDD;
 int32 behindByte = 0xFD;
 
+/// Threads share the allocator.
+var threads.Lock debugAllocatorLock = threads.Lock.create();
+
 /// Finds memory that is released twice, never released, or written to after
 /// it was released or behind its end.
 struct DebugAllocator : Allocator
@@ -191,6 +195,8 @@ struct DebugAllocator : Allocator
 
     ?*var void allocateBytes(*var self, usize size, usize alignment)
     {
+        debugAllocatorLock.take();
+        defer debugAllocatorLock.giveBack();
         val extraSize = sizeOf<BlockHeader>() + alignment + markerBehind;
         if (size > largestSize - extraSize)
         {
@@ -236,6 +242,8 @@ struct DebugAllocator : Allocator
 
     void releaseBytes(*var self, *var void memory, usize size, usize alignment)
     {
+        debugAllocatorLock.take();
+        defer debugAllocatorLock.giveBack();
         unsafe
         {
             val header = headerOf(memory);

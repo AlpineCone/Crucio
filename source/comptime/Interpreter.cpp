@@ -1014,9 +1014,9 @@ private:
         static const std::map<std::string_view, Two> twos = {
             {"pow", std::pow}, {"atan2", std::atan2}, {"hypot", std::hypot}};
         const double first = arguments[0].real().convertToDouble();
-        const double result = arguments.size() == 1 ? ones.at(name)(first)
+        const double calculated = arguments.size() == 1 ? ones.at(name)(first)
                                                     : twos.at(name)(first, arguments[1].real().convertToDouble());
-        return {.data = APFloat(result)};
+        return {.data = APFloat(calculated)};
     }
 
     /// What is in memory before anything was stored there. It must not stop the

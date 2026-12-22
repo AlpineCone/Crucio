@@ -1,0 +1,364 @@
+// Doing several things at the same time.
+//
+// Data that several threads use must be behind a 'Guarded' or a 'Lock', or be
+// 'atomics.Atomic', unless nobody changes it. Nothing checks that, except that
+// 'startThread' takes no pointers to locals.
+
+import std.atomics;
+import std.collections;
+import std.memory;
+import std.operatingSystem;
+
+pub type ThreadError = operatingSystem.SystemError;
+
+extern "C"
+{
+    int32 pthread_create(*var usize thread, ?*void attributes, ?*var void(?*var void) start, ?*var void argument);
+    int32 pthread_join(usize thread, ?*var void result);
+    int32 pthread_mutex_lock(*var void mutex);
+    int32 pthread_mutex_trylock(*var void mutex);
+    int32 pthread_mutex_unlock(*var void mutex);
+    int32 pthread_mutex_destroy(*var void mutex);
+    int32 pthread_cond_wait(*var void condition, *var void mutex);
+    int32 pthread_cond_signal(*var void condition);
+    int32 pthread_cond_broadcast(*var void condition);
+    int32 pthread_cond_destroy(*var void condition);
+    int64 sysconf(int32 name);
+
+    isize CreateThread(?*void security, usize stackSize, uint32(?*var void) start, ?*var void argument, uint32 flags, ?*var uint32 number);
+    uint32 WaitForSingleObject(isize handle, uint32 milliseconds);
+    int32 CloseHandle(isize handle);
+    void AcquireSRWLockExclusive(*var void lock);
+    uint8 TryAcquireSRWLockExclusive(*var void lock);
+    void ReleaseSRWLockExclusive(*var void lock);
+    int32 SleepConditionVariableSRW(*var void condition, *var void lock, uint32 milliseconds, uint32 flags);
+    void WakeConditionVariable(*var void condition);
+    void WakeAllConditionVariable(*var void condition);
+    uint32 GetActiveProcessorCount(uint16 group);
+}
+
+// ------------------------------------------------------------ threads
+
+/// A thread that was started. It must be waited for.
+pub resource struct Thread
+{
+    usize handle;
+
+    /// Waits until the function of the thread has returned.
+    pub void waitForEnd(self)
+    {
+        comptime if (target.operatingSystem == .Windows)
+        {
+            val handle = truncate<isize>(cast<int128>(self.handle));
+            _ = WaitForSingleObject(handle, 0xFFFF_FFFF);
+            _ = CloseHandle(handle);
+        }
+        else
+        {
+            _ = unsafe pthread_join(self.handle, null);
+        }
+    }
+}
+
+/// What a new thread needs to know.
+struct ThreadStart<T>
+{
+    void(*var T) work;
+    *var T data;
+}
+
+/// Calls the function on a new thread. The data must live until the thread has
+/// ended, so it cannot be a local.
+pub ThreadError!Thread startThread<T>(@escapes *var T data, void(*var T) work)
+{
+    return try startUnchecked<T>(data, work);
+}
+
+ThreadError!Thread startUnchecked<T>(*var T data, void(*var T) work)
+{
+    val allocator = memory.defaultAllocator();
+    unsafe
+    {
+        val start = memory.allocateItems<ThreadStart<T>>(allocator, 1);
+        start[0] = ThreadStart<T> { work = work, data = data };
+        comptime if (target.operatingSystem == .Windows)
+        {
+            val handle = CreateThread(null, 0, runThreadOnWindows<T>, start.pointer, 0, null);
+            if (handle != 0)
+            {
+                return Thread { handle = truncate<usize>(cast<int128>(handle)) };
+            }
+            val error = operatingSystem.lastSystemError();
+            memory.releaseItems(allocator, start);
+            fail error;
+        }
+        else
+        {
+            var usize handle = 0;
+            val code = pthread_create(&var handle, null, runThread<T>, start.pointer);
+            if (code == 0)
+            {
+                return Thread { handle = handle };
+            }
+            memory.releaseItems(allocator, start);
+            fail operatingSystem.systemErrorFromNumber(code);
+        }
+    }
+}
+
+?*var void runThread<T>(?*var void argument)
+{
+    unsafe
+    {
+        val start = sliceFrom(bitCast<*var ThreadStart<T>>(argument ?? return null), 1);
+        val copy = start[0];
+        memory.releaseItems(memory.defaultAllocator(), start);
+        copy.work(copy.data);
+    }
+    return null;
+}
+
+uint32 runThreadOnWindows<T>(?*var void argument)
+{
+    _ = runThread<T>(argument);
+    return 0;
+}
+
+/// How many threads can run at the same time on this computer.
+pub usize processorCount()
+{
+    comptime if (target.operatingSystem == .Windows)
+    {
+        val count = cast<int64>(GetActiveProcessorCount(0xFFFF));
+        return if (count < 1) 1 else cast<usize>(count);
+    }
+    else
+    {
+        val count = sysconf(if (target.operatingSystem == .Linux) 84 else 58);
+        return if (count < 1) 1 else cast<usize>(count);
+    }
+}
+
+// ------------------------------------------------------------ many at once
+
+struct SharedWork
+{
+    capturing void(usize) work;
+    usize count;
+    atomics.Atomic<usize> nextIndex;
+}
+
+void runShared(*var SharedWork shared)
+{
+    while (true)
+    {
+        val index = atomics.addAtomically(&var shared.nextIndex, 1);
+        if (index >= shared.count)
+        {
+            return;
+        }
+        shared.work(index);
+    }
+}
+
+/// Calls the function for every index from 0 up to the count, on as many
+/// threads as there are processors, and returns when all calls are done. The
+/// function may use the variables around it, but the calls run at the same
+/// time: each should change only what belongs to its index.
+pub void runForEachIndex(usize count, capturing void(usize) work)
+{
+    val allocator = memory.defaultAllocator();
+    var threadCount = processorCount();
+    if (threadCount > count)
+    {
+        threadCount = count;
+    }
+    unsafe
+    {
+        val shared = memory.allocateItems<SharedWork>(allocator, 1);
+        shared[0] = SharedWork { work = work, count = count, nextIndex = atomics.Atomic<usize>.fromValue(0) };
+        var threads = collections.List<Thread>.create();
+        // This thread works too, so it is one less. If the system refuses more
+        // threads, the others do all of it.
+        for (_ in 1..threadCount)
+        {
+            threads.append(startUnchecked<SharedWork>(&var shared[0], runShared) catch (_) { break; });
+        }
+        runShared(&var shared[0]);
+        threads.releaseEach(void(Thread thread) { thread.waitForEnd(); });
+        memory.releaseItems(allocator, shared);
+    }
+}
+
+/// Calls the function for every item, in the same way.
+pub void runForEachItem<T>([]var T items, capturing void(*var T) work)
+{
+    runForEachIndex(items.length, void(usize index) { work(&var items[index]); });
+}
+
+// ------------------------------------------------------------ locks
+
+/// Lets only one thread through at a time. It must stay in its place while
+/// it is used, so keep it in memory from the heap or in a global.
+pub resource struct Lock
+{
+    [8]uint64 state;
+
+    pub Self create()
+    {
+        var state = [cast<uint64>(0); 8];
+        comptime if (target.operatingSystem == .MacOs)
+        {
+            state[0] = 0x32AA_ABA7; // What the header there starts it with.
+        }
+        return Self { state = state };
+    }
+
+    /// Waits until no other thread has the lock, and takes it. A thread must
+    /// not take one that it has already.
+    pub void take(*var self)
+    {
+        comptime if (target.operatingSystem == .Windows)
+        {
+            unsafe AcquireSRWLockExclusive(&var self.state);
+        }
+        else
+        {
+            _ = unsafe pthread_mutex_lock(&var self.state);
+        }
+    }
+
+    /// Takes the lock if no thread has it. Returns whether that worked.
+    pub bool tryTake(*var self)
+    {
+        comptime if (target.operatingSystem == .Windows)
+        {
+            return unsafe TryAcquireSRWLockExclusive(&var self.state) != 0;
+        }
+        else
+        {
+            return unsafe pthread_mutex_trylock(&var self.state) == 0;
+        }
+    }
+
+    /// Lets the next thread have it. Only the thread that took it may do that.
+    pub void giveBack(*var self)
+    {
+        comptime if (target.operatingSystem == .Windows)
+        {
+            unsafe ReleaseSRWLockExclusive(&var self.state);
+        }
+        else
+        {
+            _ = unsafe pthread_mutex_unlock(&var self.state);
+        }
+    }
+
+    pub void release(self)
+    {
+        var state = self.state;
+        comptime if (target.operatingSystem != .Windows)
+        {
+            _ = unsafe pthread_mutex_destroy(&var state);
+        }
+    }
+}
+
+/// Lets threads wait until another one tells them that something changed.
+pub resource struct Signal
+{
+    [8]uint64 state;
+
+    pub Self create()
+    {
+        var state = [cast<uint64>(0); 8];
+        comptime if (target.operatingSystem == .MacOs)
+        {
+            state[0] = 0x3CB0_B1BB;
+        }
+        return Self { state = state };
+    }
+
+    /// Gives the lock back while waiting, and takes it again after that. This
+    /// can end without a reason, so call it in a loop that checks what the
+    /// thread is waiting for.
+    pub void waitWith(*var self, *var Lock lock)
+    {
+        comptime if (target.operatingSystem == .Windows)
+        {
+            _ = unsafe SleepConditionVariableSRW(&var self.state, &var lock.state, 0xFFFF_FFFF, 0);
+        }
+        else
+        {
+            _ = unsafe pthread_cond_wait(&var self.state, &var lock.state);
+        }
+    }
+
+    pub void wakeOne(*var self)
+    {
+        comptime if (target.operatingSystem == .Windows)
+        {
+            unsafe WakeConditionVariable(&var self.state);
+        }
+        else
+        {
+            _ = unsafe pthread_cond_signal(&var self.state);
+        }
+    }
+
+    pub void wakeAll(*var self)
+    {
+        comptime if (target.operatingSystem == .Windows)
+        {
+            unsafe WakeAllConditionVariable(&var self.state);
+        }
+        else
+        {
+            _ = unsafe pthread_cond_broadcast(&var self.state);
+        }
+    }
+
+    pub void release(self)
+    {
+        var state = self.state;
+        comptime if (target.operatingSystem != .Windows)
+        {
+            _ = unsafe pthread_cond_destroy(&var state);
+        }
+    }
+}
+
+/// A value that only one thread can use at a time. It must stay in its place
+/// like a 'Lock'.
+pub resource struct Guarded<T : Copyable>
+{
+    Lock lock;
+    @escapes T value;
+
+    pub Self create(@escapes T value)
+    {
+        return Self { lock = Lock.create(), value = value };
+    }
+
+    /// Calls the function while no other thread can use the value.
+    pub void use(*var self, capturing void(*var T) work)
+    {
+        self.lock.take();
+        defer self.lock.giveBack();
+        work(&var self.value);
+    }
+
+    /// A copy of the value.
+    pub T copy(*var self)
+    {
+        self.lock.take();
+        defer self.lock.giveBack();
+        return self.value;
+    }
+
+    pub void release(self)
+    {
+        self.lock.release();
+        _ = self.value;
+    }
+}

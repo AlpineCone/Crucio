@@ -1,0 +1,149 @@
+// Single values that several threads may use at the same time.
+
+/// A value that threads can read and change without a lock. It can be an
+/// integer, a 'bool', a character, a pointer, or an enum without data.
+///
+/// All threads see the changes to all such values in one order. The functions
+/// with 'Unordered' in their name are faster and promise that only for each
+/// value on its own, which is enough for counting. After 'loadAfterOthers'
+/// gave what another thread stored with 'storeAfterOthers', everything that
+/// thread wrote before can be seen as well.
+pub struct Atomic<T : Copyable + Equatable>
+{
+    T value;
+
+    pub Self fromValue(T value)
+    {
+        comptime if (!isSuitable(typeInfo<T>()))
+        {
+            compileError("only integers, 'bool', characters, pointers and enums without data can be atomic, with up to 64 bits");
+        }
+        return Self { value = value };
+    }
+
+    pub T load(*self)
+    {
+        return loadWithOrder<T, 2>(&self.value);
+    }
+
+    pub T loadUnordered(*self)
+    {
+        return loadWithOrder<T, 0>(&self.value);
+    }
+
+    pub T loadAfterOthers(*self)
+    {
+        return loadWithOrder<T, 1>(&self.value);
+    }
+
+    pub void store(*var self, T newValue)
+    {
+        storeWithOrder<T, 2>(&var self.value, newValue);
+    }
+
+    pub void storeUnordered(*var self, T newValue)
+    {
+        storeWithOrder<T, 0>(&var self.value, newValue);
+    }
+
+    pub void storeAfterOthers(*var self, T newValue)
+    {
+        storeWithOrder<T, 1>(&var self.value, newValue);
+    }
+
+    /// Stores a value and returns the one that was there.
+    pub T exchange(*var self, T newValue)
+    {
+        return exchangeWithOrder<T, 2>(&var self.value, newValue);
+    }
+
+    /// Stores a value only if the expected one is there. Returns null if that
+    /// worked, and otherwise what was there instead.
+    pub ?T exchangeIfEqual(*var self, T expected, T newValue)
+    {
+        val found = exchangeExpected<T>(&var self.value, expected, newValue);
+        return if (found == expected) null else found;
+    }
+}
+
+/// Adds to an integer, and wraps around where the sum does not fit. Returns the
+/// value from before.
+pub I addAtomically<I : Integer>(*var Atomic<I> place, I summand)
+{
+    return addWithOrder<I, 2>(&var place.value, summand);
+}
+
+/// The same, but without an order. See 'Atomic'.
+pub I addUnordered<I : Integer>(*var Atomic<I> place, I summand)
+{
+    return addWithOrder<I, 0>(&var place.value, summand);
+}
+
+/// Subtracts from an integer in the same way.
+pub I subtractAtomically<I : Integer>(*var Atomic<I> place, I subtrahend)
+{
+    return addWithOrder<I, 2>(&var place.value, 0 -% subtrahend);
+}
+
+bool isSuitable(TypeInfo info)
+{
+    if (info.kind == .Enum)
+    {
+        for (variant in info.variants)
+        {
+            if (variant.dataCount != 0)
+            {
+                return false;
+            }
+        }
+        return info.size <= 8;
+    }
+    return (info.kind == .Integer || info.kind == .Character || info.kind == .Bool || info.kind == .Pointer) && info.size <= 8;
+}
+
+// The compiler makes instructions of the processor out of these. The bodies are
+// for constants, which only one thread computes. An order is 0 for none, 1 for
+// after others, and 2 for one that all threads agree on.
+
+T loadWithOrder<T : Copyable + Equatable, int32 order>(*T place)
+{
+    return *place;
+}
+
+void storeWithOrder<T : Copyable + Equatable, int32 order>(*var T place, T newValue)
+{
+    unsafe
+    {
+        *place = newValue;
+    }
+}
+
+T exchangeWithOrder<T : Copyable + Equatable, int32 order>(*var T place, T newValue)
+{
+    unsafe
+    {
+        val old = *place;
+        *place = newValue;
+        return old;
+    }
+}
+
+T exchangeExpected<T : Copyable + Equatable>(*var T place, T expected, T newValue)
+{
+    unsafe
+    {
+        val old = *place;
+        if (old == expected)
+        {
+            *place = newValue;
+        }
+        return old;
+    }
+}
+
+I addWithOrder<I : Integer, int32 order>(*var I place, I summand)
+{
+    val old = *place;
+    *place = old +% summand;
+    return old;
+}

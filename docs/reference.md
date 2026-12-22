@@ -972,7 +972,33 @@ pub extern "C" int32 crucioAdd(int32 a, int32 b) {
 
 ## 15. Threads
 
-Threads, locks, atomics and a task pool are library types in `std.thread`. A function started on a thread marks its data `@escapes`, so locals cannot be shared by accident. The memory model is that of C++20. Access to the same non-atomic data from two threads is undefined behavior if one of them writes.
+Threads are a part of the library and not of the language.
+
+```crucio
+import std.console;
+import std.threads;
+
+void main() {
+    var squares = [cast<uint64>(0); 1000];
+    threads.runForEachIndex(squares.length, void(usize i) { squares[i] = i * i; });
+    console.printLine("{squares[999]}");
+}
+```
+
+| In `std.threads` | |
+| --- | --- |
+| `runForEachIndex(count, work)`, `runForEachItem<T>(items, work)` | Call a function many times on all processors, and return when all calls are done. The function can use the variables around it |
+| `startThread(data, work)` | Calls `work(data)` on a new thread. `thread.waitForEnd()` must follow. The data is `@escapes`, so locals cannot be shared by accident |
+| `Guarded<T>` | A value that only one thread can use at a time: `total.use(void(*var int32 value) { *value += 1; })` |
+| `Lock` | `take()`, `tryTake()` and `giveBack()`, for `defer lock.giveBack();` |
+| `Signal` | Lets a thread wait for a change: `waitWith(&var lock)`, `wakeOne()` and `wakeAll()` |
+| `processorCount()` | |
+
+`std.atomics` has `Atomic<T>` for integers, `bool`, characters, pointers and enums without data. It has `load`, `store`, `exchange` and `exchangeIfEqual`, and there are `addAtomically` and `subtractAtomically` for integers. Those keep one order that all threads agree on. The ones with `Unordered` or `AfterOthers` in the name promise less and are faster.
+
+- The memory model is that of C++20. Access to the same data from two threads, without a lock or an atomic, is undefined behavior if one of them writes.
+- A `Lock`, `Signal` or `Guarded` must not move while it is used. Keep it in a global, or in memory from the heap.
+- A trap on any thread ends the whole program.
 
 ## 16. Tests
 

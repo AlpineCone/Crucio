@@ -1,0 +1,91 @@
+// Threads, locks and atomics.
+import std.console;
+import std.threads;
+import std.atomics;
+import std.collections;
+
+type Counter = atomics.Atomic<int32>;
+var Counter counter = Counter.fromValue(0);
+struct Shared { int32 sum = 0; }
+var threads.Guarded<Shared> guarded = threads.Guarded<Shared>.create(Shared {});
+
+// A queue with one place, for one that puts and one that takes.
+var threads.Lock lock = threads.Lock.create();
+var threads.Signal changed = threads.Signal.create();
+var ?int32 waiting = null;
+
+void put(int32 value) {
+    lock.take();
+    defer lock.giveBack();
+    while (waiting != null) { changed.waitWith(&var lock); }
+    waiting = value;
+    changed.wakeAll();
+}
+int32 take() {
+    lock.take();
+    defer lock.giveBack();
+    while (true) {
+        val value = waiting;
+        if (value != null) {
+            waiting = null;
+            changed.wakeAll();
+            return value;
+        }
+        changed.waitWith(&var lock);
+    }
+}
+
+enum Color { Red, Green }
+int32 alone() {
+    var number = atomics.Atomic<int32>.fromValue(5);
+    val old = atomics.addAtomically(&var number, 3);
+    _ = atomics.subtractAtomically(&var number, 1);
+    _ = atomics.addUnordered(&var number, 1);
+    var flag = atomics.Atomic<bool>.fromValue(false);
+    val before = flag.exchange(true);
+    var color = atomics.Atomic<Color>.fromValue(.Red);
+    val failed = color.exchangeIfEqual(.Green, .Red);
+    val worked = color.exchangeIfEqual(.Red, .Green);
+    number.storeUnordered(number.loadUnordered() + number.loadAfterOthers());
+    flag.storeAfterOthers(flag.load());
+    return old * 1000 + number.load() + (if (before || !flag.load()) 100 else 0)
+        + (if (failed == null || worked != null || color.load() != .Green) 200 else 0);
+}
+
+int32 main() {
+    console.printLine("{alone()} {comptime alone()}"); // prints: 5016 5016
+
+    var started = collections.List<threads.Thread>.create();
+    for (_ in 0..8) {
+        started.append(threads.startThread(&var counter, void(*var Counter shared) {
+            for (i in 0..20000) {
+                _ = atomics.addAtomically(shared, 1);
+                if (i % 10 == 0) { guarded.use(void(*var Shared value) { value.sum += 1; }); }
+            }
+        }) catch (_) { break; });
+    }
+    started.releaseEach(void(threads.Thread thread) { thread.waitForEnd(); });
+    console.printLine("{counter.load()} {guarded.copy().sum} {threads.processorCount() > 0}"); // prints: 160000 16000 true
+
+    var squares = [cast<uint64>(0); 1000];
+    threads.runForEachIndex(squares.length, void(usize i) {
+        // Every thread uses the allocator.
+        var list = collections.List<uint64>.create();
+        defer list.release();
+        for (_ in 0..i % 50) { list.append(i); }
+        list.append(i * i);
+        squares[i] = list.items()[list.count() - 1];
+    });
+    threads.runForEachItem<uint64>(&var squares[..], void(*var uint64 square) { *square += 1; });
+    var good = 0;
+    for (i, square in squares) { if (square == i * i + 1) { good += 1; } }
+    console.printLine("{good}"); // prints: 1000
+
+    val sender = threads.startThread(&var counter, void(*var Counter _) { for (i in 1..=100) { put(i); } }) catch (_) { return 1; };
+    var sum = 0;
+    for (_ in 0..100) { sum += take(); }
+    sender.waitForEnd();
+    console.printLine("{sum} {lock.tryTake()}"); // prints: 5050 true
+    lock.giveBack();
+    return 0;
+}

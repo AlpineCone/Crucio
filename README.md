@@ -16,6 +16,7 @@ The compiler builds and runs programs. What works so far:
 - Resources such as files, which must be released exactly once on every path
 - Inline functions, which can use the variables around them without allocating
 - Text with values, such as `"{name} is {age}"`, written exactly and without allocating, and the first modules of the standard library: `std.console`, `std.textBuffers` and `std.operatingSystem`
+- Threads, locks and atomics in `std.threads` and `std.atomics`
 - `std.files`, `std.time` and `std.processes` on Linux, macOS and Windows
 - `std.mathematics` and `std.texts`, loops over iterators, and generic code for numbers
 - Lists, maps and sets in `std.collections`, and allocators in `std.memory`. Debug builds find memory that is released twice, never released, or written to after its end
@@ -28,7 +29,7 @@ The compiler builds and runs programs. What works so far:
 - `float128` on Linux only, because other systems lack the functions it needs
 - Executables and shared libraries for the system it runs on, and static libraries and object files for Linux, macOS and Windows on x86-64 and ARM64. Libraries come with a C header
 
-Everything else in the reference gives an error that says it is not supported yet: vectors, functions that build types, and most of the standard library.
+Everything else in the reference gives an error that says it is not supported yet: vectors, unions, and functions that build types.
 
 From C headers, bit-fields, vector types, `long double` on x86-64 and function pointers that take structs cannot be used yet.
 
