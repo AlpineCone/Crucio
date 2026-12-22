@@ -225,3 +225,458 @@ void requireIndex(bool isInside)
         memory.stopBecause("the index is outside of the list");
     }
 }
+
+extern "C"
+{
+    *var void memcpy(*var void target, *void source, usize size);
+}
+
+/// A number for a value, which is the same for equal values.
+uint64 hashOf<K>(*K value)
+{
+    comptime if (typeName<K>() == "string")
+    {
+        return hashOfText(unsafe *bitCast<*string>(value));
+    }
+    else if (typeInfo<K>().kind == .Struct)
+    {
+        var uint64 hash = 0;
+        comptime for (field in typeInfo<K>().fields)
+        {
+            hash = mixed(hash, hashOf(field.pointerIn(value)));
+        }
+        return hash;
+    }
+    else if (isPlain(typeInfo<K>()))
+    {
+        // A number is hashed by its bytes.
+        var [2]uint64 parts = [0; 2];
+        _ = unsafe memcpy(&var parts, value, sizeOf<K>());
+        return mixed(parts[0], parts[1]);
+    }
+    else
+    {
+        compileError("a value of this type cannot be a key. Numbers without a fraction, characters, 'bool', strings, enums without data, pointers, and structs of these can");
+    }
+}
+
+/// Whether two values of the type are equal exactly when their bytes are.
+bool isPlain(TypeInfo info)
+{
+    if (info.kind == .Enum)
+    {
+        for (variant in info.variants)
+        {
+            if (variant.dataCount != 0)
+            {
+                return false;
+            }
+        }
+        return true;
+    }
+    return info.kind == .Integer || info.kind == .Character || info.kind == .Bool || info.kind == .Pointer;
+}
+
+/// Every bit of the result depends on every bit of both numbers.
+uint64 mixed(uint64 first, uint64 second)
+{
+    val product = cast<uint128>(first ^ 0x9E37_79B9_7F4A_7C15) * (second ^ 0xD1B5_4A32_D192_ED03);
+    return truncate<uint64>(product) ^ truncate<uint64>(product >> 64);
+}
+
+uint64 hashOfText(string text)
+{
+    var hash = mixed(cast<uint64>(text.length), 0);
+    var rest = text;
+    while (rest.length >= 8)
+    {
+        var uint64 word = 0;
+        _ = unsafe memcpy(&var word, rest.pointer, 8);
+        hash = mixed(hash, word);
+        rest = rest[8..];
+    }
+    if (rest.length > 0)
+    {
+        var uint64 word = 0;
+        _ = unsafe memcpy(&var word, rest.pointer, rest.length);
+        hash = mixed(hash, word);
+    }
+    return hash;
+}
+
+/// Values that are found by a key. The map owns its memory and must be
+/// released.
+///
+/// The keys and values have the order in which they were added, until one is
+/// removed: then the last one takes its place.
+pub resource struct Map<K : Equatable + Copyable, V>
+{
+    List<K> keyList;
+    List<V> valueList; // The value for each key.
+    List<uint64> hashes; // The hash of each key.
+
+    // Where the search for a key starts depends on its hash, and it goes on
+    // until a slot is free. A slot has the position of a key plus 1, or 0. The
+    // number of slots is a power of two.
+    @escapes []var uint32 slots;
+    *var memory.Allocator allocator;
+
+    pub Self create()
+    {
+        return Self.createWithAllocator(memory.defaultAllocator());
+    }
+
+    pub Self createWithAllocator(*var memory.Allocator allocator)
+    {
+        return Self
+        {
+            keyList = List<K>.createWithAllocator(allocator),
+            valueList = List<V>.createWithAllocator(allocator),
+            hashes = List<uint64>.createWithAllocator(allocator),
+            slots = [],
+            allocator = allocator,
+        };
+    }
+
+    pub usize count(*self)
+    {
+        return self.keyList.count();
+    }
+
+    pub bool isEmpty(*self)
+    {
+        return self.keyList.isEmpty();
+    }
+
+    pub []K keys(*self)
+    {
+        return self.keyList.items();
+    }
+
+    /// The values, in the same order as the keys.
+    pub []V values(*self)
+    {
+        return self.valueList.items();
+    }
+
+    pub []var V mutableValues(*var self)
+    {
+        return self.valueList.mutableItems();
+    }
+
+    pub bool contains(*self, K key)
+    {
+        return self.positionOf(&key) != null;
+    }
+
+    /// The value for a key, or null if there is none.
+    @escapes pub ?V get(*self, K key)
+    {
+        comptime if (!typeInfo<V>().isCopyable)
+        {
+            compileError("these values are resources and cannot be copied, so use 'pointerTo'");
+        }
+        val position = self.positionOf(&key) ?? return null;
+        return unsafe self.valueList.storage[position];
+    }
+
+    pub ?*V pointerTo(*self, K key)
+    {
+        val position = self.positionOf(&key) ?? return null;
+        return &self.valueList.storage[position];
+    }
+
+    pub ?*var V mutablePointerTo(*var self, K key)
+    {
+        val position = self.positionOf(&key) ?? return null;
+        return &var self.valueList.storage[position];
+    }
+
+    /// Sets the value for a key, whether there was one or not.
+    pub void set(*var self, @escapes K key, @escapes V value)
+    {
+        comptime if (!typeInfo<V>().isCopyable)
+        {
+            compileError("these values are resources, so use 'replace', which returns the value that was there");
+        }
+        unsafe
+        {
+            _ = self.replace(key, value);
+        }
+    }
+
+    /// The same, and returns the value that was there before.
+    @escapes pub ?V replace(*var self, @escapes K key, @escapes V value)
+    {
+        val position = self.positionOf(&key);
+        if (position != null)
+        {
+            return replaceValue(&var self.valueList.storage[position], value);
+        }
+        self.add(key, value);
+        return null;
+    }
+
+    /// The place of the value for a key. If there is none, 'value' is added.
+    pub *var V getOrAdd(*var self, @escapes K key, @escapes V value)
+    {
+        comptime if (!typeInfo<V>().isCopyable)
+        {
+            compileError("this would lose 'value' if there already is one, so use 'mutablePointerTo' and 'replace' for resources");
+        }
+        val known = self.positionOf(&key);
+        if (known == null)
+        {
+            self.add(key, value);
+        }
+        else
+        {
+            unsafe
+            {
+                _ = value;
+            }
+        }
+        val position = known ?? self.count() - 1;
+        return &var self.valueList.storage[position];
+    }
+
+    /// Takes a key out. Returns its value, or null if there was none.
+    @escapes pub ?V remove(*var self, K key)
+    {
+        val position = self.positionOf(&key) ?? return null;
+        val last = self.count() - 1;
+        val mask = self.slots.length - 1;
+
+        // Moves the keys behind it closer to where their search starts.
+        var gap = self.slotOf(position);
+        var slot = gap;
+        while (true)
+        {
+            slot = (slot + 1) & mask;
+            if (self.slots[slot] == 0)
+            {
+                break;
+            }
+            val start = self.startOf(cast<usize>(self.slots[slot]) - 1);
+            if ((slot -% start) & mask >= (slot -% gap) & mask)
+            {
+                self.slots[gap] = self.slots[slot];
+                gap = slot;
+            }
+        }
+        self.slots[gap] = 0;
+
+        // The last key moves to the position that is free now.
+        if (position != last)
+        {
+            self.slots[self.slotOf(last)] = cast<uint32>(position + 1);
+        }
+        _ = self.keyList.removeAtUnordered(position);
+        _ = self.hashes.removeAtUnordered(position);
+        return self.valueList.removeAtUnordered(position);
+    }
+
+    /// Takes everything out, and keeps the memory.
+    pub void clear(*var self)
+    {
+        comptime if (!typeInfo<V>().isCopyable)
+        {
+            compileError("these values are resources, so use 'clearEach' and release each of them");
+        }
+        self.valueList.clear();
+        self.forgetKeys();
+    }
+
+    /// The same, but hands every value over, in the order of the keys.
+    pub void clearEach(*var self, capturing void(V) releaseValue)
+    {
+        self.valueList.clearEach(releaseValue);
+        self.forgetKeys();
+    }
+
+    /// Gives the memory of the map back.
+    pub void release(self)
+    {
+        comptime if (!typeInfo<V>().isCopyable)
+        {
+            compileError("these values are resources, so use 'releaseEach' and release each of them");
+        }
+        self.keyList.release();
+        self.valueList.release();
+        self.hashes.release();
+        unsafe memory.releaseItems<uint32>(self.allocator, self.slots);
+    }
+
+    /// The same, but hands every value over before, in the order of the keys.
+    pub void releaseEach(self, capturing void(V) releaseValue)
+    {
+        self.keyList.release();
+        self.valueList.releaseEach(releaseValue);
+        self.hashes.release();
+        unsafe memory.releaseItems<uint32>(self.allocator, self.slots);
+    }
+
+    void forgetKeys(*var self)
+    {
+        self.keyList.clear();
+        self.hashes.clear();
+        for (*var slot in self.slots)
+        {
+            *slot = 0;
+        }
+    }
+
+    /// The slot where the search for the key at a position starts.
+    usize startOf(*self, usize position)
+    {
+        return cast<usize>(self.hashes.storage[position]) & (self.slots.length - 1);
+    }
+
+    /// The slot of the key at a position.
+    usize slotOf(*self, usize position)
+    {
+        var slot = self.startOf(position);
+        while (cast<usize>(self.slots[slot]) != position + 1)
+        {
+            slot = (slot + 1) & (self.slots.length - 1);
+        }
+        return slot;
+    }
+
+    ?usize positionOf(*self, *K key)
+    {
+        if (self.slots.length == 0)
+        {
+            return null;
+        }
+        val hash = hashOf(key);
+        val mask = self.slots.length - 1;
+        var slot = cast<usize>(hash) & mask;
+        while (self.slots[slot] != 0)
+        {
+            val position = cast<usize>(self.slots[slot]) - 1;
+            if (self.hashes.storage[position] == hash && self.keyList.storage[position] == *key)
+            {
+                return position;
+            }
+            slot = (slot + 1) & mask;
+        }
+        return null;
+    }
+
+    /// Adds a key that is not there yet.
+    void add(*var self, @escapes K key, @escapes V value)
+    {
+        if (self.count() + 1 > self.slots.length / 4 * 3)
+        {
+            self.addSlots();
+        }
+        val hash = hashOf(&key);
+        self.keyList.append(key);
+        self.valueList.append(value);
+        self.hashes.append(hash);
+        self.fillSlot(self.count() - 1);
+    }
+
+    void addSlots(*var self)
+    {
+        val slotCount = if (self.slots.length == 0) 8 else self.slots.length * 2;
+        if (slotCount > 1 << 32)
+        {
+            memory.stopBecause("a map can have no more keys than this");
+        }
+        unsafe
+        {
+            val larger = memory.allocateItems<uint32>(self.allocator, slotCount);
+            memory.releaseItems<uint32>(self.allocator, self.slots);
+            self.slots = larger;
+        }
+        for (*var slot in self.slots)
+        {
+            *slot = 0;
+        }
+        for (position in 0..self.count())
+        {
+            self.fillSlot(position);
+        }
+    }
+
+    /// Makes the key at a position known to the search.
+    void fillSlot(*var self, usize position)
+    {
+        val mask = self.slots.length - 1;
+        var slot = self.startOf(position);
+        while (self.slots[slot] != 0)
+        {
+            slot = (slot + 1) & mask;
+        }
+        self.slots[slot] = cast<uint32>(position + 1);
+    }
+}
+
+struct Nothing
+{
+}
+
+/// Values without duplicates. The set owns its memory and must be released.
+///
+/// The values have the order in which they were added, until one is removed:
+/// then the last one takes its place.
+pub resource struct Set<T : Equatable + Copyable>
+{
+    Map<T, Nothing> map;
+
+    pub Self create()
+    {
+        return Self { map = Map<T, Nothing>.create() };
+    }
+
+    pub Self createWithAllocator(*var memory.Allocator allocator)
+    {
+        return Self { map = Map<T, Nothing>.createWithAllocator(allocator) };
+    }
+
+    pub usize count(*self)
+    {
+        return self.map.count();
+    }
+
+    pub bool isEmpty(*self)
+    {
+        return self.map.isEmpty();
+    }
+
+    pub []T items(*self)
+    {
+        return self.map.keys();
+    }
+
+    pub bool contains(*self, T value)
+    {
+        return self.map.contains(value);
+    }
+
+    /// Returns false if the value was there already.
+    pub bool add(*var self, @escapes T value)
+    {
+        return self.map.replace(value, Nothing {}) == null;
+    }
+
+    /// Returns whether the value was there.
+    pub bool remove(*var self, T value)
+    {
+        return self.map.remove(value) != null;
+    }
+
+    /// Takes all values out, and keeps the memory.
+    pub void clear(*var self)
+    {
+        self.map.clear();
+    }
+
+    /// Gives the memory of the set back.
+    pub void release(self)
+    {
+        self.map.release();
+    }
+}

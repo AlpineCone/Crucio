@@ -81,7 +81,7 @@ int32 main() {
     defer small.release();
     var added = 0;
     while (small.tryMakeRoomFor(1)) { small.append(added); added += 1; }
-    console.printLine("{added > 20} {small.removeLast() ?? -1 == added - 1} {small.tryMakeRoomFor(1 << 62)}"); // prints: true true false
+    console.printLine("{added > 15} {(small.removeLast() ?? -1) == added - 1} {small.tryMakeRoomFor(1 << 62)}"); // prints: true true false
 
     // Values of every size and alignment.
     var bytes = collections.List<uint8>.createWithAllocator(&var arena);
@@ -94,5 +94,40 @@ int32 main() {
     console.printLine("{isRight}"); // prints: true
     bytes.clear();
     console.printLine("{bytes.isEmpty()} {bytes.capacity() >= 100} {bytes.removeLast() == null}"); // prints: true true true
+
+    console.printLine("{useMaps()} {comptime useMaps()}"); // prints: 8071315 8071315
+    var byName = collections.Map<string, File>.create();
+    defer byName.releaseEach(void(File file) { file.close(); });
+    val first = byName.replace("a", File { number = 1 });
+    if (first != null) { first.close(); }
+    val second = byName.replace("a", File { number = 2 });
+    if (second != null) { second.close(); }
+    closed = 0;
+    val third = byName.pointerTo("a");
+    if (third != null) { console.printLine("{third.number} {byName.keys()[0]}"); } // prints: 2 a
+    val fourth = byName.remove("a");
+    if (fourth != null) { fourth.close(); }
+    console.printLine("{closed} {byName.isEmpty()}"); // prints: 2 true
     return 0;
+}
+
+enum Color { Red, Green }
+struct Key { string name; int32 number; Color color; }
+int32 useMaps() {
+    var ages = collections.Map<string, int32>.create();
+    defer ages.release();
+    ages.set("Ada", 36); ages.set("Bob", 12); ages.set("Ada", 37);
+    for (i in 0..50) { *ages.getOrAdd("sum", 0) += i; }
+    val gone = ages.remove("Bob");
+    var keys = collections.Map<Key, uint8>.create();
+    defer keys.release();
+    for (i in 0..100) { keys.set(Key { name = "k", number = i, color = if (i % 2 == 0) .Red else .Green }, cast<uint8>(i)); }
+    var seen = collections.Set<int32>.create();
+    defer seen.release();
+    var twice = 0;
+    for (i in 0..100) { if (!seen.add(i * i % 50)) { twice += 1; } }
+    for (i in 0..50) { _ = seen.remove(i); }
+    return (ages.get("Ada") ?? 0) * 10000 + (ages.get("sum") ?? 0) + (gone ?? 0) + twice + cast<int32>(seen.count())
+        + cast<int32>(keys.get(Key { name = "k", number = 77, color = .Green }) ?? 0) * 100000
+        + (if (keys.contains(Key { name = "k", number = 77, color = .Red })) 1 else 0);
 }

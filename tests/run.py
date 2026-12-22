@@ -83,11 +83,11 @@ int32 main() {
 """
 
 
-def traps():
+def traps(name="traps.txt"):
     """Lines of traps.txt: `code => message`. The code runs after TRAP_START."""
-    for number, line in enumerate((TESTS / "traps.txt").read_text().splitlines(), 1):
+    for number, line in enumerate((TESTS / name).read_text().splitlines(), 1):
         if line and not line.startswith("#"):
-            code, message = line.rsplit(" => ", 1)
+            code, message = line.rsplit(" => ", 1) if " => " in line else (line.removesuffix(" =>"), "")
             yield number, code, message
 
 
@@ -108,6 +108,33 @@ def trap(code, message, mode):
     if not re.fullmatch(r".*trap\.cru:9:\d+: trap: " + re.escape(message) + r"\n", result.stderr):
         return [f"printed '{result.stdout.strip()}{result.stderr.strip()}'"]
     return [] if result.returncode in STOPPED and not result.stdout else [f"stopped with {result.returncode}"]
+
+
+MEMORY_START = """import std.memory;
+import std.collections;
+int32 main() {
+    val allocator = memory.defaultAllocator();
+    unsafe {
+        val items = memory.allocateItems<int32>(allocator, 4);
+        """
+
+
+def memory(code, message):
+    """A line of memory.txt. See there."""
+    with tempfile.TemporaryDirectory() as folder:
+        path = os.path.join(folder, "trap.cru")
+        with open(path, "w") as file:
+            file.write(MEMORY_START + code + "\n    }\n    return 0;\n}\n")
+        output = os.path.join(folder, "memory.exe")
+        built = crucio("build", "-o", output, path)
+        if built.returncode != 0:
+            return [built.stderr.strip()]
+        result = subprocess.run([output], capture_output=True, text=True, timeout=60)
+    said = re.sub(r"^.*trap\.cru:\d+:\d+", "trap.cru", result.stderr.partition("\n")[0])
+    is_normal = message.startswith("at the end:")
+    if said != message.removeprefix("at the end:").strip():
+        return [f"printed '{result.stderr.strip()}'"]
+    return [] if (result.returncode == 0 if is_normal else result.returncode in STOPPED) else [f"stopped with {result.returncode}"]
 
 
 LIBRARIES = TESTS / "libraries"
@@ -178,6 +205,8 @@ def main():
         for number, code, message in traps():
             for mode in MODES[:2]:
                 jobs[f"traps.txt:{number} ({mode}): {code}"] = (trap, code, message, mode)
+        for number, code, message in traps("memory.txt"):
+            jobs[f"memory.txt:{number}: {code}"] = (memory, code, message)
         for kind in ("static-library", "shared-library"):
             for mode in MODES:
                 jobs[f"libraries ({kind}, {mode})"] = (library, kind, mode)

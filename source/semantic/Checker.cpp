@@ -237,7 +237,25 @@ private:
     };
 
     /// Where a function was used first.
-    std::unordered_map<const Function*, std::pair<Module*, SourceRange>> usePlaces;
+    struct UsePlace {
+        Module* module = nullptr;
+        SourceRange range;
+        const Function* user = nullptr; ///< May be null.
+    };
+    std::unordered_map<const Function*, UsePlace> usePlaces;
+
+    /// Where code outside of the library needed the function that is checked now.
+    const UsePlace* outerUse() const {
+        const Function* function = body.function;
+        for (int i = 0; i < 100; ++i) {
+            const auto use = usePlaces.find(function);
+            if (use == usePlaces.end() || !use->second.module->isLibrary) {
+                return use != usePlaces.end() ? &use->second : nullptr;
+            }
+            function = use->second.user;
+        }
+        return nullptr;
+    }
 
     /// What surrounds an inline function.
     struct InlineContext {
@@ -5282,7 +5300,7 @@ private:
     void markUsed(Function& function, SourceRange range) {
         if (!function.isUsed) {
             function.isUsed = foundUse = true;
-            usePlaces[&function] = {module, range};
+            usePlaces[&function] = {module, range, body.function};
         }
     }
 
@@ -5913,12 +5931,12 @@ private:
         if (name == "compileError") {
             const bool isGeneric = (currentType != nullptr && currentType->isAbstract) ||
                                    (body.function != nullptr && body.function->isAbstract);
-            const auto use = usePlaces.find(body.function);
-            if (!isGeneric && module->isLibrary && use != usePlaces.end() && !use->second.first->isLibrary) {
+            const UsePlace* const use = module->isLibrary ? outerUse() : nullptr;
+            if (!isGeneric && use != nullptr) {
                 // The mistake is in the code that uses the library.
-                Module* const inner = std::exchange(module, use->second.first);
+                Module* const inner = std::exchange(module, use->module);
                 ++errorsFound;
-                module->diagnostics.error(use->second.second, std::string(text->text));
+                module->diagnostics.error(use->range, std::string(text->text));
                 module = inner;
             } else if (!isGeneric) {
                 error(range, "{}", text->text);

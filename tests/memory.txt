@@ -1,0 +1,11 @@
+# Each line is code and what a debug build must say about it. The end must be an
+# abort where a mistake is found, or a normal one after "at the end:".
+memory.releaseItems(allocator, items); memory.releaseItems(allocator, items); => memory error: memory is released twice. It has 16 bytes and was allocation number 1.
+*offset(items.pointer, 4) = 1; memory.releaseItems(allocator, items); => memory error: something wrote behind the end of this memory. It has 16 bytes and was allocation number 1.
+*offset(items.pointer, -1) = 1; memory.releaseItems(allocator, items); => memory error: this was not allocated here, or the memory in front of it was overwritten
+memory.releaseItems(allocator, items); items[0] = 1; => memory error: something wrote to this memory after it was released. It has 16 bytes and was allocation number 1.
+memory.releaseItems(allocator, &var items[..2]); => memory error: memory is released with another size. It has 16 bytes and was allocation number 1.
+items[0] = 1; => at the end: memory was never released: 16 bytes in 1 allocation. The newest:
+memory.releaseItems(allocator, items); => at the end:
+memory.releaseItems(allocator, items); var list = collections.List<int32>.create(); list.insertAt(1, 5); list.release(); => trap: the index is outside of the list
+memory.releaseItems(allocator, items); var list = collections.List<int32>.create(); list.append(1); val item = &list.items()[0]; list.release(); val x = [0; 4][*item]; => trap.cru: trap: index is out of range

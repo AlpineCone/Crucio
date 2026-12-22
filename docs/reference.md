@@ -186,6 +186,7 @@ writable[0] = 1;
 ```
 
 - `a[i..j]` includes `i` and excludes `j`. Either end may be left out.
+- `[]` where a slice is wanted is an empty slice.
 - An index may be any integer type. A negative one counts as outside the array.
 - An index or range outside the array traps, or is an error when the compiler can see it.
 - `a[i..j]` is read-only. `&var a[i..j]` is writable and needs a mutable `a`.
@@ -576,7 +577,7 @@ unsafe {
 }
 ```
 
-`unsafe` allows pointer arithmetic, `bitCast`, `uninitialized`, reading unions, casting away read-only access, dereferencing `*void` after a cast, and calling functions marked `unsafe`. C functions that take or return pointers, or take `...`, are `unsafe` to call, whether imported or declared by hand. Using any of these functions as a value needs `unsafe` too, because its type no longer shows the danger. Inside, a scoped value can also be stored where the compiler cannot prove that it is safe. All other checks stay active.
+`unsafe` allows pointer arithmetic, `bitCast`, `uninitialized`, reading unions, casting away read-only access, dereferencing `*void` after a cast, and calling functions marked `unsafe`. C functions that take or return pointers, or take `...`, are `unsafe` to call, whether imported or declared by hand. Using any of these functions as a value needs `unsafe` too, because its type no longer shows the danger. Inside, a scoped value can also be stored, or returned from a function with `@escapes`, where the compiler cannot prove that it is safe. A pointer to a local can never be returned. All other checks stay active.
 
 ### 9.4 Build modes
 
@@ -611,7 +612,7 @@ Buffer<int32, 64> buffer = createBuffer();
 - Methods can have generic parameters of their own. `Buffer<int32, 64>.create()` calls a function of a generic type.
 - `T : A + B` requires both interfaces. The body may use only what those interfaces promise, plus moving and taking addresses, so it is checked once and callers see errors at their own call.
 - Without `Copyable`, a value of type `T` is treated as a resource. All types except resources declare `Copyable`.
-- Each set of arguments is compiled separately.
+- Each set of arguments is compiled separately. A method of a generic type is compiled only where it is used, so `compileError` in one reports only programs that call it.
 - A value parameter is an integer, a `bool` or a character. A value argument is a literal or the name of a compile-time value.
 
 `f(a < b, c > (d))` could be two comparisons or a call to `a<b, c>`. In an expression, `a<b, c>` is read as a generic when the next token is one of `(` `)` `.` `,` `;` `]` `}`, and as comparisons otherwise. If `a` turns out not to be generic, the error suggests parentheses around the comparisons.
@@ -724,6 +725,81 @@ Names in the standard library are whole words that say what something does.
 | In `std.operatingSystem` | |
 | --- | --- |
 | `writeTextToFile(fileNumber, text)` | Writes to an open file, such as `standardOutput` or `standardErrorOutput`. Returns whether that worked |
+
+### Lists, maps and sets
+
+```crucio
+import std.collections;
+
+int32 countWords([]string words) {
+    var counts = collections.Map<string, int32>.create();
+    defer counts.release();
+    for (word in words) {
+        *counts.getOrAdd(word, 0) += 1;
+    }
+    for (i, word in counts.keys()) {
+        console.printLine("{word}: {counts.values()[i]}");
+    }
+    return cast<int32>(counts.count());
+}
+```
+
+`List<T>`, `Map<K, V>` and `Set<T>` are resources, so the compiler makes sure that each is released. They work while compiling too.
+
+| `List<T>` | |
+| --- | --- |
+| `append(value)`, `insertAt(index, value)` | Add a value |
+| `removeAt(index)`, `removeLast()` | Take one out and return it. `removeLast` gives `null` for an empty list |
+| `removeAtUnordered(index)` | The same, but puts the last value in the gap, which is faster |
+| `items()`, `mutableItems()` | All values as a slice |
+| `count()`, `isEmpty()`, `capacity()` | |
+| `makeRoomFor(count)` | Gets memory for that many more values at once |
+| `takeItems()` | Turns the list into a slice. While compiling, that can stay in the program as a constant |
+
+| `Map<K, V>` | |
+| --- | --- |
+| `set(key, value)` | Adds the key, or changes its value |
+| `get(key)` | The value, or `null` |
+| `getOrAdd(key, value)` | A pointer to the value, which is added if there is none |
+| `pointerTo(key)`, `mutablePointerTo(key)` | A pointer to the value, or `null` |
+| `replace(key, value)` | Like `set`, and returns the value that was there |
+| `remove(key)`, `contains(key)` | |
+| `keys()`, `values()`, `mutableValues()` | Slices in the same order |
+
+`Set<T>` has `add`, `remove`, `contains` and `items`. `add` returns whether the value is new.
+
+- Keys can be integers, characters, `bool`, strings, enums without data, pointers, and structs of these. A map does not copy the text of a string.
+- Keys keep the order in which they were added. Removing one puts the last key in its place.
+- The values may move when something is added, so a pointer or slice from before must not be used after that. Debug builds find most such mistakes, but nothing prevents them.
+- What is stored must live always, as with `@escapes` in 9.2. A list of pointers cannot hold the address of a local.
+- All of them have `clear` and `release`. When the values are resources, `clearEach` and `releaseEach` take a function that gets each value:
+
+```crucio-statements
+defer files.releaseEach(void(File file) { file.close(); });
+```
+
+- When there is no more memory, the program stops. `tryMakeRoomFor(count)` of a list returns `false` instead, and after it returned `true` that many values can be added.
+
+### Memory
+
+`std.memory` is for types that manage memory themselves. An allocator is anything that declares `Allocator`:
+
+```crucio
+pub interface Allocator {
+    ?*var void allocateBytes(*var self, usize size, usize alignment);
+    void releaseBytes(*var self, *var void memory, usize size, usize alignment);
+}
+```
+
+Everything uses `defaultAllocator()` unless it is made with `createWithAllocator(&var allocator)`. An object made that way cannot outlive its allocator.
+
+| Allocator | |
+| --- | --- |
+| `defaultAllocator()` | The memory of the C library. In debug builds it also stops the program when memory is released twice, or written to after its end or its release, and lists what was never released when the program ends |
+| `ArenaAllocator` | Releases everything at once, with its own `release` |
+| `BufferAllocator` | Uses a `[]var uint8`, such as an array on the stack |
+
+`allocateItems<T>(allocator, count)`, `tryAllocateItems` and `releaseItems` give typed memory. They are `unsafe`, because the items are not set, and nothing makes sure that they are released.
 
 ## 13. Modules
 
@@ -915,6 +991,5 @@ The targets `x86_64-none` and `aarch64-none` have no operating system. Only what
 
 These need an answer before the parts that depend on them are built:
 
-1. How a list of resources is emptied. The likely answer is a `clear` that takes a function for each item.
-2. Whether data shared between threads should need a marker interface, which would let the compiler catch some data races.
-3. Which limits `release-fast` should keep. Removing overflow traps alone may be enough for most code, and that needs measuring.
+1. Whether data shared between threads should need a marker interface, which would let the compiler catch some data races.
+2. Which limits `release-fast` should keep. Removing overflow traps alone may be enough for most code, and that needs measuring.

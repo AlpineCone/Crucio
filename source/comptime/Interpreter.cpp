@@ -5,6 +5,7 @@
 #include <llvm/ADT/ScopeExit.h>
 
 #include <algorithm>
+#include <bit>
 #include <format>
 #include <memory>
 #include <optional>
@@ -974,6 +975,31 @@ private:
         return std::nullopt;
     }
 
+    /// Stands in for the function of `std.collections` that reads the bytes of a
+    /// key. The number differs from that one, which nothing can notice.
+    uint64_t hashOf(const Value& key, SourceRange range) {
+        constexpr uint64_t factor = 0x9E3779B97F4A7C15;
+        uint64_t hash = key.index + 1;
+        const auto add = [&](uint64_t number) { hash = (std::rotl(hash, 23) ^ number) * factor; };
+        if (!step(range)) {
+            return 0;
+        }
+        if (const auto* number = std::get_if<APSInt>(&key.data)) {
+            add(number->extractBitsAsZExtValue(std::min(64u, number->getBitWidth()), 0));
+        } else if (const auto* parts = std::get_if<Value::Parts>(&key.data)) {
+            for (const Value& part : *parts) {
+                add(hashOf(part, range));
+            }
+        } else if (const auto* slice = std::get_if<SliceValue>(&key.data)) {
+            for (uint64_t i = 0; i < slice->length && follow(slice->first, range) != nullptr; ++i) {
+                add(hashOf(slice->first.place[i], range));
+            }
+        } else {
+            fail(range, "a value of this type cannot be a key while compiling");
+        }
+        return hash ^ hash >> 32;
+    }
+
     /// What is in memory before anything was stored there. It must not stop the
     /// interpreter if it is used all the same.
     Value garbage(const Type* type) {
@@ -1011,6 +1037,11 @@ private:
         if (function.isAbstract) {
             stop(Evaluation::Status::Unknown);
             return {};
+        }
+        if (function.module != nullptr && function.module->isLibrary && function.module->name == "std.collections" &&
+            function.name == "hashOf") {
+            const Value* key = follow(arguments[0].reference(), range);
+            return key != nullptr ? unsignedNumber(hashOf(*key, range)) : Value{};
         }
         if (function.module != nullptr && function.module->isLibrary && function.module->name == "std.memory") {
             if (std::optional<Value> managed = manageMemory(function, arguments, range)) {

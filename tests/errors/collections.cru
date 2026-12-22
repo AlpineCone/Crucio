@@ -21,3 +21,13 @@ void keepsLocal() {
     defer list.release();
     return list.items();        // error: the result may point to 'list'
 }
+enum Shape { Circle(int32 size), None }
+void badKeys() {
+    var map = collections.Map<string, File>.create();
+    map.set("a", File { number = 1 });              // error: these values are resources, so use 'replace'
+    val x = map.get("a") == null;                        // error: these values are resources and cannot be copied, so use 'pointerTo'
+    map.release();                                  // error: these values are resources, so use 'releaseEach'
+    var byShape = collections.Map<Shape, int32>.create();
+    byShape.set(.None, 1);                          // error: a value of this type cannot be a key
+    byShape.release();
+}

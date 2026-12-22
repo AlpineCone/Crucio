@@ -16,6 +16,7 @@ The compiler builds and runs programs. What works so far:
 - Resources such as files, which must be released exactly once on every path
 - Inline functions, which can use the variables around them without allocating
 - Text with values, such as `"{name} is {age}"`, written exactly and without allocating, and the first modules of the standard library: `std.console`, `std.textBuffers` and `std.operatingSystem`
+- Lists, maps and sets in `std.collections`, and allocators in `std.memory`. Debug builds find memory that is released twice, never released, or written to after its end
 - `import c` for C headers, read by the built-in Clang, and C and C++ files in the same program: `crucio run table.cpp main.cru`
 - Functions, globals, structs and enums with methods, and calls to and from C
 - All numbers, characters, `bool`, strings, pointers, arrays, slices and optionals
@@ -50,6 +51,7 @@ ctest --test-dir build                       # the parser
 python tests/run.py build/crucio             # programs, traps and error messages
 python tests/arithmetic.py build/crucio      # integer arithmetic against exact results
 python tests/formatting.py build/crucio      # numbers as text against exact results
+python tests/containers.py build/crucio     # lists, maps and sets against those of Python
 python tests/interop.py build/crucio         # random structs between C and Crucio
 python tests/scopes.py build/crucio          # that no pointer outlives its variable, in random programs
 python tests/moves.py build/crucio           # that no resource is lost or used twice, in random programs

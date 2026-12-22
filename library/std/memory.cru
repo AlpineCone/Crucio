@@ -165,6 +165,7 @@ struct BlockHeader
     *var void start; // Where the memory from the system starts.
     @escapes ?*var BlockHeader previous;
     @escapes ?*var BlockHeader next;
+    [2]usize markerInFront;
 }
 
 usize usedMarker = 0x5553_4544_4D45_4D4F;
@@ -221,6 +222,7 @@ struct DebugAllocator : Allocator
                 start = start,
                 previous = self.newestUsed,
                 next = null,
+                markerInFront = [usedMarker, usedMarker],
             };
             if (self.newestUsed != null)
             {
@@ -241,7 +243,7 @@ struct DebugAllocator : Allocator
             {
                 reportMistake("memory is released twice", header);
             }
-            if (header.marker != usedMarker)
+            if (header.marker != usedMarker || header.markerInFront != [usedMarker, usedMarker])
             {
                 console.printErrorLine("memory error: this was not allocated here, or the memory in front of it was overwritten");
                 stop();
@@ -377,7 +379,8 @@ void checkAtEnd()
     {
         return;
     }
-    console.printErrorLine("memory was never released: {size} bytes in {count} allocations. The newest are:");
+    val unit = if (count == 1) "allocation" else "allocations";
+    console.printErrorLine("memory was never released: {size} bytes in {count} {unit}. The newest:");
     used = debugAllocator.newestUsed;
     for (_ in 0..5)
     {
