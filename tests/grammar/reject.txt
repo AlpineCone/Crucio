@@ -25,3 +25,6 @@ val x = 012.5;
 asm("nop")
 f(,);
 val x = a ?? switch (b) { };
+capturing int32 x = 1;
+val f = capturing int32(int32 x) { return x; };
+[4]capturing int32() bad = x;

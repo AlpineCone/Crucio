@@ -1,14 +1,77 @@
+import std.console;
+extern "C" { int32 atexit(void() last); }
 void uses(int32 given) {
-    val local = 1;
-    val a = int32(int32 x) { return x + local; };  // error: an inline function cannot use 'local'
-    val b = int32() { return given; };             // error: an inline function cannot use 'given'
+    var local = 1;
+    int32(int32) a = int32(int32 x) { return x + local; };  // error: expected an int32(int32), found a capturing int32(int32)
+    int32() b = int32() { return given; };         // error: expected an int32(), found a capturing int32()
     val c = int32(int32 local) { return local; };  // error: 'local' is already declared around this function
-    val d = int32(int32 x) { if (x > 1) { return 2; } }; // error: must return an int32 on every path
+    val d = int32(int32 x) { if (x > 1) { return 2; } }; // error: this function must return an int32 on every path
     val e = *int32(int32 x) { return &x; };        // error: the result may point to 'x'
-    bool(int32) f = int32(int32 x) { return x; };  // error: expected a
+    bool(int32) f = int32(int32 x) { return x; };  // error: expected a bool(int32), found an int32(int32)
     val g = int32(int32 x) { return missing; };    // error: there is no 'missing' here
+    _ = unsafe atexit(void() { local = 2; });      // error: expected a void(), found a capturing void()
+    for (i in 0..3) { val h = void() { break; }; } // error: 'break' is allowed only inside a loop
+    given = 1;                                     // error: cannot assign to this: 'given' is immutable
+    val j = void() { given = 1; };                 // error: cannot assign to this: 'given' is immutable
+    comptime val k = apply(int32() { return local; });  // error: 'local' is known only when the program runs
+    comptime val l = apply(int32() { val inner = int32() { return local; }; return inner(); });  // error: 'local' is known only when the program runs
 }
-struct Thing {
-    int32 number;
-    int32 method(*self) { val get = int32() { return self.number; }; return get(); } // error: an inline function cannot use 'self'
+int32 apply(capturing int32() action) { return action(); }
+int32 one() { return 1; }
+
+// What a function captures must still be there when it is called.
+var capturing int32() kept = one;
+struct Holder { capturing int32() action; }
+struct Keeper { @escapes capturing int32() action; }
+void keep(@escapes capturing int32() action) { kept = action; }
+void store(capturing int32() action) { kept = action; }                    // error: this may depend on what the caller passed as 'action'
+void put(*var Holder holder, capturing int32() action) { holder.action = action; }  // error: this may depend on what the caller passed as 'action'
+capturing int32() captured(int32 x) { return int32() { return x; }; }      // error: the result may point to 'x'
+capturing int32() passedOn(capturing int32() action) { return action; }
+void storing() {
+    var x = 1;
+    val action = int32() { return x; };
+    kept = action;                                 // error: this may point to 'x', which does not live long enough
+    keep(action);                                  // error: this may point to 'x', which does not live long enough
+    val keeper = Keeper { action = action };       // error: this may point to 'x', which does not live long enough
+    var Holder holder = Holder { action = one };
+    holder.action = action;
+    { val y = 2; holder.action = int32() { return y; }; }                  // error: 'holder' would keep a pointer to 'y'
+    { val y = 2; val more = passedOn(int32() { return y; }); holder.action = more; }   // error: 'holder' would keep a pointer to 'y'
+    val nested = int32() { val z = x; holder.action = int32() { return z; }; return z; };   // error: 'holder' would keep a pointer to 'z'
+}
+void pointers(bool isFirst) {
+    var number = 1;
+    var *int32 pointer = &number;
+    val take = void(*int32 given) { pointer = given; };                    // error: 'pointer' would keep a pointer to 'given'
+    val local = void() { val z = 1; pointer = &z; };                       // error: 'pointer' would keep a pointer to 'z'
+    val give = void(*var *int32 place) { *place = pointer; };              // error: this may point to 'number'
+    val mix = void(*var *int32 place) { *place = if (isFirst) *place else pointer; };  // error: may
+    val swap = void(*var [2]*int32 places) { places[0] = places[1]; };
+    val same = *int32(*int32 given) { return given; };
+    val gone = *int32() { val z = number; return &z; };                    // error: the result may point to 'z'
+    val fine = *int32() { return pointer; };
+    { val two = 2; pointer = same(&two); }                                 // error: 'pointer' would keep a pointer to 'two'
+    { val two = 2; val inner = *int32() { return &two; }; pointer = inner(); }  // error: 'pointer' would keep a pointer to 'two'
+}
+*int32 returning(*int32 given) {
+    val same = *int32() { return given; };
+    return same();                                 // error: the result may point to 'given'
+}
+
+resource struct File { int32 number; void close(self) { _ = self.number; } }
+void resources() {
+    val file = File { number = 1 };
+    defer file.close();
+    val close = void() { file.close(); };          // error: a resource cannot be moved out of a function around this one
+    val read = int32() { return file.number; };
+    _ = read();
+}
+void usedUp() {
+    val file = File { number = 1 };
+    file.close();
+    val read = int32() { return file.number; };    // error: 'file' has already been used up
+}
+void notReleased() {
+    val make = void() { val file = File { number = 1 }; };  // error: 'file' is a resource and is not used up
 }

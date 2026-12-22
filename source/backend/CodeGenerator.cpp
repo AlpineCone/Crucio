@@ -492,9 +492,9 @@ private:
         }
         for (unsigned i = 0; i < function.captures.size(); ++i) {
             Value* place = builder.CreateConstInBoundsGEP1_64(pointerType, argument, i);
-            llvm::LoadInst* address = builder.CreateLoad(pointerType, place, llvm::StringRef(function.captures[i]->name));
-            address->setMetadata(llvm::LLVMContext::MD_nonnull, llvm::MDNode::get(context, {}));
-            locals[function.captures[i]] = address;
+            llvm::LoadInst* captured = builder.CreateLoad(pointerType, place, llvm::StringRef(function.captures[i]->name));
+            captured->setMetadata(llvm::LLVMContext::MD_nonnull, llvm::MDNode::get(context, {}));
+            locals[function.captures[i]] = captured;
         }
         statement(function.body);
         if (function.success->is(TypeKind::Void)) {

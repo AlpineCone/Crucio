@@ -1206,9 +1206,11 @@ private:
         if (!isRunning()) {
             return;
         }
+        // The new value may come from code that changes the old one.
+        const Value old = stmt->isCompound ? *to.place : Value{};
         Value value = eval(stmt->value);
         if (isRunning() && stmt->isCompound) {
-            value = binary(stmt->binary, stmt->target->type, *to.place, value, stmt->range);
+            value = binary(stmt->binary, stmt->target->type, old, value, stmt->range);
         }
         if (!isRunning()) {
             return;

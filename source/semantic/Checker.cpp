@@ -2748,9 +2748,9 @@ private:
         const Type* success = function.success;
         if (body.isReachable && !body.isUncertain && !success->isError()) {
             if (success->is(TypeKind::Never)) {
-                error(name, "'{}' returns never, but its end can be reached", function.name);
+                error(name, "{} returns never, but its end can be reached", described(function));
             } else if (!success->is(TypeKind::Void)) {
-                error(name, "'{}' must return {} on every path", function.name, withArticle(success));
+                error(name, "{} must return {} on every path", described(function), withArticle(success));
             }
         }
         if (function.infersErrors) {
@@ -4113,7 +4113,11 @@ private:
         return context != inlineContexts.end() ? context->second.type : function.owner;
     }
 
-    /// Makes the constants around an inline function known inside of it.
+    std::string described(const Function& function) const {
+        return inlineContexts.contains(&function) ? "this function" : std::format("'{}'", function.name);
+    }
+
+    /// Makes what is around an inline function known inside of it.
     void enterInlineContext(const Function& function) {
         if (const auto context = inlineContexts.find(&function); context != inlineContexts.end()) {
             body.locals = context->second.locals;

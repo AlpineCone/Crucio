@@ -1,0 +1,109 @@
+import std.console;
+usize count<T>([]T items, capturing bool(*T) isWanted) {
+    var usize total = 0;
+    for (*item in items) { if (isWanted(item)) { total += 1; } }
+    return total;
+}
+struct Person { string name; int32 age; }
+struct Big { [6]int64 parts; }
+enum Problem { Bad }
+void each([]int32 items, capturing void(int32) action) { for (x in items) { action(x); } }
+int32 plain(int32 x) { return x + 1; }
+int32 apply(capturing int32(int32) f, int32 x) { return f(x); }
+Big make(capturing Big(Big) f, Big b) { return f(b); }
+struct Counter {
+    int32 n;
+    void addAll(*var self, []int32 xs) { each(xs, void(int32 x) { self.n += x; }); }
+}
+int32 sum() {
+    val xs = [1, 2, 3];
+    var total = 0;
+    each(xs[..], void(int32 x) { total += x; });
+    return total;
+}
+capturing int32(int32) global = plain;
+int32 main() {
+    val people = [Person { name = "Ada", age = 36 }, Person { name = "Bob", age = 12 }];
+    val limit = 30;
+    val n = count(people[..], bool(*Person p) { return p.age > limit; });
+    console.printLine("{n} {sum()} {comptime sum()} {global(4)} {apply(plain, 6)}"); // prints: 1 6 6 5 7
+    var c = Counter { n = 5 };
+    val more = [10, 20];
+    c.addAll(more[..]);
+    console.printLine("{c.n}"); // prints: 35
+    var b = Big { parts = [1, 2, 3, 4, 5, 6] };
+    val shift = Big(Big x) { var r = x; for (i in 0..6) { r.parts[i] = b.parts[5 - i] + x.parts[i]; } b.parts[0] = 100; return r; };
+    b = make(shift, b);
+    console.printLine("{b.parts[0]} {b.parts[5]}"); // prints: 7 7
+    // Nested, and with errors.
+    var calls = 0;
+    val outer = !int32(int32 x) {
+        val inner = !int32(int32 y) { calls += 1; if (y > limit) { fail Problem.Bad; } return y + x; };
+        return try inner(x) + try inner(x + 1);
+    };
+    console.printLine("{outer(3) catch (_) -1} {outer(30) catch (_) -1} {calls}"); // prints: 13 -1 4
+    ?int32 maybe = 4;
+    if (maybe != null) { val g = int32() { return maybe + 1; }; console.printLine("{g()}"); } // prints: 5
+    val chosen = if (limit > 3) int32(int32 x) { return x * limit; } else plain;
+    ?(capturing int32(int32)) none = null;
+    ?(capturing int32(int32)) some = chosen;
+    console.printLine("{chosen(2)} {none == null} {if (some != null) some(3) else 0}"); // prints: 60 true 90
+    // The order in which things are read.
+    var order = 1;
+    val change = int32() { order = order * 10; return order; };
+    order += change();
+    console.printLine("{order} {comptime mixed()} {mixed()}"); // prints: 11 11 11
+    // In a text, in a loop, and through a pointer.
+    for (i in 1..3) { val times = int32(int32 x) { return x * i; }; console.printLine("{times(5)} {apply(int32(int32 x) { return x - i; }, 1)}"); } // prints: 5 0
+    // prints: 10 -1
+    var text = "a";
+    val setText = void(bool isLong) { text = if (isLong) "bcd" else ""; };
+    val pointer = &setText;
+    (*pointer)(true);
+    console.printLine("{text}"); // prints: bcd
+    console.printLine("{largest([3, 9, 4])} {Pair<float64> { a = 1.5, b = 2.0 }.total(0.5)}"); // prints: 9 4.0
+    // A resource stays where it is.
+    var opened = Log { count = 0 };
+    defer opened.close();
+    val note = void() { opened.count += 1; };
+    note(); note();
+    console.printLine("{opened.count} {table[2]}"); // prints: 2 40
+    // Leaving early, and code that runs at the end.
+    var steps = 0;
+    val early = int32(bool isEarly) { defer steps += 1; if (isEarly) { return 1; } defer steps += 10; return 2; };
+    console.printLine("{early(true)} {early(false)} {steps}"); // prints: 1 2 12
+    val stop = void(int32 code) { _ = unsafe putchar(code + limit); unsafe exit(limit - 30); };
+    if (steps == 12) { unsafe { _ = fflush(null); } stop(35); } // prints: A
+    return 1;
+}
+extern "C" { int32 putchar(int32 c); void exit(int32 code); int32 fflush(?*void file); }
+resource struct Log {
+    int32 count;
+    void close(self) { _ = self.count; }
+}
+int32 mixed() { var x = 1; val f = int32() { x = x * 10; return x; }; x += f(); return x; }
+[4]int32 makeTable() {
+    var result = [0; 4];
+    var step = 0;
+    val next = void(usize i) { step += 1; result[i] = step * cast<int32>(i) * 10; if (step == 3) { step = 1; } };
+    next(0); next(1); next(2);
+    next(2);
+    return result;
+}
+[4]int32 table = makeTable();
+T largest<T : Ordered>([3]T items) {
+    var best = items[0];
+    each2(items[..], void(*T item) { if (best.isLessThan(item)) { best = *item; } });
+    return best;
+}
+void each2<T>([]T items, capturing void(*T) action) { for (*item in items) { action(item); } }
+struct Pair<T : Copyable> {
+    T a;
+    T b;
+    T total(*self, T start) {
+        var T total = start;
+        val add = void(T x) { comptime if (typeInfo<T>().kind == .Float) { total = cast<T>(cast<float64>(total) + cast<float64>(x)); } };
+        add(self.a); add(self.b);
+        return total;
+    }
+}

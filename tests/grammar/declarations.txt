@@ -33,3 +33,4 @@ pub uint32 maxUsers = 1000;
 var ?*Node root = null;
 test "adds" { expect(add(1, 2) == 3); }
 comptime { check(); }
+capturing int32()(capturing void(), int32) make(capturing int32() action) { return action; }

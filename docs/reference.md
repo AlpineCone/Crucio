@@ -80,6 +80,8 @@ A function type is a declaration with its names removed. `*Node(int32)` therefor
 ?(void(int32)) onResize = null;
 ```
 
+`capturing` in front of a function type allows functions that use variables around them, see 6.1: `capturing bool(*Person)`. Where a prefix stands before it, it needs parentheses too.
+
 `?*T` and an optional function have the size of a plain pointer. Pointers and slices are never null.
 
 `*T` promises only that you cannot write through it. Somebody else may hold a `*var T` to the same value.
@@ -88,6 +90,7 @@ A function type is a declaration with its names removed. `*Node(int32)` therefor
 
 These happen without being written:
 
+- A function to a capturing one with the same parameters and result
 - An integer to a wider integer that holds every value of the first, such as `uint8` to `int16`. The same rule applies between floats.
 - `uint8`, `uint16` and `uint32` to `usize`, and `usize` to `uint64` or `uint128`. `int8`, `int16`, `int32`, `uint8` and `uint16` to `isize`, and `isize` to `int64` or `int128`. These hold on 32-bit and 64-bit systems alike, so `uint64` to `usize` needs a `cast`.
 - `*var T` to `*T`, and `[]var T` to `[]T`.
@@ -298,9 +301,25 @@ val found = people.find(bool(*Person person) { return person.age > limit; });
 
 An inline function is a declaration without a name. It never allocates.
 
-- It may use immutable and mutable locals around it. Those are captured by reference.
-- One that captures follows the rules for scoped pointers in 9.2: it can be passed down, but not stored, returned or given to C.
-- One that captures nothing is an ordinary function value.
+- One that uses nothing around it is an ordinary function value, and its type is an ordinary function type such as `bool(*Person)`.
+- It may use immutable and mutable locals around it, and `self`. Those are captured by reference: it sees later changes, and its own changes are seen outside. Its type is then a capturing one, `capturing bool(*Person)`.
+- A capturing function follows the rules for scoped pointers in 9.2, so it cannot outlive what it uses. C cannot take one.
+- A resource around it can be used, but not used up, because the function may run more than once.
+- What an inline function is given may be gone after the call, so it cannot keep that in a variable around it.
+
+A parameter of a capturing type takes both kinds, so most functions that call what they are given should have one:
+
+```crucio
+usize count<T>([]T items, capturing bool(*T) isWanted) {
+    var usize total = 0;
+    for (*item in items) {
+        if (isWanted(item)) { total += 1; }
+    }
+    return total;
+}
+```
+
+A capturing function is as large as two pointers, one to the code and one to what it uses. An ordinary one is a single pointer, as in C.
 
 ## 7. Types you define
 

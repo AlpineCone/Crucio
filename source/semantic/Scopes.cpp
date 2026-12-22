@@ -481,7 +481,8 @@ private:
             if (reach.shortest > lifetime && !inUnsafe) {
                 report(value->range,
                        std::format("'{}' would keep a pointer to '{}', which is gone earlier", place.root->name, name(reach)),
-                       std::format("declare '{}' where '{}' is declared, or before it", name(reach), place.root->name));
+                       isPassed(reach) ? "what an inline function is given may be gone after the call"
+                                       : std::format("declare '{}' where '{}' is declared, or before it", name(reach), place.root->name));
                 return;
             }
             update(variables[place.root], reach);
@@ -500,6 +501,10 @@ private:
         }
     }
 
+    /// Whether this is about what an inline function was given.
+    bool isPassed(const Reach& reach) {
+        return reach.source != nullptr && reach.shortest != caller && reach.shortest == variables[reach.source].passed;
+    }
     static std::string_view name(const Reach& reach) { return reach.source != nullptr ? reach.source->name : "this"; }
 
     /// Reports a value that goes to a place where only what lives always may be.

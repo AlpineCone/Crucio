@@ -115,3 +115,7 @@ if (event.type == sdl.quit) { return; }
 val e = Event { type = 3, in = 4 };
 f(a, b,);
 val f = max<int32>;
+capturing bool(*Person) isWanted = f;
+?(capturing void()) action = null;
+val f = capturing int32(int32)(int32 x) { return g; };
+List<capturing int32(int32)> functions = make();
