@@ -34,14 +34,21 @@ const llvm::fltSemantics& semanticsOf(const Type* type) {
 
 class Checker {
 public:
-    Checker(const SyntaxTree& tree, Diagnostics& diagnostics, Program& program)
-        : tree(tree), diagnostics(diagnostics), program(program), types(program.types) {}
+    Checker(ModuleSet& set, Program& program) : set(set), program(program), types(program.types) {}
 
     void run() {
-        program.file = tree.file;
-        declareAll();
-        for (auto& [name, symbol] : symbols) {
-            resolveAlias(name, symbol);
+        program.file = set.modules[0].file.get();
+        for (Module& item : set.modules) {
+            module = &item;
+            for (const Node* node : item.tree.items) {
+                declareItem(node, false);
+            }
+        }
+        for (Module& item : set.modules) {
+            module = &item;
+            for (auto& [name, symbol] : symbols()) {
+                resolveAlias(name, symbol);
+            }
         }
         for (StructInfo& info : program.structs) {
             resolveStruct(info);
@@ -49,8 +56,9 @@ public:
         for (EnumInfo& info : program.enums) {
             resolveEnum(info);
         }
-        for (const auto& [type, range] : pendingArrays) {
-            checkArraySize(type, range);
+        for (const PendingArray& array : pendingArrays) {
+            module = array.module;
+            checkArraySize(array.type, array.range);
         }
         structsDone = true;
         for (StructInfo& info : program.structs) {
@@ -59,19 +67,20 @@ public:
         for (Function& function : program.functions) {
             resolveSignature(function);
         }
-        for (auto& [declaration, global] : globalDeclarations) {
-            resolveGlobal(*global);
+        for (Global& global : program.globals) {
+            resolveGlobal(global);
         }
         // By index, because sets of errors may be added while this runs.
         for (size_t i = 0; i < program.functions.size(); ++i) {
             checkBody(program.functions[i]);
         }
+        module = &set.modules[0];
         checkMain();
+        reportUnusedImports();
     }
 
 private:
-    const SyntaxTree& tree;
-    Diagnostics& diagnostics;
+    ModuleSet& set;
     Program& program;
     TypeTable& types;
 
@@ -81,19 +90,49 @@ private:
         Global* global = nullptr;
         const Type* type = nullptr;
         const AliasDecl* alias = nullptr;
+        const ImportDecl* import = nullptr;
+        bool isPublic = false;
         SourceRange range{};
         bool isBusy = false;
+        bool isUsed = false;
     };
-    std::map<std::string_view, Symbol> symbols;
-    std::vector<std::pair<const GlobalDecl*, Global*>> globalDeclarations;
+    using Symbols = std::map<std::string_view, Symbol>;
+    std::map<const Module*, Symbols> symbolsOf;
+    Module* module = nullptr; ///< Where the code being checked is.
+    Symbols& symbols() { return symbolsOf[module]; }
+
+    /// Moves to the place of a declaration, and back at the end of the scope.
+    class Visit {
+    public:
+        Visit(Checker& checker, Module* module, TypeInfo* type)
+            : checker(checker), outerModule(std::exchange(checker.module, module)),
+              outerType(std::exchange(checker.currentType, type)) {}
+        Visit(const Visit&) = delete;
+        Visit& operator=(const Visit&) = delete;
+        ~Visit() {
+            checker.module = outerModule;
+            checker.currentType = outerType;
+        }
+
+    private:
+        Checker& checker;
+        Module* outerModule;
+        TypeInfo* outerType;
+    };
+
+    struct PendingArray {
+        const Type* type;
+        SourceRange range;
+        Module* module;
+    };
     /// Array types met before all structs were known, whose size is still to be
     /// checked.
-    std::vector<std::pair<const Type*, SourceRange>> pendingArrays;
+    std::vector<PendingArray> pendingArrays;
     bool structsDone = false;
     std::map<std::vector<const Type*>, const Type*> errorSets;
     /// How many bodies are being checked, each because the last one needs its errors.
     int bodyDepth = 0;
-    std::map<const Global*, bool> globalsDone; ///< False while being resolved.
+    std::map<std::string_view, const Function*> exported;
     TypeInfo* currentType = nullptr;
     /// The expression that is being called, rather than used as a value.
     const Node* calledNode = nullptr;
@@ -101,21 +140,21 @@ private:
     // ------------------------------------------------------------ helpers
 
     SourceRange rangeOf(const Node* node) const {
-        const auto& tokens = tree.source.tokens;
+        const auto& tokens = module->tree.source.tokens;
         const uint32_t begin = tokens[node->firstToken].range.begin;
         if (node->endToken <= node->firstToken) {
             return {begin, begin};
         }
         return {begin, tokens[node->endToken - 1].range.end};
     }
-    SourceRange rangeOf(const Name& name) const { return tree.source.tokens[name.token].range; }
+    SourceRange rangeOf(const Name& name) const { return module->tree.source.tokens[name.token].range; }
 
     template <typename... Parts>
     void error(SourceRange range, std::format_string<Parts...> message, Parts&&... parts) {
-        diagnostics.error(range, std::format(message, std::forward<Parts>(parts)...));
+        module->diagnostics.error(range, std::format(message, std::forward<Parts>(parts)...));
     }
     void errorWithHint(SourceRange range, std::string message, std::string hint) {
-        diagnostics.error(range, std::move(message), std::move(hint));
+        module->diagnostics.error(range, std::move(message), std::move(hint));
     }
     void unsupported(const Node* node, std::string_view what) {
         errorWithHint(rangeOf(node), std::format("{} not supported by the compiler yet", what),
@@ -138,7 +177,7 @@ private:
     }
     /// Stands for code that was already reported.
     Expr* errorExpr(SourceRange range) {
-        if (!diagnostics.hasErrors()) {
+        if (!module->diagnostics.hasErrors() && !set.hasErrors()) {
             // Never lets code through that the compiler did not understand.
             error(range, "this is a bug in the compiler: it cannot check this code");
         }
@@ -185,9 +224,9 @@ private:
             error(symbol.range, "'{}' is the name of a built-in function", name.text);
             return;
         }
-        const auto [found, isNew] = symbols.emplace(name.text, symbol);
+        const auto [found, isNew] = symbols().emplace(name.text, symbol);
         if (!isNew) {
-            const uint32_t line = tree.file->lineColumn(found->second.range.begin).line;
+            const uint32_t line = module->file->lineColumn(found->second.range.begin).line;
             error(symbol.range, "'{}' is already declared on line {}", name.text, line);
         }
     }
@@ -200,12 +239,6 @@ private:
         }
     }
 
-    void declareAll() {
-        for (const Node* item : tree.items) {
-            declareItem(item, false);
-        }
-    }
-
     void declareItem(const Node* item, bool isExtern) {
         switch (item->kind) {
         case NodeKind::ErrorNode: break;
@@ -213,7 +246,7 @@ private:
             const auto& declaration = *as<FunctionDecl>(item);
             Function* function = declareFunction(declaration, nullptr, isExtern);
             if (declaration.name) {
-                declare(declaration.name, {.function = function});
+                declare(declaration.name, {.function = function, .isPublic = declaration.modifiers.isPublic});
             }
             break;
         }
@@ -234,9 +267,10 @@ private:
             StructInfo& info = program.structs.emplace_back();
             info.name = declaration.name.text;
             info.declaration = &declaration;
+            info.module = module;
             info.type = types.structure(info.name, &info);
             if (declaration.name) {
-                declare(declaration.name, {.type = info.type});
+                declare(declaration.name, {.type = info.type, .isPublic = declaration.modifiers.isPublic});
             }
             break;
         }
@@ -254,9 +288,10 @@ private:
             EnumInfo& info = program.enums.emplace_back();
             info.name = declaration.name.text;
             info.declaration = &declaration;
+            info.module = module;
             info.type = types.enumeration(info.name, &info);
             if (declaration.name) {
-                declare(declaration.name, {.type = info.type});
+                declare(declaration.name, {.type = info.type, .isPublic = declaration.modifiers.isPublic});
             }
             break;
         }
@@ -266,9 +301,10 @@ private:
             Global& global = program.globals.emplace_back();
             global.name = declaration.name.text;
             global.isMutable = declaration.isMutable;
-            globalDeclarations.emplace_back(&declaration, &global);
+            global.declaration = &declaration;
+            global.module = module;
             if (declaration.name) {
-                declare(declaration.name, {.global = &global});
+                declare(declaration.name, {.global = &global, .isPublic = declaration.modifiers.isPublic});
             }
             break;
         }
@@ -280,7 +316,7 @@ private:
                 break;
             }
             if (declaration.name) {
-                declare(declaration.name, {.alias = &declaration});
+                declare(declaration.name, {.alias = &declaration, .isPublic = declaration.modifiers.isPublic});
             }
             break;
         }
@@ -289,8 +325,15 @@ private:
                 declareItem(member, true);
             }
             break;
-        case NodeKind::ImportDecl:
-        case NodeKind::HeaderImportDecl: unsupported(item, "imports are"); break;
+        case NodeKind::ImportDecl: {
+            const auto& declaration = *as<ImportDecl>(item);
+            const Name& name = declaration.alias ? declaration.alias : declaration.path.back();
+            if (name) {
+                declare(name, {.import = &declaration, .isPublic = declaration.modifiers.isPublic});
+            }
+            break;
+        }
+        case NodeKind::HeaderImportDecl: unsupported(item, "imports of C headers are"); break;
         case NodeKind::UnionDecl: unsupported(item, "unions are"); break;
         case NodeKind::InterfaceDecl: unsupported(item, "interfaces are"); break;
         case NodeKind::TestDecl: unsupported(item, "tests are"); break;
@@ -304,12 +347,15 @@ private:
         function.name = declaration.name.text;
         function.declaration = &declaration;
         function.owner = owner;
+        function.module = module;
+        function.file = module->file.get();
+        function.isPublic = declaration.modifiers.isPublic;
         isExtern |= declaration.externToken != 0;
         function.isExtern = isExtern && declaration.body == nullptr;
         function.isExported = isExtern && declaration.body != nullptr;
         function.linkName = isExtern ? std::string(function.name)
-                            : owner  ? std::format("crucio.{}.{}", owner->name, function.name)
-                                     : std::format("crucio.{}", function.name);
+                            : owner  ? std::format("{}.{}.{}", module->name, owner->name, function.name)
+                                     : std::format("{}.{}", module->name, function.name);
         return &function;
     }
 
@@ -335,7 +381,7 @@ private:
             }
             const Type* type = types.array(element, *length);
             if (!structsDone) {
-                pendingArrays.emplace_back(type, rangeOf(node));
+                pendingArrays.push_back({type, rangeOf(node), module});
                 return type;
             }
             return checkArraySize(type, rangeOf(node)) ? type : types.error;
@@ -396,11 +442,142 @@ private:
             return;
         }
         symbol.isBusy = true;
-        TypeInfo* const outer = std::exchange(currentType, nullptr);
+        const Visit visit(*this, module, nullptr);
         const Type* target = resolveType(symbol.alias->target);
-        currentType = outer;
         if (symbol.type == nullptr) {
             symbol.type = target;
+        }
+    }
+
+    // ------------------------------------------------------------ other modules
+
+    /// The module that an import in the current one stands for. Null if the
+    /// import failed, which was reported then.
+    Module* follow(Symbol& symbol) {
+        symbol.isUsed = true;
+        const auto found = module->imports.find(symbol.import);
+        return found != module->imports.end() ? found->second : nullptr;
+    }
+
+    /// Finds a public name of another module, or reports that there is none.
+    Symbol* findIn(Module& other, const Name& name) {
+        Symbols& names = symbolsOf[&other];
+        const auto found = names.find(name.text);
+        if (found == names.end()) {
+            error(rangeOf(name), "the module '{}' has no '{}'", other.name, name.text);
+            return nullptr;
+        }
+        if (!found->second.isPublic) {
+            errorWithHint(rangeOf(name), std::format("'{}' is private to the module '{}'", name.text, other.name),
+                          "write 'pub' before its declaration");
+            return nullptr;
+        }
+        return &found->second;
+    }
+
+    /// What an expression such as `user` or `app.user` says about modules.
+    struct ModulePath {
+        bool isModule = false;
+        Module* module = nullptr; ///< Null after an error.
+    };
+    ModulePath asModule(const Node* node) {
+        if (const auto* name = as<NameExpr>(node)) {
+            const auto found = symbols().find(name->name.text);
+            if (found == symbols().end() || found->second.import == nullptr) {
+                return {};
+            }
+            return {true, follow(found->second)};
+        }
+        const auto* member = as<MemberExpr>(node);
+        if (member == nullptr) {
+            return {};
+        }
+        const ModulePath base = asModule(member->base);
+        if (base.module == nullptr || !member->name) {
+            return base;
+        }
+        // Not every member of a module is a module, so nothing is reported.
+        const auto found = symbolsOf[base.module].find(member->name.text);
+        if (found == symbolsOf[base.module].end() || found->second.import == nullptr || !found->second.isPublic) {
+            return {};
+        }
+        const Visit visit(*this, base.module, nullptr);
+        return {true, follow(found->second)};
+    }
+
+    /// Something that `node` names in another module.
+    struct Outside {
+        bool isOutside = false;   ///< Whether it names anything there.
+        Symbol* symbol = nullptr; ///< Null after an error.
+        Module* module = nullptr;
+    };
+    Outside asOutside(const Node* node) {
+        const auto* member = as<MemberExpr>(node);
+        const ModulePath path = member != nullptr ? asModule(member->base) : ModulePath{};
+        if (!path.isModule) {
+            return {};
+        }
+        if (path.module == nullptr || !member->name) {
+            return {true, nullptr, nullptr};
+        }
+        return {true, findIn(*path.module, member->name), path.module};
+    }
+
+    const Type* typeOf(Symbol& symbol, const Name& name, Module* where) {
+        {
+            const Visit visit(*this, where, nullptr);
+            resolveAlias(name.text, symbol);
+        }
+        if (symbol.type == nullptr) {
+            error(rangeOf(name), "'{}' is not a type", name.text);
+            return types.error;
+        }
+        return symbol.type;
+    }
+
+    /// `module.Type`
+    const Type* resolvePath(const NamedType& named) {
+        if (!named.arguments.empty()) {
+            unsupported(&named, "generic types are");
+            return types.error;
+        }
+        Module* where = module;
+        for (size_t i = 0; i + 1 < named.path.size(); ++i) {
+            const Name& name = named.path[i];
+            Symbol* symbol = nullptr;
+            if (i > 0) {
+                symbol = findIn(*where, name);
+            } else if (const auto found = symbols().find(name.text); found != symbols().end()) {
+                symbol = &found->second;
+            } else {
+                error(rangeOf(name), "there is no module '{}' here", name.text);
+            }
+            if (symbol == nullptr) {
+                return types.error;
+            }
+            if (symbol->import == nullptr) {
+                error(rangeOf(name), "'{}' is not a module", name.text);
+                return types.error;
+            }
+            const Visit visit(*this, where, nullptr);
+            where = follow(*symbol);
+            if (where == nullptr) {
+                return types.error;
+            }
+        }
+        const Name& name = named.path.back();
+        if (!name) {
+            return types.error;
+        }
+        Symbol* symbol = findIn(*where, name);
+        return symbol != nullptr ? typeOf(*symbol, name, where) : types.error;
+    }
+
+    /// Reports the use of a private field or method outside of its module.
+    void checkAccess(bool isPublic, const TypeInfo& info, const Name& name) {
+        if (!isPublic && info.module != module && info.module != nullptr) {
+            errorWithHint(rangeOf(name), std::format("'{}' is private to the module '{}'", name.text, info.module->name),
+                          "write 'pub' before its declaration");
         }
     }
 
@@ -410,8 +587,7 @@ private:
             return types.error;
         }
         if (named.path.size() > 1) {
-            unsupported(&named, "names from other modules are");
-            return types.error;
+            return resolvePath(named);
         }
         if (name.text == "vector") {
             unsupported(&named, "vectors are");
@@ -435,8 +611,8 @@ private:
             }
             return builtin;
         }
-        const auto found = symbols.find(name.text);
-        if (found == symbols.end()) {
+        const auto found = symbols().find(name.text);
+        if (found == symbols().end()) {
             std::string hint = suggestType(name.text);
             errorWithHint(rangeOf(&named), std::format("there is no type '{}'", name.text), hint);
             return types.error;
@@ -513,7 +689,7 @@ private:
             return;
         }
         info.state = State::Busy;
-        TypeInfo* const outer = std::exchange(currentType, &info);
+        const Visit visit(*this, info.module, &info);
         const EnumDecl& declaration = *info.declaration;
         const Type* named = nullptr;
         for (const Node* base : declaration.bases) {
@@ -549,7 +725,6 @@ private:
             named = nullptr;
         }
         finishEnum(info, variants, values, named);
-        currentType = outer;
     }
 
     void declareVariant(const VariantDecl& declaration, EnumInfo& info, const Type* named,
@@ -635,7 +810,8 @@ private:
         }
         // In the order of declaration, so the same errors always give one type.
         std::ranges::sort(members, {}, [&](const Type* type) {
-            return std::pair(type->enumeration->declaration->firstToken, type);
+            return std::tuple(std::string_view(type->enumeration->module->name),
+                              type->enumeration->declaration->firstToken);
         });
         const Type*& type = errorSets[members];
         if (type != nullptr) {
@@ -671,7 +847,7 @@ private:
             return;
         }
         info.state = State::Busy;
-        TypeInfo* const outer = std::exchange(currentType, &info);
+        const Visit visit(*this, info.module, &info);
         std::vector<Field> fields;
         for (const Node* member : info.declaration->members) {
             if (const auto* method = as<FunctionDecl>(member)) {
@@ -683,7 +859,8 @@ private:
                 continue;
             }
             checkModifiers(declaration->modifiers);
-            Field field{declaration->name.text, resolveValueType(declaration->type, "a field is"), nullptr};
+            Field field{declaration->name.text, resolveValueType(declaration->type, "a field is"), nullptr,
+                        declaration->modifiers.isPublic};
             if (std::ranges::contains(fields, field.name, &Field::name)) {
                 error(rangeOf(declaration->name), "'{}' already has a field '{}'", info.name, field.name);
                 continue;
@@ -701,7 +878,6 @@ private:
         }
         info.fields = program.arena.copy(fields);
         info.state = State::Done;
-        currentType = outer;
     }
 
     /// Makes sure that the size of a struct used by value is known, or reports
@@ -732,7 +908,7 @@ private:
             return;
         }
         info.defaults = State::Busy;
-        TypeInfo* const outer = std::exchange(currentType, &info);
+        const Visit visit(*this, info.module, &info);
         for (const Node* member : info.declaration->members) {
             const auto* field = as<FieldDecl>(member);
             if (field == nullptr || field->defaultValue == nullptr) {
@@ -746,7 +922,6 @@ private:
             }
         }
         info.defaults = State::Done;
-        currentType = outer;
     }
 
     void resolveSignature(Function& function) {
@@ -755,7 +930,7 @@ private:
         }
         function.signature = State::Busy;
         const FunctionDecl& declaration = *function.declaration;
-        TypeInfo* const outer = std::exchange(currentType, function.owner);
+        const Visit visit(*this, function.module, function.owner);
         if (!declaration.generics.empty()) {
             unsupported(&declaration, "generic functions are");
         }
@@ -810,7 +985,7 @@ private:
                     error(rangeOf(parameter.name), "there are two parameters named '{}'", local->name);
                 }
             }
-            if (symbols.contains(local->name)) {
+            if (symbols().contains(local->name)) {
                 error(rangeOf(parameter.name), "'{}' is already the name of something in this module",
                       local->name);
             }
@@ -825,6 +1000,9 @@ private:
         if (function.isExtern || function.isExported) {
             if (function.linkName == "main") {
                 error(rangeOf(declaration.name), "the name 'main' is used by the start of the program");
+            } else if (function.isExported && !exported.emplace(function.linkName, &function).second) {
+                error(rangeOf(declaration.name), "another module has an extern function named '{}' as well",
+                      function.name);
             }
         }
         if (function.isExtern || function.isExported) {
@@ -833,7 +1011,6 @@ private:
             errorWithHint(rangeOf(declaration.name), std::format("'{}' has no body", function.name),
                           "write 'extern \"C\"' before it if it is defined in C");
         }
-        currentType = outer;
     }
 
     const Type* selfType(const Function& function, Parameter::Kind kind) {
@@ -890,14 +1067,12 @@ private:
     }
 
     void resolveGlobal(Global& global) {
-        const auto [state, isNew] = globalsDone.emplace(&global, false);
-        if (!isNew) {
+        if (global.state != State::New) {
             return;
         }
-        const auto entry = std::ranges::find(globalDeclarations, &global,
-                                             &std::pair<const GlobalDecl*, Global*>::second);
-        const GlobalDecl& declaration = *entry->first;
-        TypeInfo* const outer = std::exchange(currentType, nullptr);
+        global.state = State::Busy;
+        const GlobalDecl& declaration = *global.declaration;
+        const Visit visit(*this, global.module, nullptr);
         const Type* wanted = declaration.type != nullptr
                                  ? resolveValueType(declaration.type, "a global is")
                                  : nullptr;
@@ -906,13 +1081,27 @@ private:
         if (wanted == nullptr) {
             global.type = global.value->type;
         }
-        globalsDone[&global] = true;
-        currentType = outer;
+        global.state = State::Done;
+    }
+
+    void reportUnusedImports() {
+        for (Module& item : set.modules) {
+            // With an error somewhere, the use may just not have been reached.
+            if (set.hasErrors()) {
+                return;
+            }
+            for (const auto& [name, symbol] : symbolsOf[&item]) {
+                if (symbol.import != nullptr && !symbol.isUsed && !symbol.isPublic) {
+                    item.diagnostics.warning(symbol.range, std::format("the import '{}' is not used", name),
+                                             "remove it");
+                }
+            }
+        }
     }
 
     void checkMain() {
-        const auto found = symbols.find("main");
-        if (found == symbols.end() || found->second.function == nullptr) {
+        const auto found = symbols().find("main");
+        if (found == symbols().end() || found->second.function == nullptr) {
             return;
         }
         Function* main = found->second.function;
@@ -1102,7 +1291,7 @@ private:
         }
         if (findLocal(name.text) != nullptr) {
             error(rangeOf(name), "'{}' is already declared in this function", name.text);
-        } else if (symbols.contains(name.text)) {
+        } else if (symbols().contains(name.text)) {
             error(rangeOf(name), "'{}' is already the name of something in this module", name.text);
         } else if (types.find(name.text) != nullptr || isBuiltinFunction(name.text)) {
             error(rangeOf(name), "'{}' is a built-in name", name.text);
@@ -1120,7 +1309,7 @@ private:
         function.check = State::Busy;
         // This may happen in the middle of another body.
         const Body outerBody = std::exchange(body, Body{});
-        TypeInfo* const outerType = std::exchange(currentType, function.owner);
+        const Visit visit(*this, function.module, function.owner);
         const Node* const outerCalled = std::exchange(calledNode, nullptr);
         ++bodyDepth;
         body.function = &function;
@@ -1150,7 +1339,6 @@ private:
         function.check = State::Done;
         --bodyDepth;
         body = outerBody;
-        currentType = outerType;
         calledNode = outerCalled;
     }
 
@@ -1195,11 +1383,11 @@ private:
             stmt->onErrorOnly = defer.onErrorOnly;
             const int outer = std::exchange(body.deferLoops, static_cast<int>(body.loops.size()));
             const Facts before = body.present;
-            const size_t errorCount = diagnostics.all().size();
+            const size_t errorCount = module->diagnostics.all().size();
             stmt->body = checkStatement(defer.body);
             if (!body.isReachable) {
                 // A jump out of it was reported already.
-                if (diagnostics.all().size() == errorCount) {
+                if (module->diagnostics.all().size() == errorCount) {
                     error(range, "a 'defer' must reach its end");
                 }
                 body.isReachable = true;
@@ -1848,6 +2036,8 @@ private:
             hint = std::format("write 'cast<{}>(...)' to convert it with a check", toString(type));
         } else if (from->is(TypeKind::Array) && type->is(TypeKind::Slice) && from->element == type->element) {
             hint = type->isMutable ? "write '&var name[..]'" : "write 'name[..]'";
+        } else if (toString(from) == toString(type)) {
+            hint = "they have the same name, but are from different modules";
         } else if (type->is(TypeKind::Pointer) && type->element == from) {
             hint = type->isMutable ? "write '&var' before it" : "write '&' before it";
         }
@@ -1996,18 +2186,21 @@ private:
 
     /// Checks an expression whose address or declared type matters.
     Expr* checkPlace(const Node* node) {
-        const auto* name = as<NameExpr>(node);
-        if (name != nullptr && findLocal(name->name.text) == nullptr) {
-            const auto found = symbols.find(name->name.text);
-            if (found != symbols.end() && found->second.global != nullptr) {
-                // A constant is a value elsewhere, but here its address counts.
-                Expr* value = globalValue(*found->second.global, rangeOf(node));
-                if (value->kind != ExprKind::Error && value->kind != ExprKind::Global) {
-                    value = make(ExprKind::Global, found->second.global->type, rangeOf(node));
-                    value->global = found->second.global;
-                }
-                return value;
+        const Symbol* symbol = nullptr;
+        if (const auto* name = as<NameExpr>(node); name != nullptr && findLocal(name->name.text) == nullptr) {
+            const auto found = symbols().find(name->name.text);
+            symbol = found != symbols().end() ? &found->second : nullptr;
+        } else if (const Outside outside = asOutside(node); outside.isOutside) {
+            symbol = outside.symbol;
+        }
+        if (symbol != nullptr && symbol->global != nullptr) {
+            // A constant is a value elsewhere, but here its address counts.
+            Expr* value = globalValue(*symbol->global, rangeOf(node));
+            if (value->kind != ExprKind::Error && value->kind != ExprKind::Global) {
+                value = make(ExprKind::Global, symbol->global->type, rangeOf(node));
+                value->global = symbol->global;
             }
+            return value;
         }
         Expr* value = checkValue(node, nullptr);
         return value->kind == ExprKind::Convert && value->conversion == Conversion::Unwrap ? value->a : value;
@@ -2516,9 +2709,9 @@ private:
             return types.never;
         }
         const auto canBecome = [&](Expr* value, const Type* type) {
-            const size_t before = diagnostics.all().size();
+            const size_t before = module->diagnostics.all().size();
             const Expr* result = value->isUntyped ? value : tryCoerce(value, type);
-            return result != nullptr && diagnostics.all().size() == before;
+            return result != nullptr && module->diagnostics.all().size() == before;
         };
         const Type* type = wanted;
         const bool allFit = type != nullptr && std::ranges::all_of(values, [&](Expr** value) {
@@ -2558,7 +2751,7 @@ private:
 
     Expr* checkLiteral(const LiteralExpr& node) {
         const SourceRange range = rangeOf(&node);
-        const std::string_view text = tree.file->text(range);
+        const std::string_view text = module->file->text(range);
         switch (node.literal) {
         case TokenKind::True: return booleanExpr(true, range);
         case TokenKind::False: return booleanExpr(false, range);
@@ -2685,8 +2878,8 @@ private:
             error(range, "'{}' is built in and can only be called", name);
             return errorExpr(range);
         }
-        const auto found = symbols.find(name);
-        if (found == symbols.end()) {
+        const auto found = symbols().find(name);
+        if (found == symbols().end()) {
             error(range, "there is no '{}' here", name);
             return errorExpr(range);
         }
@@ -2694,14 +2887,20 @@ private:
             unsupported(&node, "generic functions are");
             return errorExpr(range);
         }
-        const Symbol& symbol = found->second;
+        return symbolValue(found->second, node.name, &node);
+    }
+
+    Expr* symbolValue(Symbol& symbol, const Name& name, const Node* node) {
+        const SourceRange range = rangeOf(node);
         if (symbol.function != nullptr) {
-            return functionValue(*symbol.function, range, calledNode == &node);
+            return functionValue(*symbol.function, range, calledNode == node);
         }
         if (symbol.global != nullptr) {
             return globalValue(*symbol.global, range);
         }
-        error(range, "'{}' is a type, and a value is needed here", name);
+        symbol.isUsed = true;
+        error(range, "'{}' is a {}, and a value is needed here", name.text,
+              symbol.import != nullptr ? "module" : "type");
         return errorExpr(range);
     }
 
@@ -2738,7 +2937,7 @@ private:
 
     Expr* globalValue(Global& global, SourceRange range) {
         resolveGlobal(global);
-        if (!globalsDone[&global]) {
+        if (global.state != State::Done) {
             error(range, "the value of '{}' depends on itself", global.name);
             return errorExpr(range);
         }
@@ -2780,6 +2979,13 @@ private:
             checkValue(node.base, nullptr);
             return errorExpr(range);
         }
+        if (const Outside outside = asOutside(&node); outside.isOutside) {
+            if (!node.arguments.empty()) {
+                unsupported(&node, "generic functions are");
+                return errorExpr(range);
+            }
+            return outside.symbol != nullptr ? symbolValue(*outside.symbol, node.name, &node) : errorExpr(range);
+        }
         if (const Type* type = asTypeName(node.base)) {
             if (type->isError()) {
                 return errorExpr(range);
@@ -2787,6 +2993,7 @@ private:
             if (TypeInfo* info = infoOf(type)) {
                 const auto found = info->methods.find(name);
                 if (found != info->methods.end()) {
+                    checkAccess(found->second->isPublic, *info, node.name);
                     return functionValue(*found->second, range, calledNode == &node);
                 }
                 if (type->is(TypeKind::Enum)) {
@@ -2818,6 +3025,7 @@ private:
                     if (fields[i].type->isError()) {
                         return errorExpr(range);
                     }
+                    checkAccess(fields[i].isPublic, *type->structure, node.name);
                     Expr* field = make(ExprKind::Field, fields[i].type, range, base);
                     field->index = i;
                     return field;
@@ -2841,6 +3049,10 @@ private:
 
     /// The type that a name stands for, or null if it stands for a value.
     const Type* asTypeName(const Node* node) {
+        if (const Outside outside = asOutside(node); outside.symbol != nullptr) {
+            const bool isType = outside.symbol->type != nullptr || outside.symbol->alias != nullptr;
+            return isType ? typeOf(*outside.symbol, as<MemberExpr>(node)->name, outside.module) : nullptr;
+        }
         const auto* name = as<NameExpr>(node);
         if (name == nullptr || !name->arguments.empty() || findLocal(name->name.text) != nullptr) {
             return nullptr;
@@ -2851,8 +3063,8 @@ private:
         if (const Type* builtin = types.find(name->name.text)) {
             return builtin;
         }
-        const auto found = symbols.find(name->name.text);
-        if (found == symbols.end() || (found->second.type == nullptr && found->second.alias == nullptr)) {
+        const auto found = symbols().find(name->name.text);
+        if (found == symbols().end() || (found->second.type == nullptr && found->second.alias == nullptr)) {
             return nullptr;
         }
         NamedType* named = program.arena.create<NamedType>();
@@ -2971,13 +3183,14 @@ private:
         Expr* self = nullptr;
         Expr* callee = nullptr;
         if (const auto* member = as<MemberExpr>(node.callee);
-            member != nullptr && asTypeName(member->base) == nullptr) {
+            member != nullptr && !asModule(member->base).isModule && asTypeName(member->base) == nullptr) {
             Expr* base = settle(checkValue(member->base, nullptr));
             const Type* owner = base->type->is(TypeKind::Pointer) ? base->type->element : base->type;
             if (TypeInfo* info = infoOf(owner)) {
                 const auto found = info->methods.find(member->name.text);
                 if (found != info->methods.end()) {
                     Function& method = *found->second;
+                    checkAccess(method.isPublic, *info, member->name);
                     resolveSignature(method);
                     if (!member->arguments.empty()) {
                         unsupported(member, "generic functions are");
@@ -3926,6 +4139,7 @@ private:
                 continue;
             }
             const auto index = static_cast<size_t>(found - fields.begin());
+            checkAccess(found->isPublic, *type->structure, item.name);
             Expr* value = coerce(checkValue(item.value, found->type), found->type);
             if (given[index] != nullptr) {
                 error(rangeOf(item.name), "the field '{}' is given twice", item.name.text);
@@ -3939,8 +4153,10 @@ private:
                 given[i] = fields[i].defaultValue;
                 if (given[i] == nullptr && good) {
                     const bool isBusy = type->structure->defaults == State::Busy;
+                    const bool isHidden = !fields[i].isPublic && type->structure->module != module;
                     errorWithHint(range, std::format("the field '{}' needs a value", fields[i].name),
-                                  isBusy ? "the defaults of this struct are not known yet here" : "");
+                                  isHidden ? "it is private to another module, which must make this value"
+                                  : isBusy ? "the defaults of this struct are not known yet here" : "");
                     good = false;
                 }
             }
@@ -3956,8 +4172,8 @@ private:
 
 } // namespace
 
-void check(const SyntaxTree& tree, Diagnostics& diagnostics, Program& program) {
-    Checker(tree, diagnostics, program).run();
+void check(ModuleSet& set, Program& program) {
+    Checker(set, program).run();
 }
 
 } // namespace crucio

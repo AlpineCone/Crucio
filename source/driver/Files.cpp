@@ -3,7 +3,6 @@
 #include "text/SourceFile.h"
 
 #include <fstream>
-#include <iostream>
 #include <iterator>
 
 namespace crucio {
@@ -13,15 +12,7 @@ bool readSource(const std::string& path, std::string& text) {
     if (stream) {
         text.assign(std::istreambuf_iterator<char>(stream), {});
     }
-    if (!stream || stream.bad()) {
-        std::cerr << "crucio: cannot read '" << path << "'\n";
-        return false;
-    }
-    if (text.size() > SourceFile::maxSize) {
-        std::cerr << "crucio: '" << path << "' is too large\n";
-        return false;
-    }
-    return true;
+    return stream && !stream.bad() && text.size() <= SourceFile::maxSize;
 }
 
 } // namespace crucio

@@ -6,10 +6,20 @@
 namespace crucio {
 
 void Diagnostics::error(SourceRange range, std::string message, std::string hint) {
+    // Code may be looked at more than once.
+    if (!items.empty() && items.back().range.begin == range.begin && items.back().message == message) {
+        return;
+    }
     if (++errorCount > maxErrors) {
         return;
     }
     items.push_back({Severity::Error, range, std::move(message), std::move(hint)});
+}
+
+void Diagnostics::warning(SourceRange range, std::string message, std::string hint) {
+    if (items.size() < maxErrors) {
+        items.push_back({Severity::Warning, range, std::move(message), std::move(hint)});
+    }
 }
 
 std::string Diagnostics::render(const SourceFile& file) const {

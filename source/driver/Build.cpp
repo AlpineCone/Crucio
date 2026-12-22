@@ -4,7 +4,6 @@
 #include "backend/Linker.h"
 #include "driver/Files.h"
 #include "semantic/Checker.h"
-#include "syntax/Parser.h"
 
 #include <llvm/ADT/ScopeExit.h>
 #include <llvm/Support/FileSystem.h>
@@ -99,24 +98,20 @@ bool parseOptions(const std::vector<std::string>& arguments, bool runs, Options&
 
 /// Builds one program. `options.output` must be set.
 bool compile(const Options& options) {
-    std::string text;
-    if (!readSource(options.source, text)) {
-        return false;
+    ModuleSet set;
+    if (!loadModules(options.source, readSource, set)) {
+        return fail("cannot read '" + options.source + "'");
     }
-    const SourceFile file(options.source, std::move(text));
-    Diagnostics diagnostics;
-    SyntaxTree tree;
-    parse(file, diagnostics, tree, ParseMode::File);
     Program program(64);
     const llvm::Triple triple(options.target.triple.empty() ? llvm::sys::getDefaultTargetTriple()
                                                             : llvm::Triple::normalize(options.target.triple));
     program.hasFloat128 = !triple.isOSDarwin() && !triple.isOSWindows();
     // Broken syntax would only lead to more errors about the same places.
-    if (!diagnostics.hasErrors()) {
-        check(tree, diagnostics, program);
+    if (!set.hasSyntaxErrors()) {
+        check(set, program);
     }
-    std::cerr << diagnostics.render(file);
-    if (diagnostics.hasErrors()) {
+    std::cerr << set.render();
+    if (set.hasErrors()) {
         return false;
     }
     if (options.kind == Output::Executable && program.main == nullptr) {

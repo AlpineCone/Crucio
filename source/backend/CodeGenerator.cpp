@@ -68,8 +68,14 @@ public:
 
     std::unique_ptr<llvm::Module> run() {
         startDebugInfo();
-        for (const Function& function : program.functions) {
-            functions[&function] = declare(function);
+        // Functions with a body first, so declarations of the same C name in
+        // other modules refer to them.
+        for (const bool hasBody : {true, false}) {
+            for (const Function& function : program.functions) {
+                if ((function.body != nullptr) == hasBody) {
+                    functions[&function] = declare(function);
+                }
+            }
         }
         for (const Global& global : program.globals) {
             // A constant refers to functions and texts, but never to a global.
@@ -116,7 +122,7 @@ private:
     std::vector<std::pair<const Type*, llvm::Function*>> pendingComparisons;
     std::map<std::string, llvm::GlobalVariable*, std::less<>> strings;
     llvm::Function* trapFunction = nullptr;
-    llvm::DIFile* debugFile = nullptr;
+    std::map<const SourceFile*, llvm::DIFile*> debugFiles;
     llvm::DISubprogram* debugScope = nullptr;
 
     // The function being generated.
@@ -285,6 +291,11 @@ private:
 
     llvm::Function* declare(const Function& function) {
         const bool isVisible = function.isExtern || function.isExported;
+        if (function.isExtern) {
+            if (llvm::Function* known = module->getFunction(function.linkName)) {
+                return known;
+            }
+        }
         llvm::Function* result = llvm::Function::Create(
             signature(function.type, function.isVariadic),
             isVisible ? llvm::GlobalValue::ExternalLinkage : llvm::GlobalValue::InternalLinkage,
@@ -431,10 +442,7 @@ private:
         if (mode != BuildMode::Debug) {
             return;
         }
-        llvm::SmallString<256> path(program.file->path());
-        llvm::sys::fs::make_absolute(path);
-        debugFile = debug.createFile(llvm::sys::path::filename(path), llvm::sys::path::parent_path(path));
-        debug.createCompileUnit(llvm::DISourceLanguageName(llvm::dwarf::DW_LANG_C11), debugFile, "crucio", false,
+        debug.createCompileUnit(llvm::DISourceLanguageName(llvm::dwarf::DW_LANG_C11), debugFileOf(program.file), "crucio", false,
                                 "", 0, "", llvm::DICompileUnit::LineTablesOnly);
         module->addModuleFlag(llvm::Module::Warning, "Debug Info Version", llvm::DEBUG_METADATA_VERSION);
         if (module->getTargetTriple().isWindowsMSVCEnvironment()) {
@@ -444,11 +452,22 @@ private:
         }
     }
 
+    llvm::DIFile* debugFileOf(const SourceFile* file) {
+        llvm::DIFile*& result = debugFiles[file];
+        if (result == nullptr) {
+            llvm::SmallString<256> path(file->path());
+            llvm::sys::fs::make_absolute(path);
+            result = debug.createFile(llvm::sys::path::filename(path), llvm::sys::path::parent_path(path));
+        }
+        return result;
+    }
+
     void startDebugScope(const Function& function) {
-        if (debugFile == nullptr) {
+        if (mode != BuildMode::Debug) {
             return;
         }
-        const unsigned line = program.file->lineColumn(function.body->range.begin).line;
+        llvm::DIFile* debugFile = debugFileOf(function.file);
+        const unsigned line = function.file->lineColumn(function.body->range.begin).line;
         const std::string name = function.owner != nullptr
                                      ? std::format("{}.{}", function.owner->name, function.name)
                                      : std::string(function.name);
@@ -460,7 +479,7 @@ private:
 
     void setLocation(SourceRange range) {
         if (debugScope != nullptr) {
-            const LineColumn place = program.file->lineColumn(range.begin);
+            const LineColumn place = current->file->lineColumn(range.begin);
             builder.SetCurrentDebugLocation(
                 llvm::DILocation::get(context, place.line, place.column, debugScope));
         }
@@ -637,9 +656,9 @@ private:
     }
 
     void trap(SourceRange range, std::string_view message) {
-        const LineColumn place = program.file->lineColumn(range.begin);
+        const LineColumn place = current->file->lineColumn(range.begin);
         const std::string line =
-            std::format("{}:{}:{}: trap: {}\n", program.file->path(), place.line, place.column, message);
+            std::format("{}:{}:{}: trap: {}\n", current->file->path(), place.line, place.column, message);
         builder.CreateCall(trapHandler(), {text(line), size(line.size())})->setDoesNotReturn();
         builder.CreateUnreachable();
     }

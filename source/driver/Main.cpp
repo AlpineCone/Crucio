@@ -80,8 +80,26 @@ int run(const std::vector<std::string>& arguments) {
 
     bool failed = false;
     for (const std::string& path : paths) {
+#ifdef CRUCIO_HAS_BACKEND
+        if (command == "check" && mode == ParseMode::File) {
+            ModuleSet set;
+            if (!loadModules(path, readSource, set)) {
+                std::cerr << "crucio: cannot read '" << path << "'\n";
+                failed = true;
+                continue;
+            }
+            Program program(64);
+            if (!set.hasSyntaxErrors()) {
+                check(set, program);
+            }
+            std::cerr << set.render();
+            failed |= set.hasErrors();
+            continue;
+        }
+#endif
         std::string text;
         if (!readSource(path, text)) {
+            std::cerr << "crucio: cannot read '" << path << "'\n";
             failed = true;
             continue;
         }
@@ -89,12 +107,6 @@ int run(const std::vector<std::string>& arguments) {
         Diagnostics diagnostics;
         SyntaxTree tree;
         parse(file, diagnostics, tree, mode);
-#ifdef CRUCIO_HAS_BACKEND
-        if (command == "check" && mode == ParseMode::File && !diagnostics.hasErrors()) {
-            Program program(64);
-            check(tree, diagnostics, program);
-        }
-#endif
         std::cerr << diagnostics.render(file);
         failed |= diagnostics.hasErrors();
         if (command == "tree") {

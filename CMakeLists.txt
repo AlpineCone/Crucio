@@ -47,6 +47,7 @@ if(LLVMClangStatic_FOUND)
     source/backend/Linker.cpp
     source/driver/Build.cpp
     source/semantic/Checker.cpp
+    source/semantic/Module.cpp
     source/semantic/Types.cpp)
   target_link_libraries(crucioBackend PUBLIC crucioCompiler LLVMClangStatic::LLVMClangStatic)
   # As LLVM itself is built.

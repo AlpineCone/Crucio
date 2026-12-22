@@ -1,0 +1,3 @@
+import modules;
+pub int32 shared() { return 1; }
+pub int32 back() { return modules.shared(); }

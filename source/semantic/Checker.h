@@ -1,12 +1,12 @@
 #pragma once
 
 #include "semantic/Ir.h"
-#include "syntax/Parser.h"
+#include "semantic/Module.h"
 
 namespace crucio {
 
-/// Checks a parsed file and fills in its program. The program may be used only
-/// if no error was reported.
-void check(const SyntaxTree& tree, Diagnostics& diagnostics, Program& program);
+/// Checks parsed files and fills in their program. The program may be used only
+/// if no error was reported. It refers to the files, so they must outlive it.
+void check(ModuleSet& set, Program& program);
 
 } // namespace crucio

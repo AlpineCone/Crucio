@@ -21,6 +21,7 @@ struct Diagnostic {
 class Diagnostics {
 public:
     void error(SourceRange range, std::string message, std::string hint = {});
+    void warning(SourceRange range, std::string message, std::string hint = {});
 
     bool hasErrors() const { return errorCount != 0; }
     const std::vector<Diagnostic>& all() const { return items; }

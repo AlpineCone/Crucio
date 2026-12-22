@@ -1,0 +1,11 @@
+pub struct Thing { 
+    pub int32 open = 0;
+    int32 closed;
+    int32 quiet(*self) { return self.closed; }
+    int32 hush() { return 1; }
+}
+struct Secret {}
+int32 limit = 1;
+pub int32 fixed = 1;
+pub int32 open() { return 1; }
+pub Thing make() { return Thing { closed = 1 }; }

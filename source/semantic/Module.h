@@ -1,0 +1,43 @@
+#pragma once
+
+#include "syntax/Parser.h"
+
+#include <deque>
+#include <functional>
+#include <map>
+#include <memory>
+#include <string>
+#include <vector>
+
+namespace crucio {
+
+/// One parsed file of a program.
+struct Module {
+    std::string name; ///< As it is imported: `app.model.user`.
+    std::unique_ptr<SourceFile> file;
+    Diagnostics diagnostics;
+    SyntaxTree tree;
+    bool hasSyntaxErrors = false;
+    /// The modules it imports. Null after an import that failed.
+    std::map<const ImportDecl*, Module*> imports;
+};
+
+/// Reads a file. Returns false if that is not possible.
+using FileReader = std::function<bool(const std::string& path, std::string& text)>;
+
+/// All files of a program, found by following the imports of the first one.
+struct ModuleSet {
+    std::deque<Module> modules; ///< The first one is where the program starts.
+
+    bool hasErrors() const;
+    bool hasSyntaxErrors() const;
+    /// The errors and warnings of all files.
+    std::string render() const;
+};
+
+/// Parses a file and everything it imports. The names in an import are folders
+/// and a file below the folder of the first file. Returns false if the first
+/// file cannot be read. Errors in the files are in their diagnostics.
+bool loadModules(const std::string& path, const FileReader& read, ModuleSet& set);
+
+} // namespace crucio

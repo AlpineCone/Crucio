@@ -1,0 +1,45 @@
+// A program of several files, which import each other.
+import parts.shapes;
+import parts.counter as count;
+import parts.names.deep;
+extern "C" int32 printf(*char8 format, ...);
+extern "C" int32 fromElsewhere(int32 x);
+
+type Box = shapes.Box;
+shapes.Kind favorite = .Round(5);
+int32 doubled = count.step * 2;
+
+struct Pair { shapes.Box first; ?shapes.Box second = null; }
+
+!int32 volume(shapes.Box box) { return try box.volume() + try shapes.check(box.width); }
+// The same name as in another module.
+pub int32 shared() { return 100; }
+void number(int64 n) { _ = unsafe printf("%lld\n", n); }
+
+int32 main() {
+    val box = shapes.Box.make(2, 3);
+    number(box.width);                           // output: 2
+    number(volume(box) catch (e) -1);            // output: 8
+    number(volume(Box.make(0, 1)) catch (e) switch (e) { .Flat => -7, .Bad(x) => x, }); // output: -7
+    number(switch (favorite) { .Round(r) => r, .Square => 0, }); // output: 5
+    number(if (shapes.Kind.Square == .Square) 1 else 0); // output: 1
+    count.next();
+    count.next();
+    number(count.total);                         // output: 6
+    count.total = 40;
+    val p = &var count.total;
+    *p += 1;
+    number(count.read());                        // output: 41
+    number(doubled);                             // output: 6
+    number(shared() + deep.shared());            // output: 101
+    number(deep.back());                         // output: 100
+    number(count.shapes.check(4) catch (e) 0);   // output: 4
+    count.shapes.Box other = count.shapes.Box.make(1, 1);
+    number(other.width);                         // output: 1
+    number(fromElsewhere(4));                    // output: 8
+    val f = shapes.Box.make;
+    number(f(9, 9).width);                       // output: 9
+    val pair = Pair { first = box };
+    number(pair.first.width);                    // output: 2
+    return 0;
+}

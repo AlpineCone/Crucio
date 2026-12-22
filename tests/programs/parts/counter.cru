@@ -1,0 +1,5 @@
+pub import parts.shapes;
+pub int32 step = 3;
+pub var int32 total = 0;
+pub void next() { total += step; }
+pub int32 read() { return total; }

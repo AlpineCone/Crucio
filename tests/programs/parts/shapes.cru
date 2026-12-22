@@ -1,0 +1,21 @@
+import parts.names.deep;
+
+pub enum Kind { Round(int32 radius), Square }
+pub enum ShapeError { Flat, Bad(int32 size) }
+
+pub struct Box {
+    pub int32 width = 0;
+    int32 height = 0;
+
+    pub Box make(int32 width, int32 height) { return Box { width = width, height = height }; }
+    pub ShapeError!int32 volume(*self) {
+        if (self.width == 0) { fail .Flat; }
+        return self.area();
+    }
+    int32 area(*self) { return self.width * self.height * deep.shared(); }
+}
+pub ShapeError!int32 check(int32 n) {
+    if (n < 0) { fail .Bad(n); }
+    return n;
+}
+pub extern "C" int32 fromElsewhere(int32 x) { return x * 2; }

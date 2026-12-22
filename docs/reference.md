@@ -622,7 +622,7 @@ import app.model.user;
 pub import app.shared.colors;
 ```
 
-- `import app.model.user;` loads `app/model/user.cru` and makes `user` available. `as` changes the name.
+- `import app.model.user;` loads `app/model/user.cru` and makes `user` available. `as` changes the name. The path starts at the source folder of the project, or at the folder of the file that is built when there is no project.
 - Everything is private to its module unless marked `pub`. This includes fields and methods.
 - `pub import` also passes the module on to importers.
 - Modules may import each other. Unused imports are a warning.

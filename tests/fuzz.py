@@ -12,6 +12,7 @@ import pathlib
 import platform
 import random
 import re
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -77,6 +78,8 @@ def behavior(path, mode):
 
 def work(number, programs, broken, end, folder):
     chooser = random.Random(f"{seed} {number}")
+    # The modules that a test program imports.
+    shutil.copytree(TESTS / "programs" / "parts", os.path.join(folder, "parts"), dirs_exist_ok=True)
     tried = valid = 0
     problems = []
     path = os.path.join(folder, f"{number}.cru")

@@ -1,0 +1,31 @@
+import parts.hidden;
+import parts.missing;                             // error: there is no module 'parts.missing'
+import std.io;                                    // error: the standard library is not there yet
+import parts.hidden as again;
+import parts.other as hidden;                     // error: 'hidden' is already declared on line 1
+
+struct Thing { int32 x; }
+hidden.Secret secret = 1;                         // error: 'Secret' is private to the module 'parts.hidden'
+hidden.Nothing nothing = 1;                       // error: the module 'parts.hidden' has no 'Nothing'
+missing.Type unknown = 1;
+again.open.Type wrong = 1;                        // error: 'open' is not a module
+Thing.Type alsoWrong = 1;                         // error: 'Thing' is not a module
+gone.Type notThere = 1;                           // error: there is no module 'gone' here
+
+void main() {
+    var t = hidden.make();
+    t.open = 1;
+    t.closed = 2;                                 // error: 'closed' is private to the module 'parts.hidden'
+    _ = t.quiet();                                // error: 'quiet' is private to the module 'parts.hidden'
+    _ = hidden.Thing.hush();                      // error: 'hush' is private to the module 'parts.hidden'
+    _ = hidden.Thing { open = 1 };                // error: the field 'closed' needs a value
+    _ = hidden.Thing { open = 1, closed = 2 };    // error: 'closed' is private to the module 'parts.hidden'
+    Thing mine = t;                               // error: expected a Thing, found a Thing
+    _ = hidden;                                   // error: 'hidden' is a module, and a value is needed here
+    _ = hidden.Thing;                             // error: 'Thing' is a type, and a value is needed here
+    _ = hidden.limit;                             // error: 'limit' is private to the module 'parts.hidden'
+    _ = hidden.nowhere();                         // error: the module 'parts.hidden' has no 'nowhere'
+    hidden.fixed = 2;                             // error: 'fixed' is immutable
+    _ = missing.anything();
+    val hidden = 1;                               // error: already the name of something in this module
+}

@@ -15,7 +15,10 @@ namespace crucio {
 // final type, and every conversion and address is written out. Code generation
 // relies on that and reports no errors in the program.
 
+enum class State : uint8_t { New, Busy, Done };
+
 struct Function;
+struct Module;
 struct Stmt;
 
 struct Local {
@@ -31,19 +34,22 @@ struct Global {
     const Type* type = nullptr;
     bool isMutable = false;
     Expr* value = nullptr; ///< A constant.
+    const GlobalDecl* declaration = nullptr;
+    Module* module = nullptr;
+    State state = State::New;
 };
 
 struct Field {
     std::string_view name;
     const Type* type = nullptr;
     Expr* defaultValue = nullptr; ///< May be null.
+    bool isPublic = false;
 };
-
-enum class State : uint8_t { New, Busy, Done };
 
 /// What structs and enums have in common.
 struct TypeInfo {
     std::string_view name;
+    Module* module = nullptr;
     const Type* type = nullptr;
     std::map<std::string_view, Function*> methods;
     State state = State::New;
@@ -213,6 +219,9 @@ struct Stmt {
 
 struct Function {
     std::string_view name;
+    Module* module = nullptr;
+    const SourceFile* file = nullptr; ///< Where all ranges in the body are.
+    bool isPublic = false;
     std::string linkName;
     const FunctionDecl* declaration = nullptr;
     TypeInfo* owner = nullptr;
@@ -234,11 +243,11 @@ struct Function {
     Stmt* body = nullptr; ///< Null when defined elsewhere.
 };
 
-/// Everything that code generation needs from one module.
+/// Everything that code generation needs from all modules.
 struct Program {
     explicit Program(uint16_t pointerBits) : types(pointerBits) {}
 
-    const SourceFile* file = nullptr;
+    const SourceFile* file = nullptr; ///< The first one.
     /// Whether the system has the functions that float128 arithmetic needs.
     bool hasFloat128 = true;
     TypeTable types;

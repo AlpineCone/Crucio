@@ -7,8 +7,9 @@ A small, modern systems language between C and C++, with its compiler, language 
 
 ## Status
 
-The compiler builds and runs programs of one file. What works so far:
+The compiler builds and runs programs. What works so far:
 
+- Modules with `import` and `pub`
 - Functions, globals, structs and enums with methods, and calls to and from C
 - All numbers, characters, `bool`, strings, pointers, arrays, slices and optionals
 - `if`, `switch`, `while`, `for`, labels, `defer`, `errdefer` and `unsafe`
@@ -17,7 +18,7 @@ The compiler builds and runs programs of one file. What works so far:
 - `float128` on Linux only, because other systems lack the functions it needs
 - Executables for the system it runs on, and object files for Linux, macOS and Windows on x86-64 and ARM64
 
-Everything else in the reference gives an error that says it is not supported yet: generics, interfaces, imports, inline functions, vectors, compile-time code, text formatting and the standard library.
+Everything else in the reference gives an error that says it is not supported yet: generics, interfaces, C headers, inline functions, vectors, compile-time code, text formatting and the standard library.
 
 One safety rule is still missing. The compiler does not yet stop a pointer or slice from outliving the variable it points to.
 
