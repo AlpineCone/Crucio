@@ -1,0 +1,35 @@
+// One declaration per line. Each must parse in exactly one way.
+import std.io;
+pub import std.collections as collections;
+import c "SDL3/SDL.h" as sdl;
+import c;
+int32 add(int32 a, int32 b) { return a + b; }
+void log(string text, int32 level = 1,) { }
+*Node find(*Node(int32) make, @escapes ?*var Node start);
+T max<T : Ordered + Copyable, usize n>(T a, T b) { return a; }
+[n]T make<T, usize n>() { return [0; n]; }
+extern "C" int32 printf(*char8 format, ...);
+pub extern "C" unsafe void run(*var void data) { }
+extern "C" { int32 puts(*char8 text); struct Raw { int32 a; } }
+@naked @section(".text", 3) @name("start") never start() { }
+int32(int32) pick(bool first) { return a; }
+struct Empty { }
+pub resource struct File : Reader, Writer<uint8> { pub int32 handle = 0; @align(8) [4]uint8 data; pub void close(self) { } unsafe T get<T>(*var self) { } }
+struct Buffer<T, usize size> { [size]T items; }
+enum Color : uint8 { Red = 1, Green, Blue }
+enum Color { Red, }
+enum None { }
+enum Shape { Circle(float32 radius), Rect(float32 w, float32 h), Empty, float32 area(*self) { return 0; } pub Shape unit() { return .Empty; } }
+resource enum Handle<T> : Closable { Open(T value), Closed }
+union Bits { uint32 whole; [4]uint8 bytes; }
+interface Writer : Base { !usize write(*var self, []uint8 bytes); void flush(*var self); }
+type Vec3 = vector<float32, 3>;
+type Handler<T> = void(*T);
+type Pair = comptime pairOf<int32, bool>();
+val limit = 30;
+var count = 0;
+pub uint32 maxUsers = 1000;
+@threadLocal var int32 lastError = 0;
+var ?*Node root = null;
+test "adds" { expect(add(1, 2) == 3); }
+comptime { check(); }

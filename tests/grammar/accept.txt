@@ -111,3 +111,7 @@ val f = *Node(int32 k) { return find(k); };
 val f = !int32() { return 1; };
 f(void() { g(); }, 3);
 ??int32 x = null;
+if (event.type == sdl.quit) { return; }
+val e = Event { type = 3, in = 4 };
+f(a, b,);
+val f = max<int32>;

@@ -11,7 +11,7 @@ statements: stmt*
 // ---------------------------------------------------------------- items
 
 ?item: import_decl | pub_item | test_decl | extern_block | comptime_block
-pub_item: ATTR* attr_call* [PUB] (function | struct_decl | enum_decl | union_decl
+pub_item: (ATTR | attr_call)* [PUB] (function | struct_decl | enum_decl | union_decl
         | interface_decl | alias | global)
 
 import_decl: [PUB] _IMPORT path [_AS NAME] ";"
@@ -22,7 +22,7 @@ extern_block: _EXTERN STRING "{" pub_item* "}"
 comptime_block: _COMPTIME block
 
 function: [_EXTERN STRING] [UNSAFE] type NAME [generic_params] "(" [params] ")" (block | ";")
-params: param ("," param)* ["," VARARGS]
+params: param ("," param)* ["," | "," VARARGS]
 param: ATTR* type NAME ["=" expr] | self_param
 self_param: SELF | "*" SELF | "*" VAR SELF
 generic_params: "<" generic_param ("," generic_param)* ">"
@@ -33,8 +33,8 @@ struct_decl: [RESOURCE] _STRUCT NAME [generic_params] [bases] struct_body
 bases: ":" named ("," named)*
 struct_body: "{" member* "}"
 ?member: field | method
-field: ATTR* attr_call* [PUB] type NAME ["=" expr] ";"
-method: ATTR* attr_call* [PUB] [UNSAFE] type NAME [generic_params] "(" [params] ")" block
+field: (ATTR | attr_call)* [PUB] type NAME ["=" expr] ";"
+method: (ATTR | attr_call)* [PUB] [UNSAFE] type NAME [generic_params] "(" [params] ")" block
 enum_decl: [RESOURCE] _ENUM NAME [generic_params] [bases] "{" enum_body "}"
 enum_body: [variant ("," variant)* [","]] | (variant ",")+ method+
 variant: NAME ["(" params ")"] ["=" expr]
@@ -45,7 +45,7 @@ signature: type NAME "(" [params] ")" ";"
 alias: _TYPE NAME [generic_params] "=" (type | _COMPTIME postfix) ";"
 global: [VAR] type NAME "=" expr ";" | (_VAL | VAR) NAME "=" expr ";"  -> global_inferred
 
-attr_call: ATTR_OPEN expr ("," expr)* ")"
+attr_call: ATTR_OPEN expr ("," expr)* [","] ")"
 
 // ---------------------------------------------------------------- types
 
@@ -113,6 +113,8 @@ constant: ["-"] INT | CHAR | STRING | TRUE | FALSE | NULL | path
      | type "(" [params] ")" block                  -> inline_function
      | coalesce _CATCH "(" NAME ")" (block | expr) -> catch
      | _IF "(" expr ")" expr _ELSE expr           -> if_expr
+     | _STRUCT struct_body                          -> struct_expr
+     | switch
 ?coalesce: or_expr | or_expr "??" (coalesce | jump)
 ?or_expr: and_expr | or_expr "||" and_expr
 ?and_expr: compare | and_expr "&&" compare
@@ -128,11 +130,11 @@ constant: ["-"] INT | CHAR | STRING | TRUE | FALSE | NULL | path
       | "*" unary -> deref | AMP unary -> address | AMP VAR unary -> var_address
       | _TRY unary -> try | _COMPTIME unary -> comptime_expr | _UNSAFE unary -> unsafe_expr
 ?postfix: primary | call
-        | postfix "." NAME -> member
+        | postfix "." WORD -> member
         | postfix "[" expr "]" -> index
         | postfix "[" [or_expr] RANGE [or_expr] "]" -> slice_of
-        | postfix "." NAME "<" generic_arg ("," generic_arg)* GENERIC_CLOSE -> member_generic
-call: postfix "(" [expr ("," expr)*] ")"
+        | postfix "." WORD "<" generic_arg ("," generic_arg)* GENERIC_CLOSE -> member_generic
+call: postfix "(" [expr ("," expr)* [","]] ")"
 ?primary: NAME | SELF | INT | FLOAT | CHAR | STRING | RAW_STRING | TRUE | FALSE | NULL
         | NAME "<" generic_arg ("," generic_arg)* GENERIC_CLOSE -> name_generic
         | "(" expr ")"
@@ -140,9 +142,7 @@ call: postfix "(" [expr ("," expr)*] ")"
         | "[" [expr ("," expr)* [","]] "]" -> array_literal
         | "[" expr ";" expr "]" -> array_fill
         | named "{" [field_init ("," field_init)* [","]] "}" -> struct_literal
-        | _STRUCT struct_body -> struct_expr
-        | switch
-field_init: NAME "=" expr
+field_init: WORD "=" expr
 
 // ---------------------------------------------------------------- tokens
 
@@ -202,6 +202,8 @@ ASSIGN_OP: /(\+%|-%|\*%|<<|>>|[-+*\/%&|^])=/
 ATTR: /@[a-z]\w*(?![\w(])/
 ATTR_OPEN: /@[a-z]\w*\(/
 NAME: /\b(?!(as|asm|break|catch|comptime|continue|defer|else|enum|errdefer|extern|fail|false|for|if|import|in|interface|null|pub|resource|return|self|struct|switch|test|true|try|type|union|unsafe|val|var|while)\b)[A-Za-z_]\w*\b/
+// Any word, keywords included. C libraries have fields with names such as type.
+WORD: /\b[A-Za-z_]\w*\b/
 INT: /\b(0x[0-9A-Fa-f_]+|0b[01_]+|0o[0-7_]+|0|[1-9][0-9_]*)(?![\w])(?!\.[0-9])/
 FLOAT: /\b(0|[1-9][0-9_]*)(\.[0-9][0-9_]*([eE][-+]?[0-9]+)?|[eE][-+]?[0-9]+)/
 CHAR: /'([^'\\\n]|\\([nrt0'"\\]|x[0-9A-Fa-f]{2}|u\{[0-9A-Fa-f]{1,6}\}))'/

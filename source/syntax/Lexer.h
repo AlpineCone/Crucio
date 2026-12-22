@@ -1,0 +1,22 @@
+#pragma once
+
+#include "syntax/Token.h"
+#include "text/Diagnostics.h"
+
+#include <vector>
+
+namespace crucio {
+
+struct TokenList {
+    /// All tokens in order. The last one is always EndOfFile.
+    std::vector<Token> tokens;
+    /// Comments in order. White space is whatever lies between the two lists,
+    /// so nothing in the file is lost.
+    std::vector<SourceRange> comments;
+};
+
+/// Splits a file into tokens. Bad input is reported and becomes an Invalid
+/// token or a literal token, so the parser always has something to work with.
+TokenList lex(const SourceFile& file, Diagnostics& diagnostics);
+
+} // namespace crucio

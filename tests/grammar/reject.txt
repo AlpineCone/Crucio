@@ -23,3 +23,5 @@ val x = 012;
 val x = a<b> - c;
 val x = 012.5;
 asm("nop")
+f(,);
+val x = a ?? switch (b) { };

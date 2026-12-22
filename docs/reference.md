@@ -23,6 +23,8 @@ Style is fixed and `crucio format` applies it: PascalCase for types and enum val
 
 `as` `asm` `break` `catch` `comptime` `continue` `defer` `else` `enum` `errdefer` `extern` `fail` `false` `for` `if` `import` `in` `interface` `null` `pub` `resource` `return` `self` `struct` `switch` `test` `true` `try` `type` `union` `unsafe` `val` `var` `while`
 
+After a dot, and as a field name in a struct literal, a keyword is an ordinary name. C libraries have fields such as `event.type`.
+
 The names of the built-in types, and `Self` inside a type, cannot be redefined.
 
 ### Literals

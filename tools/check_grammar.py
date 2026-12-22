@@ -45,8 +45,11 @@ def main() -> int:
             failures.append(f"{label}: expected {wanted} readings, got {got} {why}\n{text}")
 
     accept, reject = cases("accept.txt"), cases("reject.txt")
+    declarations = cases("declarations.txt")
     for text in accept:
         expect("accept", text, "statements", 1)
+    for text in declarations:
+        expect("declaration", text, "start", 1)
     for text in reject:
         expect("reject", text, "statements", 0)
     for text in KNOWN_AMBIGUOUS:
@@ -61,7 +64,7 @@ def main() -> int:
 
     for failure in failures:
         print(failure, end="\n\n")
-    print(f"{len(accept)} accept, {len(reject)} reject and {len(samples)} reference samples, "
+    print(f"{len(accept) + len(declarations)} accept, {len(reject)} reject and {len(samples)} reference samples, "
           f"{len(failures)} failures")
     return 1 if failures else 0
 
