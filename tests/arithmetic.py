@@ -130,7 +130,7 @@ def run(found, mode):
         path = os.path.join(folder, "arithmetic.cru")
         with open(path, "w") as file:
             file.write(write(found, mode))
-        output = os.path.join(folder, "program")
+        output = os.path.join(folder, "program.exe")
         built = subprocess.run([compiler, "build", "--mode", mode, "-o", output, path], capture_output=True, text=True)
         if built.returncode:
             return [f"{mode}: does not build\n{built.stderr[:3000]}"]
