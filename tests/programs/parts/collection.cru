@@ -2,12 +2,12 @@ import c "stdlib.h" as stdlib;
 
 /// A growing list on the heap.
 pub struct List<T : Copyable> {
-    ?*var T data = null;
+    @escapes ?*var T data = null;
     usize count = 0;
     usize room = 0;
 
     pub Self empty() { return Self {}; }
-    pub unsafe void push(*var self, T item) {
+    pub unsafe void push(*var self, @escapes T item) {
         if (self.count == self.room) {
             self.room = if (self.room == 0) 4 else self.room * 2;
             self.data = unsafe bitCast<?*var T>(stdlib.realloc(self.data, self.room * sizeOf<T>()));

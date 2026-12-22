@@ -1,0 +1,118 @@
+// Pointers that the compiler can prove to be fine.
+extern "C" { int32 printf(*char8 format, ...); ?*var void malloc(usize size); void free(?*var void block); }
+void number(int64 n) { _ = unsafe printf("%lld\n", n); }
+void text(string s) { _ = unsafe printf("%.*s\n", cast<int32>(s.length), s.pointer); }
+
+struct Node { int32 value; @escapes ?*var Node next; }
+struct List {
+    @escapes ?*var Node first;
+    void push(*var self, @escapes *var Node node) { node.next = self.first; self.first = node; }
+    void reverse(*var self) {
+        var ?*var Node done = null;
+        while (self.first != null) {
+            val node = self.first ?? break;
+            self.first = node.next;
+            node.next = done;
+            done = node;
+        }
+        self.first = done;
+    }
+    @escapes ?*var Node pop(*var self) {
+        val node = self.first ?? return null;
+        self.first = node.next;
+        return node;
+    }
+    int32 sum(*self) {
+        var int32 result = 0;
+        var node = self.first;
+        while (node != null) { val n = node ?? break; result += n.value; node = n.next; }
+        return result;
+    }
+}
+@escapes *var Node make(int32 value) {
+    val node = unsafe bitCast<?*var Node>(malloc(sizeOf<Node>())) ?? return &var spare;
+    *node = Node { value = value, next = null };
+    return node;
+}
+var Node spare = Node { value = 0, next = null };
+
+/// The longest of the words, which belongs to the caller.
+string longest([]string words) {
+    var string best = "";
+    for (word in words) { if (word.length > best.length) { best = word; } }
+    return best;
+}
+string trim(string s) {
+    var rest = s;
+    while (rest.length > 0 && rest[0] == ' ') { rest = rest[1..]; }
+    return rest;
+}
+*var T choose<T>(bool first, *var T a, *var T b) { return if (first) a else b; }
+/// Moves pointers around in what the caller passed.
+void swapEnds<T : Copyable>([]var T items) {
+    T last = items[items.length - 1];
+    items[items.length - 1] = items[0];
+    items[0] = last;
+}
+void swap<T : Copyable>(*var T a, *var T b) { val old = *a; *a = *b; *b = old; }
+
+struct Parser {
+    string rest;
+    /// Leaves the text as it is, and only moves on in it.
+    string word(*var self) {
+        self.rest = trim(self.rest);
+        var usize end = 0;
+        while (end < self.rest.length && self.rest[end] != ' ') { end += 1; }
+        val result = self.rest[..end];
+        self.rest = self.rest[end..];
+        return result;
+    }
+}
+int32 countWords(string s) {
+    var parser = Parser { rest = s };
+    var int32 count = 0;
+    while (parser.word().length > 0) { count += 1; }
+    return count;
+}
+enum Token { Word(string text), End }
+Token next(string s) { return if (s.length == 0) Token.End else Token.Word(s); }
+
+int32 main() {
+    var list = List { first = null };
+    for (i in 1..=4) { list.push(make(i * i)); }
+    list.reverse();
+    number(list.sum());                                  // output: 30
+    while (true) {
+        val node = list.pop() ?? break;
+        number(node.value);                              // output: 1 4 9 16
+        unsafe free(node);
+    }
+    val words = ["a", "ccc", "bb"];
+    text(longest(words[..]));                            // output: ccc
+    text(trim("   x y"));                                // output: x y
+    var a = 1;
+    var b = 2;
+    *choose(false, &var a, &var b) = 5;
+    swap(&var a, &var b);
+    number(a * 10 + b);                                  // output: 51
+    var [3]*int32 pointers = [&a, &b, &a];
+    swapEnds(&var pointers[..]);
+    {
+        val inner = 7;
+        var shortest = &inner;
+        shortest = &a;
+        number(*shortest);                               // output: 5
+        var both = [&a, &inner];
+        both[0] = both[1];
+        number(*both[0]);                                // output: 7
+    }
+    number(countWords(" one two  three "));              // output: 3
+    switch (next("last")) {
+        .Word(word) => text(word),                  // output: last
+        .End => { }
+    }
+    var *int32 kept = &a;
+    { val c = 3; unsafe { kept = &c; } kept = &b; }
+    number(*kept);                                       // output: 1
+    return 0;
+}

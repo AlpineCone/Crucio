@@ -25,6 +25,7 @@ struct Local {
     std::string_view name;
     const Type* type = nullptr;
     bool isMutable = false;
+    bool isEscaping = false;           ///< A parameter with `@escapes`: may be kept after the call.
     struct Global* constant = nullptr; ///< After `comptime val`, what holds the value.
 };
 
@@ -48,6 +49,7 @@ struct Field {
     const Type* type = nullptr;
     Expr* defaultValue = nullptr; ///< May be null.
     bool isPublic = false;
+    bool isEscaping = false; ///< Has `@escapes`: holds only pointers to what lives always.
     uint64_t offset = 0;   ///< In a struct from C.
     bool isShared = false; ///< In a union from C: other fields use the same memory.
 };
@@ -235,6 +237,7 @@ struct Expr {
     UnaryOperator unary = UnaryOperator::Negate;
     BinaryOperator binary = BinaryOperator::Add;
     Conversion conversion = Conversion::Widen;
+    bool inUnsafe = false;
     /// A literal, or arithmetic on literals, that has not got its type yet.
     /// Only the checker sees these.
     bool isUntyped = false;
@@ -275,6 +278,7 @@ struct Stmt {
     bool isInclusive = false; ///< ForRange.
     bool onErrorOnly = false; ///< Defer.
     bool byPointer = false;   ///< ForEach: `local` is a pointer to the element.
+    bool inUnsafe = false;
 };
 
 struct Function {
@@ -304,6 +308,7 @@ struct Function {
     bool isExtern = false;
     bool isVariadic = false;
     bool isUnsafe = false;
+    bool escapes = false; ///< Has `@escapes`: the result does not depend on the arguments.
     bool isExported = false;
     Stmt* body = nullptr; ///< Null when defined elsewhere.
     uint64_t stepLimit = 0; ///< How much work it may do while compiling. 0 for the usual limit.

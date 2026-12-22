@@ -12,6 +12,7 @@ The compiler builds and runs programs. What works so far:
 - Modules with `import` and `pub`
 - Generic functions and types, and interfaces, both in generic code and through pointers such as `*Writer`
 - Code that runs while compiling: `comptime` values, `comptime if` and `comptime for`, `typeInfo`, and any function in a constant
+- Pointers and slices that cannot outlive the variable they point to, with `@escapes` for those that are kept
 - `import c` for C headers, read by the built-in Clang, and C and C++ files in the same program: `crucio run table.cpp main.cru`
 - Functions, globals, structs and enums with methods, and calls to and from C
 - All numbers, characters, `bool`, strings, pointers, arrays, slices and optionals
@@ -24,8 +25,6 @@ The compiler builds and runs programs. What works so far:
 Everything else in the reference gives an error that says it is not supported yet: resources, inline functions, vectors, functions that build types, text formatting and the standard library.
 
 From C headers, bit-fields, vector types, `long double` on x86-64 and function pointers that take structs cannot be used yet.
-
-One safety rule is still missing. The compiler does not yet stop a pointer or slice from outliving the variable it points to.
 
 ## Building
 
@@ -48,6 +47,7 @@ ctest --test-dir build                       # the parser
 python tests/run.py build/crucio             # programs, traps and error messages
 python tests/arithmetic.py build/crucio      # integer arithmetic against exact results
 python tests/interop.py build/crucio         # random structs between C and Crucio
+python tests/scopes.py build/crucio          # that no pointer outlives its variable, in random programs
 python tests/fuzz.py build/crucio 60         # damaged programs, for 60 seconds
 ```
 

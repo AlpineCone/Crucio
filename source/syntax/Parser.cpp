@@ -1491,8 +1491,7 @@ private:
 
     // ------------------------------------------------------------ declarations
 
-    Modifiers parseModifiers() {
-        Modifiers modifiers;
+    List<Attribute> parseAttributes() {
         std::vector<Attribute> attributes;
         while (at(TokenKind::Attribute)) {
             Attribute attribute;
@@ -1507,7 +1506,12 @@ private:
             }
             attributes.push_back(attribute);
         }
-        modifiers.attributes = arena.copy(attributes);
+        return arena.copy(attributes);
+    }
+
+    Modifiers parseModifiers() {
+        Modifiers modifiers;
+        modifiers.attributes = parseAttributes();
         modifiers.isPublic = accept(TokenKind::Pub);
         return modifiers;
     }
@@ -1878,7 +1882,9 @@ private:
         node->generics = parseGenericParameters();
         node->bases = parseBases();
         node->members = parseBraced([this] {
-            return parseFunction({}, position, 0, FunctionPlace::Interface);
+            const uint32_t start = position;
+            const Modifiers attributes{.attributes = parseAttributes()};
+            return parseFunction(attributes, start, 0, FunctionPlace::Interface);
         });
         return finish(node, first);
     }

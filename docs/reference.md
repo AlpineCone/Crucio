@@ -509,16 +509,33 @@ A pointer, slice or capturing function is *scoped* when it is derived from the a
 2. A scoped value from a local cannot be returned.
 3. A value returned from a call is scoped to the shortest-lived of the scoped arguments, if its type can hold a pointer.
 4. A struct that holds a scoped value is scoped too.
-5. Storing through a parameter counts as storing somewhere longer-lived.
+5. Storing through a parameter counts as storing somewhere longer-lived. Only what was read through the same parameter can be stored there again, so `items[0] = items[1]` works.
 6. A pointer that is read through a scoped pointer is scoped too, because the caller may have put the address of a local there.
+7. In generic code, these rules apply to the types that each use fills in. A `swap<int32>` is fine where a `swap<*int32>` is an error.
 
-A function that must keep a pointer it is given marks the parameter `@escapes`. Callers can then pass only values that are not scoped.
+`@escapes` marks the places where only values that are not scoped are allowed. In return, what is read from them is not scoped:
+
+- before a parameter, for a function that keeps the pointer it is given
+- before a field, for a struct that owns memory on the heap
+- before a function, for a result that does not depend on the arguments
 
 ```crucio
-void register(@escapes *Listener listener) {
-    listeners.add(listener);
+struct Node {
+    int32 value;
+    @escapes ?*var Node next;
+}
+struct List {
+    @escapes ?*var Node first;
+
+    void push(*var self, @escapes *var Node node) {
+        node.next = self.first;
+        self.first = node;
+    }
+    @escapes ?*var Node top(*self) { return self.first; }
 }
 ```
+
+Using a function with such a parameter as a value is `unsafe`, because its type does not show it.
 
 The check looks at one function at a time and never needs lifetime names. It is conservative, so it rejects some programs that would be correct.
 
@@ -531,7 +548,7 @@ unsafe {
 }
 ```
 
-`unsafe` allows pointer arithmetic, `bitCast`, `uninitialized`, reading unions, casting away read-only access, dereferencing `*void` after a cast, and calling functions marked `unsafe`. C functions that take or return pointers, or take `...`, are `unsafe` to call, whether imported or declared by hand. Using any of these functions as a value needs `unsafe` too, because its type no longer shows the danger. All other checks stay active inside.
+`unsafe` allows pointer arithmetic, `bitCast`, `uninitialized`, reading unions, casting away read-only access, dereferencing `*void` after a cast, and calling functions marked `unsafe`. C functions that take or return pointers, or take `...`, are `unsafe` to call, whether imported or declared by hand. Using any of these functions as a value needs `unsafe` too, because its type no longer shows the danger. Inside, a scoped value can also be stored where the compiler cannot prove that it is safe. All other checks stay active.
 
 ### 9.4 Build modes
 

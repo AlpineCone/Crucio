@@ -29,6 +29,9 @@ bool compileFile(const std::string& source, const COptions& options, const std::
                  const std::vector<std::pair<std::string, std::string>>& extraFiles = {}) {
     std::vector<std::string> arguments = clangCommand(options);
     arguments.insert(arguments.end(), flags.begin(), flags.end());
+    if (isCppSource(source)) {
+        arguments.push_back("-std=c++23"); // The default is older for Windows.
+    }
     arguments.insert(arguments.end(),
                      {"-ffunction-sections", "-fdata-sections", "-c", source, "-o", output});
     std::vector<const char*> pointers;

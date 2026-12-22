@@ -14,7 +14,7 @@ extern "C" int32 compareNumbers(*void a, *void b) {
 }
 
 struct Numbers {
-    ?*var int32 data = null;
+    @escapes ?*var int32 data = null;
     usize count = 0;
     usize capacity = 0;
 

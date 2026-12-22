@@ -40,7 +40,7 @@ enum_body: [variant ("," variant)* [","]] | (variant ",")+ method+
 variant: NAME ["(" params ")"] ["=" expr]
 union_decl: _UNION NAME [generic_params] "{" field* "}"
 interface_decl: _INTERFACE NAME [generic_params] [bases] "{" signature* "}"
-signature: type NAME "(" [params] ")" ";"
+signature: (ATTR | attr_call)* [UNSAFE] type NAME "(" [params] ")" ";"
 
 alias: _TYPE NAME [generic_params] "=" (type | _COMPTIME postfix) ";"
 global: [VAR] type NAME "=" expr ";" | (_VAL | VAR) NAME "=" expr ";"  -> global_inferred

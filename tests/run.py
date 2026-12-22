@@ -48,10 +48,14 @@ def program(path, mode):
 
 
 def errors(path):
-    """`// error: text` expects an error on its line whose message has this text."""
+    """`// error: text` expects an error on its line whose message has this text,
+    and `// error on Unix: text` does so only there."""
     expected = []
+    mark = "// error: "
     for number, line in enumerate(path.read_text().splitlines(), 1):
-        expected += [(number, message.strip()) for message in line.split("// error: ")[1:]]
+        if os.name != "nt":
+            line = line.replace("// error on Unix: ", mark)
+        expected += [(number, message.strip()) for message in line.split(mark)[1:]]
     result = crucio("check", str(path))
     found = [(int(line), message) for line, message in re.findall(r"^.*?:(\d+):\d+: error: (.*)$", result.stderr, re.M)]
     problems = []

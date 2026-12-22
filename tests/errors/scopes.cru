@@ -1,0 +1,135 @@
+struct Holder { *int32 pointer; int32 other; }
+struct Kept { @escapes *int32 pointer; int32 other; }
+enum Choice { One(*int32 p), None }
+enum Problem { At(*int32 place) }
+int32 fixed = 1;
+var *int32 globalPointer = &fixed;
+var Holder globalHolder = Holder { pointer = &fixed, other = 0 };
+
+*int32 direct() { val x = 1; return &x; }                      // error: the result may point to 'x'
+[]int32 slice() { val x = [1, 2]; return x[..]; }              // error: the result may point to 'x'
+*int32 parameter(int32 x) { return &x; }                       // error: the result may point to 'x'
+*int32 through() { val x = 1; val p = &x; val q = p; return q; }           // error: the result may point to 'x'
+Holder inStruct() { val x = 1; return Holder { pointer = &x, other = 1 }; }     // error: the result may point to 'x'
+?*int32 optional() { val x = 1; return &x; }                   // error: the result may point to 'x'
+Choice inEnum() { val x = 1; return .One(&x); }                // error: the result may point to 'x'
+*int32 field() { val h = Holder { pointer = &fixed, other = 2 }; return &h.other; }       // error: the result may point to 'h'
+Holder same(Holder h) { return h; }
+*int32 pick(*int32 a, *int32 b) { return if (*a > *b) a else b; }
+*int32 viaCall(*int32 a) { val x = 1; return pick(a, &x); }    // error: the result may point to 'x'
+*int32 viaStruct() { val x = 1; return same(Holder { pointer = &x, other = 1 }).pointer; }     // error: the result may point to 'x'
+*int32 late(bool more) {
+    val x = 1;
+    var p = &fixed;
+    var q = &fixed;
+    while (more) { q = p; p = &x; }
+    return q;                                                  // error: the result may point to 'x'
+}
+*int32 viaSwitch() {
+    var c = Choice.None;
+    switch (c) { .One(*p) => { return *p; } .None => { return &fixed; } }        // error: the result may point to 'c'
+}
+!int32 failing() { val x = 1; fail Problem.At(&x); }           // error: the result may point to 'x'
+!int32 passing() { return try failing(); }
+int32 caught() {
+    var *int32 p = &fixed;
+    val n = passing() catch (e) { switch (e) { .At(place) => { p = place; } } return *p; };
+    return n;
+}
+
+// Changes that happen through another pointer.
+*int32 viaPointer() {
+    val x = 1;
+    var p = &fixed;
+    val q = &var p;
+    *q = &x;
+    return p;                                                  // error: the result may point to
+}
+*int32 viaBinding() {
+    val x = 1;
+    var c = Choice.One(&fixed);
+    switch (c) { .One(*var p) => { *p = &x; } .None => {} }
+    switch (c) { .One(p) => { return p; } .None => {} }        // error: the result may point to
+    return &fixed;
+}
+*int32 viaLoop() {
+    val x = 1;
+    var array = [&fixed, &fixed];
+    for (*var item in &var array) { *item = &x; }
+    return array[0];                                           // error: the result may point to
+}
+void redirect(*var *var *int32 p) { *p = &var globalPointer; }
+void redirected() {
+    val x = 1;
+    var p = &fixed;
+    var q = &var p;
+    *q = &x;                                                   // error: may point to 'x'
+    redirect(&var q);
+    *q = &x;                                                   // error: may point to 'x'
+}
+
+void outer() {
+    var p = &fixed;
+    var Holder h = Holder { pointer = &fixed, other = 1 };
+    var array = [&fixed, &fixed];
+    var c = Choice.None;
+    {
+        val x = 1;
+        p = &x;                                                // error: 'p' would keep a pointer to 'x'
+        h.pointer = &x;                                        // error: 'h' would keep a pointer to 'x'
+        h = Holder { pointer = &x, other = 1 };                // error: 'h' would keep a pointer to 'x'
+        array[1] = &x;                                         // error: 'array' would keep a pointer to 'x'
+        c = .One(&x);                                          // error: 'c' would keep a pointer to 'x'
+        val pointer = &var p;
+        *pointer = &x;                                         // error: may point to 'x'
+        (&var array[..])[0] = &x;                                  // error: may point to 'x'
+        for (*var item in &var array) { *item = &x; }              // error: may point to 'x'
+        globalPointer = &x;                                    // error: may point to 'x'
+        globalHolder.pointer = &x;                             // error: may point to 'x'
+    }
+}
+void keepGlobal(*int32 p) { globalPointer = p; }               // error: what the caller passed as 'p'
+void keepInOther(*var Holder h, *int32 p) { h.pointer = p; }   // error: what the caller passed as 'p'
+void between(*var Holder a, *Holder b) { a.pointer = b.pointer; }      // error: what the caller passed as 'b'
+void within(*var [2]*int32 a) { a[0] = a[1]; }
+void twoSlices(*var Two two) { two.a[0] = two.b[0]; }          // error: what the caller passed as 'two'
+struct Two { []var *int32 a; []var *int32 b; }
+void byValue(Two two) { two.a[0] = two.b[0]; }                 // error: what the caller passed as 'two'
+void itself(*var Loop loop) { loop.next = loop; }              // error: what the caller passed as 'loop'
+struct Loop { ?*Loop next; }
+
+void keep(@escapes *int32 p) { globalPointer = p; }
+@escapes *int32 fresh(*int32 p) { return p; }                  // error: this function has '@escapes'
+@escapes *int32 good(Kept k) { return k.pointer; }
+void uses(*int32 given) {
+    val x = 1;
+    keep(&x);                                                  // error: may point to 'x'
+    keep(given);                                               // error: what the caller passed as 'given'
+    keep(&fixed);
+    keep(good(Kept { pointer = &fixed, other = x }));
+    val k = Kept { pointer = &x, other = 1 };                  // error: may point to 'x'
+    var good2 = Kept { pointer = &fixed, other = 1 };
+    good2.pointer = given;                                     // error: what the caller passed as 'given'
+    val inside = &var good2.pointer;
+    *inside = &x;                                              // error: may point to 'x'
+    val function = keep;                                       // error: using 'keep' as a value is unsafe
+}
+void swap<T : Copyable>(*var T a, *var T b) {
+    val old = *a;
+    *a = *b;                                                   // error: what the caller passed as 'b'
+    *b = old;                                                  // error: what the caller passed as 'a'
+}
+void swaps() {
+    val x = 1;
+    var p = &x;
+    var q = &fixed;
+    swap(&var p, &var q);
+}
+interface Keeper { void take(*var self, *int32 p); @escapes *int32 give(*self); }
+struct Bad : Keeper {
+    *int32 p;
+    void take(*var self, @escapes *int32 p) { self.p = p; }    // error: 'take' differs from what 'Keeper' asks for
+    *int32 give(*self) { return self.p; }                      // error: 'give' differs from what 'Keeper' asks for
+}
+@escapes struct Nothing { int32 x; }                           // error: '@escapes' has no meaning here
+int32 main() { return 0; }

@@ -1,5 +1,7 @@
 #include "comptime/Interpreter.h"
 
+#include <llvm/ADT/ScopeExit.h>
+
 #include <algorithm>
 #include <format>
 #include <memory>
@@ -473,6 +475,7 @@ private:
                 return std::move(attempted.parts()[0]);
             }
             declare(expr->local, std::move(attempted.parts()[0]));
+            const llvm::scope_exit ending([&] { endLife(expr->local); });
             if (expr->body != nullptr) {
                 run(expr->body);
                 return {};
@@ -978,6 +981,11 @@ private:
                 declare(binding.local, binding.byPointer ? Value{.data = Reference{subject.object, &data}}
                                                          : read(data, expr->range));
             }
+            const llvm::scope_exit ending([&] {
+                for (const SwitchBinding& binding : branch.bindings) {
+                    endLife(binding.local);
+                }
+            });
             if (branch.value != nullptr) {
                 return eval(branch.value);
             }
@@ -1006,6 +1014,13 @@ private:
             object->isAlive = false; // From the last time around a loop.
         }
         object = makeObject(std::move(value));
+    }
+    /// The end of the block that declared the variable, if that was reached.
+    void endLife(const Local* local) {
+        if (const auto found = frame->locals.find(local); found != frame->locals.end()) {
+            found->second->isAlive = false;
+            frame->locals.erase(found);
+        }
     }
 
     void run(const Stmt* stmt) {
@@ -1112,6 +1127,11 @@ private:
                 frame->target = target;
             }
         }
+        for (const Stmt* statement : block->statements) {
+            if (statement->kind == StmtKind::Local) {
+                endLife(statement->local);
+            }
+        }
     }
 
     void assign(const Stmt* stmt) {
@@ -1142,6 +1162,7 @@ private:
         APSInt counter = low.number();
         const APSInt& end = high.number();
         const Type* type = stmt->local->type;
+        const llvm::scope_exit ending([&] { endLife(stmt->local); });
         while (stmt->isInclusive ? counter <= end : counter < end) {
             declare(stmt->local, integer(counter));
             run(stmt->body);
@@ -1174,6 +1195,10 @@ private:
             return;
         }
         const SliceValue slice = value.slice();
+        const llvm::scope_exit ending([&] {
+            endLife(stmt->local);
+            endLife(stmt->index);
+        });
         for (uint64_t i = 0; i < slice.length && step(stmt->range); ++i) {
             if (follow(slice.first, stmt->range) == nullptr) {
                 return;

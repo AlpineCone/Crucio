@@ -6,7 +6,7 @@ int32 at(usize i) { val list = [1, 2, 3]; return list[i]; }
 var int32 changing = 1;
 int32 reads() { return changing; }
 int32 wrong() { return "text"; }                  // error: expected an int32, found a string
-*int32 gone() { val x = 1; return &x; }
+*int32 gone() { val x = 1; return &x; }           // error: the result may point to 'x', which is gone
 int32 gonePointer() { return *gone(); }
 enum Problem { Bad }
 !int32 failing() { fail Problem.Bad; }
@@ -19,13 +19,13 @@ int32 dd = at(3);                                  // error: index out of bounds
 int32 ee = reads();                                // error: 'changing' can change while the program runs
 int32 ff = unsafe getchar();                       // error: 'getchar' belongs to C, which cannot run while compiling
 int32 gg = wrong();
-int32 hh = gonePointer();                          // error: the pointer leads to a variable that is gone
+int32 hh = gonePointer();
 int32 ii = try failing();                          // error: allowed only inside a function
 int32 jj = narrow(1 << 40);                        // error: value does not fit in int32
 int32 kk = divide(-2147483648, -1);                // error: the result does not fit in int32
 int32 ll = itself();                               
 int32 itself() { return ll; }                     // error: the value of 'll' depends on itself
-*int32 mm = gone();                                // error: the result points to a variable that is gone
+*int32 mm = gone();
 [itself2()]int32 nn = [1];
 usize itself2() { return nn.length; }             // error: the value of 'nn' depends on itself
 

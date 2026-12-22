@@ -2,6 +2,7 @@
 
 #include "comptime/Interpreter.h"
 #include "semantic/Core.h"
+#include "semantic/Scopes.h"
 
 #include <llvm/ADT/SmallString.h>
 #include <llvm/ADT/StringExtras.h>
@@ -306,6 +307,7 @@ private:
         expr->kind = kind;
         expr->type = type;
         expr->range = range;
+        expr->inUnsafe = body.inUnsafe;
         return expr;
     }
     Expr* make(ExprKind kind, const Type* type, SourceRange range, Expr* a, Expr* b = nullptr) {
@@ -344,6 +346,7 @@ private:
         Stmt* stmt = program.arena.create<Stmt>();
         stmt->kind = kind;
         stmt->range = range;
+        stmt->inUnsafe = body.inUnsafe;
         return stmt;
     }
 
@@ -370,10 +373,22 @@ private:
         }
     }
 
-    void checkModifiers(const Modifiers& modifiers, bool isFunction = false) {
+    static bool hasAttribute(const Modifiers& modifiers, std::string_view name) {
+        return std::ranges::any_of(modifiers.attributes, [&](const Attribute& each) { return each.name.text == name; });
+    }
+
+    /// `known` has the attributes that mean something here.
+    void checkModifiers(const Modifiers& modifiers, std::initializer_list<std::string_view> known = {}) {
         for (const Attribute& attribute : modifiers.attributes) {
-            if (isFunction && attribute.name.text == "@stepLimit") {
-                continue; // resolveSignature() reads it.
+            if (std::ranges::contains(known, attribute.name.text)) {
+                if (attribute.name.text == "@escapes" && !attribute.arguments.empty()) {
+                    error(rangeOf(attribute.name), "'@escapes' takes no arguments");
+                }
+                continue;
+            }
+            if (attribute.name.text == "@escapes" || attribute.name.text == "@stepLimit") {
+                error(rangeOf(attribute.name), "'{}' has no meaning here", attribute.name.text);
+                continue;
             }
             errorWithHint(rangeOf(attribute.name),
                           std::format("'{}' is not supported by the compiler yet", attribute.name.text),
@@ -1368,13 +1383,22 @@ private:
                 } else if (method.type != nullptr && wanted->type != nullptr && !method.type->isError() &&
                            !wanted->type->isError() &&
                            (method.type != wanted->type || method.isUnsafe != wanted->isUnsafe ||
-                            hasSelf(method) != hasSelf(*wanted))) {
+                            hasSelf(method) != hasSelf(*wanted) || !keepsScopes(method, *wanted))) {
                     errorWithHint(place, std::format("'{}' differs from what '{}' asks for", method.name, interface->name),
                                   describe(*wanted));
                 }
             }
         }
         info.conformance = State::Done;
+    }
+
+    /// Whether a method promises at least as much about pointers as the
+    /// interface, through which it can be called.
+    static bool keepsScopes(const Function& method, const Function& wanted) {
+        return (method.escapes || !wanted.escapes) &&
+               std::ranges::equal(method.parameters, wanted.parameters, [](const Local* own, const Local* theirs) {
+                   return !own->isEscaping || theirs->isEscaping;
+               });
     }
 
     static bool hasSelf(const Function& function) {
@@ -1387,11 +1411,12 @@ private:
         if (function.type == nullptr || function.type->isError()) {
             return {};
         }
-        std::string text = std::format("it must be '{}{} {}(", function.isUnsafe ? "unsafe " : "",
+        std::string text = std::format("it must be '{}{}{} {}(", function.escapes ? "@escapes " : "", function.isUnsafe ? "unsafe " : "",
                                        toString(function.result), function.name);
         for (size_t i = 0; i < function.parameters.size(); ++i) {
             const Parameter::Kind kind = function.declaration->parameters[i].kind;
             text += i == 0 ? "" : ", ";
+            text += function.parameters[i]->isEscaping ? "@escapes " : "";
             text += kind == Parameter::Kind::Self                 ? "self"
                     : kind == Parameter::Kind::SelfPointer        ? "*self"
                     : kind == Parameter::Kind::SelfMutablePointer ? "*var self"
@@ -1512,7 +1537,7 @@ private:
     }
 
     Function* declareFunction(const FunctionDecl& declaration, TypeInfo* owner, bool isExtern) {
-        checkModifiers(declaration.modifiers, true);
+        checkModifiers(declaration.modifiers, {"@stepLimit", "@escapes"});
         Function& function = program.functions.emplace_back();
         function.name = declaration.name.text;
         function.declaration = &declaration;
@@ -2120,9 +2145,9 @@ private:
             if (declaration == nullptr || !declaration->name) {
                 continue;
             }
-            checkModifiers(declaration->modifiers);
+            checkModifiers(declaration->modifiers, {"@escapes"});
             Field field{declaration->name.text, resolveValueType(declaration->type, "a field is"), nullptr,
-                        declaration->modifiers.isPublic};
+                        declaration->modifiers.isPublic, hasAttribute(declaration->modifiers, "@escapes")};
             if (std::ranges::contains(fields, field.name, &Field::name)) {
                 error(rangeOf(declaration->name), "'{}' already has a field '{}'", info.name, field.name);
                 continue;
@@ -2194,6 +2219,7 @@ private:
         const FunctionDecl& declaration = *function.declaration;
         const Visit visit(*this, function.module, function.owner, &function.arguments);
         function.isUnsafe = declaration.isUnsafe;
+        function.escapes = hasAttribute(declaration.modifiers, "@escapes");
         for (const Attribute& attribute : declaration.modifiers.attributes) {
             if (attribute.name.text != "@stepLimit") {
                 continue;
@@ -2231,6 +2257,13 @@ private:
             }
             Local* local = program.arena.create<Local>();
             local->name = parameter.name.text;
+            for (const Name& attribute : parameter.attributes) {
+                if (attribute.text == "@escapes") {
+                    local->isEscaping = true;
+                } else {
+                    error(rangeOf(attribute), "'{}' is not supported by the compiler yet", attribute.text);
+                }
+            }
             Expr* defaultValue = nullptr;
             if (parameter.kind != Parameter::Kind::Normal) {
                 if (i != 0 || function.owner == nullptr) {
@@ -2239,9 +2272,6 @@ private:
                 }
                 local->type = selfType(function, parameter.kind);
             } else {
-                for (const Name& attribute : parameter.attributes) {
-                    error(rangeOf(attribute), "'{}' is not supported by the compiler yet", attribute.text);
-                }
                 local->type = resolveValueType(parameter.type, "a parameter is");
                 if (parameter.defaultValue != nullptr) {
                     defaultValue = checkConstant(parameter.defaultValue, local->type,
@@ -2686,6 +2716,11 @@ private:
                 parameters.push_back(parameter->type);
             }
             function.type = types.function(function.result, parameters);
+        }
+        if (errorsFound == errorCount && !set.hasSyntaxErrors()) {
+            for (ScopeProblem& problem : checkScopes(function, [this](const Type* type) { infoOf(type); })) {
+                errorWithHint(problem.range, std::move(problem.message), std::move(problem.hint));
+            }
         }
         function.isBroken = errorsFound != errorCount;
         function.check = State::Done;

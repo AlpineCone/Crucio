@@ -38,9 +38,10 @@ void main() {
     _ = c.sumPoint(1);                     // error: expected a Point, found a whole number
     _ = c.Point { x = 1, z = 2 };          // error: 'Point' has no field 'z'
     c.fixedNumber = 2;                     // error: this is a temporary value
+    // On Windows, 'aligned' counts for more than 'packed'.
     var crammed = c.Crammed {};
-    _ = &crammed.wide;                     // error: a pointer to 'Wide' must be aligned
-    _ = &var crammed.more[0].a;            // error: a pointer to 'int64' must be aligned
-    _ = crammed.more[..];                  // error: a pointer to
+    _ = &crammed.wide;                     // error on Unix: a pointer to 'Wide' must be aligned
+    _ = &var crammed.more[0].a;            // error on Unix: a pointer to 'int64' must be aligned
+    _ = crammed.more[..];                  // error on Unix: a pointer to
     _ = &crammed.kind;
 }

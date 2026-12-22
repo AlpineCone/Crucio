@@ -64,6 +64,9 @@ jobs:
       - name: Structs between C and Crucio
         if: "!cancelled() && steps.build.outcome == 'success'"
         run: $PYTHON tests/interop.py $CRUCIO 240
+      - name: Pointers in random programs
+        if: "!cancelled() && steps.build.outcome == 'success'"
+        run: $PYTHON tests/scopes.py $CRUCIO 60
       - name: Damaged programs
         if: "!cancelled() && steps.build.outcome == 'success'"
         run: $PYTHON tests/fuzz.py $CRUCIO 60
