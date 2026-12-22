@@ -302,6 +302,11 @@ private:
         info->type = types.structure(info->name, info);
         info->module = current;
         info->isForeign = true;
+        if (declaration.getIdentifier() != nullptr) {
+            info->nameInC = std::string(declaration.isUnion() ? "union " : "struct ") + declaration.getName().str();
+        } else if (alias != nullptr) {
+            info->nameInC = alias->getName().str();
+        }
         info->state = State::Done;
         info->defaults = State::Done;
         // Pointers in its fields may lead back here, so the entry comes first.

@@ -17,9 +17,13 @@ enum class BuildMode : uint8_t {
     ReleaseFast, ///< Optimized, no checks.
 };
 
+/// What is made of a program.
+enum class OutputKind : uint8_t { Executable, StaticLibrary, SharedLibrary, Object };
+
 struct TargetOptions {
     std::string triple; ///< Empty for this machine.
     BuildMode mode = BuildMode::Debug;
+    OutputKind kind = OutputKind::Executable;
 };
 
 /// Returns null and sets `problem` if the target is unknown.
@@ -33,7 +37,7 @@ inline constexpr const char* bridgePrefix = "crucioBridge_";
 /// and sets `problem` if the result is not valid, which is a compiler bug.
 std::unique_ptr<llvm::Module> generate(const Program& program, llvm::LLVMContext& context,
                                        std::unique_ptr<llvm::Module> bridges, llvm::TargetMachine& target,
-                                       BuildMode mode, std::string& problem);
+                                       const TargetOptions& options, std::string& problem);
 
 /// Writes an object file. Returns false and sets `problem` if that fails.
 bool writeObject(llvm::Module& module, llvm::TargetMachine& target, const std::string& path,

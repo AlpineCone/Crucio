@@ -12,9 +12,10 @@ bool isCSource(const std::string& path);
 bool isCppSource(const std::string& path);
 
 /// Compiles a C or C++ file to an object file inside this process. Returns false
-/// if that fails. `messages` gets errors and warnings.
-bool compileC(const std::string& source, const COptions& options, BuildMode mode, const std::string& output,
-              std::string& messages);
+/// if that fails. `messages` gets errors and warnings. A shared library shows
+/// only the names that the file itself marks for that.
+bool compileC(const std::string& source, const COptions& options, const TargetOptions& target,
+              const std::string& output, std::string& messages);
 
 /// Compiles the functions that programs for Windows need and that its C library
 /// lacks.

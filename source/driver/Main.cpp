@@ -39,7 +39,8 @@ constexpr std::string_view usage =
     "\n"
     "options for build:\n"
     "  -o <path>        where to write the output\n"
-    "  --kind <kind>    executable (the default) or object\n"
+    "  --kind <kind>    executable (the default), static-library, shared-library or object\n"
+    "  --header <path>  where to write the C header of a library, instead of next to it\n"
     "  --emit-llvm      write LLVM code instead\n"
     "\n"
 #endif

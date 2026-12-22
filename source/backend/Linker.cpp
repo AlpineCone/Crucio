@@ -11,8 +11,10 @@
 #include <clang/Driver/Tool.h>
 #include <clang/Frontend/TextDiagnosticPrinter.h>
 #include <lld/Common/Driver.h>
+#include <llvm/Object/ArchiveWriter.h>
 #include <llvm/Support/FileSystem.h>
 #include <llvm/Support/MemoryBuffer.h>
+#include <llvm/Support/Path.h>
 #include <llvm/Support/Program.h>
 #include <llvm/Support/VirtualFileSystem.h>
 #include <llvm/Support/raw_ostream.h>
@@ -57,8 +59,17 @@ bool link(const LinkOptions& options, const llvm::Triple& triple, std::string& p
     } else if (!triple.isOSDarwin() && !triple.isWindowsMSVCEnvironment()) {
         arguments.push_back("-s");
     }
+    const std::string name = llvm::sys::path::filename(options.output).str();
+    if (options.isShared && triple.isOSDarwin()) {
+        arguments.insert(arguments.end(), {"-dynamiclib", "-install_name", "@rpath/" + name});
+    } else if (options.isShared && triple.isOSWindows()) {
+        arguments.push_back("-shared");
+    } else if (options.isShared) {
+        // The library uses its own functions even if a program has the same names.
+        arguments.insert(arguments.end(), {"-Wl,-soname," + name, "-Wl,--no-undefined", "-Wl,-Bsymbolic"});
+    }
     if (!triple.isOSDarwin() && !triple.isOSWindows()) {
-        arguments.push_back("-pie");
+        arguments.push_back(options.isShared ? "-shared" : "-pie");
         arguments.push_back("-Wl,--gc-sections");
         arguments.push_back("-Wl,-z,relro,-z,now");
     }
@@ -99,6 +110,28 @@ bool link(const LinkOptions& options, const llvm::Triple& triple, std::string& p
         if (result.retCode != 0) {
             return false;
         }
+    }
+    return true;
+}
+
+bool makeArchive(const std::vector<std::pair<std::string, std::string>>& members, const std::string& output,
+                 const llvm::Triple& triple, std::string& problem) {
+    std::vector<llvm::NewArchiveMember> all;
+    for (const auto& [name, path] : members) {
+        llvm::Expected<llvm::NewArchiveMember> member = llvm::NewArchiveMember::getFile(path, true);
+        if (!member) {
+            problem = llvm::toString(member.takeError());
+            return false;
+        }
+        member->MemberName = name;
+        all.push_back(std::move(*member));
+    }
+    const auto kind = triple.isOSDarwin()    ? llvm::object::Archive::K_DARWIN
+                      : triple.isOSWindows() ? llvm::object::Archive::K_COFF
+                                             : llvm::object::Archive::K_GNU;
+    if (llvm::Error failure = llvm::writeArchive(output, all, llvm::SymtabWritingMode::NormalSymtab, kind, true, false)) {
+        problem = llvm::toString(std::move(failure));
+        return false;
     }
     return true;
 }

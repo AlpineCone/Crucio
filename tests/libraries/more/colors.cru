@@ -1,0 +1,3 @@
+pub enum Color { Red, Green, Blue }
+/// Has the name of a type in another module as a field.
+pub struct Mixed { pub Color first; pub uint16 second; }

@@ -57,14 +57,17 @@ bool hasValue(const Type* type) { return !type->is(TypeKind::Void) && !type->is(
 
 class Generator {
 public:
-    Generator(const Program& program, llvm::LLVMContext& context, llvm::TargetMachine& target, BuildMode mode)
-        : program(program), context(context), mode(mode),
+    Generator(const Program& program, llvm::LLVMContext& context, llvm::TargetMachine& target, const TargetOptions& options)
+        : program(program), context(context), mode(options.mode), kind(options.kind),
           module(std::make_unique<llvm::Module>(program.file->path(), context)), builder(context),
           layout(target.createDataLayout()), debug(*module) {
         module->setDataLayout(layout);
         module->setTargetTriple(target.getTargetTriple());
         module->setPICLevel(llvm::PICLevel::BigPIC);
-        module->setPIELevel(llvm::PIELevel::Large);
+        if (kind == OutputKind::Executable) {
+            // Other code may become part of a shared library.
+            module->setPIELevel(llvm::PIELevel::Large);
+        }
         pointerType = builder.getPtrTy();
         sizeType = builder.getInt64Ty();
         sliceType = llvm::StructType::get(context, {pointerType, sizeType});
@@ -97,7 +100,7 @@ public:
             pendingComparisons.pop_back();
             defineComparison(type, compare);
         }
-        if (program.main != nullptr) {
+        if (program.main != nullptr && (kind == OutputKind::Executable || kind == OutputKind::Object)) {
             defineStart();
         }
         debug.finalize();
@@ -108,6 +111,7 @@ private:
     const Program& program;
     llvm::LLVMContext& context;
     BuildMode mode;
+    OutputKind kind;
     std::unique_ptr<llvm::Module> module;
     llvm::IRBuilder<> builder;
     llvm::DataLayout layout;
@@ -327,6 +331,13 @@ private:
             isVisible ? llvm::GlobalValue::ExternalLinkage : llvm::GlobalValue::InternalLinkage,
             function.linkName, *module);
         result->setAttributes(attributes(function.type));
+        if (function.isExported && (kind == OutputKind::StaticLibrary || kind == OutputKind::SharedLibrary)) {
+            if (!function.isPublic) {
+                result->setVisibility(llvm::GlobalValue::HiddenVisibility);
+            } else if (kind == OutputKind::SharedLibrary && module->getTargetTriple().isOSWindows()) {
+                result->setDLLStorageClass(llvm::GlobalValue::DLLExportStorageClass);
+            }
+        }
         if (function.body != nullptr) {
             prepare(*result);
         }
@@ -2189,8 +2200,8 @@ std::unique_ptr<llvm::TargetMachine> createTarget(const TargetOptions& options, 
 
 std::unique_ptr<llvm::Module> generate(const Program& program, llvm::LLVMContext& context,
                                        std::unique_ptr<llvm::Module> bridges, llvm::TargetMachine& target,
-                                       BuildMode mode, std::string& problem) {
-    std::unique_ptr<llvm::Module> module = Generator(program, context, target, mode).run();
+                                       const TargetOptions& options, std::string& problem) {
+    std::unique_ptr<llvm::Module> module = Generator(program, context, target, options).run();
     llvm::raw_string_ostream stream(problem);
     if (llvm::verifyModule(*module, &stream)) {
         return nullptr;
@@ -2215,7 +2226,7 @@ std::unique_ptr<llvm::Module> generate(const Program& program, llvm::LLVMContext
             }
         }
     }
-    optimize(*module, target, mode);
+    optimize(*module, target, options.mode);
     return module;
 }
 

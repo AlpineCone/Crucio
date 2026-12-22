@@ -793,10 +793,18 @@ void main() {
 | Shared library | `shared-library` | `libapp.so` | `libapp.dylib` | `app.dll` and its import library |
 | Object file | `object` | `app.o` | `app.o` | `app.obj` |
 
+```
+crucio build --kind static-library app.cru
+crucio build --kind shared-library --mode release-fast -o build/libapp.so app.cru table.c
+```
+
 One project can list several outputs, such as a library and a program that uses it. Object output can also be one file per module.
 
 - A library exports only what is marked `pub extern "C"`. Everything else in it is hidden, so two libraries can use the same names inside.
-- Building a library also writes a C header for those declarations. An exported function may use only types that C can express, and anything else is an error.
+- Building a library also writes a C header for those functions, such as `app.h` next to `libapp.a`, or where `--header` says. It works in C and in C++, and keeps comments that start with `///`.
+- An exported function takes and returns numbers up to 64 bits, `bool`, characters, enums without data, and pointers. Anything else is an error, because C cannot express it or passes it in another way.
+- C sees the fields of a struct if all of them are `pub` and have types that C knows. Any other struct, and an enum with data, is only a name there, which C can keep a pointer to. An enum without data is an integer type, and its values are constants such as `Color_Red`.
+- A static library can contain object files and compiled C files, but no other libraries. Those are named where the program is linked. A shared library shows a function of a C file only if that file marks it for export.
 - A trap inside a library stops the whole program, as it does anywhere else.
 - Crucio projects use each other as source and not as compiled libraries. The layout of generics, errors and optionals across compiled files is not promised to stay the same between compiler versions.
 

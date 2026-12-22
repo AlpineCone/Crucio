@@ -110,6 +110,61 @@ def trap(code, message, mode):
     return [] if result.returncode in STOPPED and not result.stdout else [f"stopped with {result.returncode}"]
 
 
+LIBRARIES = TESTS / "libraries"
+
+
+def library(kind, mode):
+    """Builds shapes.cru as a library, and a program that uses it from C and C++."""
+    system = "Windows" if os.name == "nt" else platform.system()
+    name = {"static-library": {"Windows": "shapes.lib"}.get(system, "libshapes.a"),
+            "shared-library": {"Windows": "shapes.dll", "Darwin": "libshapes.dylib"}.get(system, "libshapes.so")}[kind]
+    with tempfile.TemporaryDirectory() as folder:
+        output = os.path.join(folder, name)
+        built = crucio("build", "--mode", mode, "--kind", kind, "-o", output, LIBRARIES / "shapes.cru", LIBRARIES / "helper.c")
+        if built.returncode or built.stderr:
+            return [built.stderr.strip()]
+        linked = os.path.join(folder, "shapes.lib") if system == "Windows" else output
+        program = os.path.join(folder, "useShapes.exe")
+        built = crucio("build", "--mode", mode, f"-I{folder}", f"-I{LIBRARIES}", "-o", program, LIBRARIES / "useShapes.cru",
+                       LIBRARIES / "shapesTest.c", LIBRARIES / "shapesTest.cpp", linked)
+        if built.returncode or built.stderr:
+            return [built.stderr.strip()]
+        # Windows finds the library next to the program.
+        paths = {"LD_LIBRARY_PATH": folder, "DYLD_LIBRARY_PATH": folder}
+        result = subprocess.run([program], capture_output=True, text=True, timeout=60, env={**os.environ, **paths})
+        problems = [] if result.stdout.split() == ["0", "0", "101"] and result.returncode == 0 else \
+            [f"stopped with {result.returncode}, printed '{result.stdout}{result.stderr}'"]
+        if kind == "shared-library":
+            built = crucio("build", "-o", program, LIBRARIES / "useHidden.cru", linked)
+            if built.returncode != 1 or "shapesHidden" not in built.stderr:
+                problems.append("a function without 'pub' can be used from outside")
+    return problems
+
+
+def header():
+    """The C header of names.cru must be names.h, and C and C++ must understand it."""
+    with tempfile.TemporaryDirectory() as folder:
+        made = os.path.join(folder, "made.h")
+        built = crucio("build", "--kind", "static-library", "-o", os.path.join(folder, "names.a"), "--header", made,
+                       LIBRARIES / "names.cru")
+        if built.returncode or built.stderr:
+            return [built.stderr.strip()]
+        text = pathlib.Path(made).read_text().replace("CRUCIO_MADE_H", "CRUCIO_NAMES_H")
+        problems = [] if text == (LIBRARIES / "names.h").read_text() else [f"the header is different:\n{text}"]
+        sources = [os.path.join(folder, name) for name in ("c.c", "cpp.cpp")]
+        for source in sources:
+            pathlib.Path(source).write_text('#include "made.h"\n')
+        main = os.path.join(folder, "main.cru")
+        pathlib.Path(main).write_text("int32 main() { return 0; }")
+        built = crucio("run", *sources, main)
+        if built.returncode or built.stderr:
+            problems.append(built.stderr.strip())
+        empty = crucio("build", "--kind", "static-library", "-o", os.path.join(folder, "empty.a"), main)
+        if empty.returncode != 1 or "this library would be empty" not in empty.stderr:
+            problems.append("a library without functions for C is not an error")
+    return problems
+
+
 def main():
     jobs = {}
     with concurrent.futures.ThreadPoolExecutor(os.cpu_count()) as pool:
@@ -123,6 +178,10 @@ def main():
         for number, code, message in traps():
             for mode in MODES[:2]:
                 jobs[f"traps.txt:{number} ({mode}): {code}"] = (trap, code, message, mode)
+        for kind in ("static-library", "shared-library"):
+            for mode in MODES:
+                jobs[f"libraries ({kind}, {mode})"] = (library, kind, mode)
+        jobs["libraries (header)"] = (header,)
         chosen = {name: pool.submit(*job) for name, job in jobs.items() if wanted in name}
         failed = 0
         for name, job in chosen.items():

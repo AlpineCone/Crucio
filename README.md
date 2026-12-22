@@ -22,7 +22,7 @@ The compiler builds and runs programs. What works so far:
 - Errors with `try`, `catch` and `fail`
 - The `debug`, `release-safe` and `release-fast` modes, with checks for overflow, bounds, division, shifts and casts
 - `float128` on Linux only, because other systems lack the functions it needs
-- Executables for the system it runs on, and object files for Linux, macOS and Windows on x86-64 and ARM64
+- Executables and shared libraries for the system it runs on, and static libraries and object files for Linux, macOS and Windows on x86-64 and ARM64. Libraries come with a C header
 
 Everything else in the reference gives an error that says it is not supported yet: inline functions, vectors, functions that build types, and most of the standard library.
 

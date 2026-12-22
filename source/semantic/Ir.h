@@ -109,6 +109,7 @@ struct StructInfo : TypeInfo {
     // For structs and unions from C headers. A literal may leave out their
     // fields, which are then zero and null in `items`.
     bool isForeign = false;
+    std::string nameInC{}; ///< With `struct` where C needs it. Empty if it has none.
     bool isOpaque = false; ///< Only declared, so nothing is known about it.
     /// Whether the fields are not simply one after the other.
     bool hasOwnLayout = false;

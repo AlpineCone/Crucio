@@ -3,6 +3,7 @@
 #include "backend/CodeGenerator.h"
 #include "backend/Linker.h"
 #include "c/Compile.h"
+#include "c/ExportHeader.h"
 #include "driver/Files.h"
 #include "semantic/Checker.h"
 
@@ -13,6 +14,7 @@
 #include <llvm/Support/raw_ostream.h>
 #include <llvm/TargetParser/Host.h>
 
+#include <algorithm>
 #include <iostream>
 #include <optional>
 
@@ -20,25 +22,33 @@ namespace crucio {
 
 namespace {
 
-enum class Output : uint8_t { Executable, Object, Llvm, Nothing };
-
 struct Options {
     std::string source;
     std::vector<std::string> cSources;
     std::vector<std::string> objects; ///< Object files and libraries that exist already.
     std::string output;
+    std::string header; ///< Where the C header of a library goes. Empty for next to it.
     std::string sysroot;
     std::vector<std::string> libraries;
     std::vector<std::string> includePaths;
     std::vector<std::string> defines;
     std::vector<std::string> programArguments;
     TargetOptions target;
-    Output kind = Output::Executable;
+    bool writesLlvm = false; ///< Instead of code for the machine.
+
+    bool makesLibrary() const {
+        return !writesLlvm && (target.kind == OutputKind::StaticLibrary || target.kind == OutputKind::SharedLibrary);
+    }
 };
 
 bool fail(const std::string& message) {
     std::cerr << "crucio: " << message << (message.ends_with('\n') ? "" : "\n");
     return false;
+}
+
+/// Whether the name of a file has one of these endings.
+bool isOneOf(const std::string& path, std::initializer_list<llvm::StringRef> endings) {
+    return std::ranges::contains(endings, llvm::sys::path::extension(path));
 }
 
 bool parseOptions(const std::vector<std::string>& arguments, bool runs, Options& options) {
@@ -49,9 +59,7 @@ bool parseOptions(const std::vector<std::string>& arguments, bool runs, Options&
                 options.cSources.push_back(argument);
                 continue;
             }
-            const llvm::StringRef ending = llvm::sys::path::extension(argument);
-            if (ending == ".o" || ending == ".a" || ending == ".so" || ending == ".dylib" || ending == ".obj" ||
-                ending == ".lib") {
+            if (isOneOf(argument, {".o", ".a", ".so", ".dylib", ".obj", ".lib"})) {
                 options.objects.push_back(argument);
                 continue;
             }
@@ -67,7 +75,7 @@ bool parseOptions(const std::vector<std::string>& arguments, bool runs, Options&
             return fail("a program starts with one Crucio file, which imports the others");
         }
         if (argument == "--emit-llvm" && !runs) {
-            options.kind = Output::Llvm;
+            options.writesLlvm = true;
             continue;
         }
         if (argument.starts_with("-l") && argument.size() > 2) {
@@ -82,8 +90,8 @@ bool parseOptions(const std::vector<std::string>& arguments, bool runs, Options&
         const size_t equals = argument.find('=');
         const std::string name = argument.substr(0, equals);
         const bool isKnown = name == "-o" || name == "--mode" || name == "--kind" || name == "--target" ||
-                             name == "--sysroot";
-        if (!isKnown || (runs && (name == "-o" || name == "--kind"))) {
+                             name == "--sysroot" || name == "--header";
+        if (!isKnown || (runs && (name == "-o" || name == "--kind" || name == "--header"))) {
             return fail("unknown option '" + argument + "'");
         }
         if (equals == std::string::npos && i + 1 == arguments.size()) {
@@ -92,6 +100,8 @@ bool parseOptions(const std::vector<std::string>& arguments, bool runs, Options&
         const std::string value = equals != std::string::npos ? argument.substr(equals + 1) : arguments[++i];
         if (name == "-o") {
             options.output = value;
+        } else if (name == "--header") {
+            options.header = value;
         } else if (name == "--target") {
             options.target.triple = value;
         } else if (name == "--sysroot") {
@@ -107,16 +117,30 @@ bool parseOptions(const std::vector<std::string>& arguments, bool runs, Options&
                 return fail("the mode is debug, release-safe or release-fast, not '" + value + "'");
             }
         } else if (value == "object") {
-            options.kind = Output::Object;
+            options.target.kind = OutputKind::Object;
+        } else if (value == "static-library") {
+            options.target.kind = OutputKind::StaticLibrary;
+        } else if (value == "shared-library") {
+            options.target.kind = OutputKind::SharedLibrary;
         } else if (value != "executable") {
-            return fail("the kind is executable or object for now, not '" + value + "'");
+            return fail("the kind is executable, static-library, shared-library or object, not '" + value + "'");
         }
     }
     if (options.source.empty()) {
         return fail("no Crucio file given");
     }
-    if (options.kind != Output::Executable && !(options.cSources.empty() && options.objects.empty())) {
-        return fail("C files and libraries can only be part of an executable for now");
+    if ((options.target.kind == OutputKind::Object || options.writesLlvm) &&
+        !(options.cSources.empty() && options.objects.empty() && options.libraries.empty())) {
+        return fail("C files and libraries cannot be part of one object file");
+    }
+    if (!options.header.empty() && !options.makesLibrary()) {
+        return fail("'--header' is only for libraries");
+    }
+    if (options.target.kind == OutputKind::StaticLibrary) {
+        const auto isLibrary = [](const std::string& path) { return isOneOf(path, {".a", ".so", ".dylib", ".lib"}); };
+        if (!options.libraries.empty() || std::ranges::any_of(options.objects, isLibrary)) {
+            return fail("a static library cannot contain other libraries; name them where the program is linked");
+        }
     }
     return true;
 }
@@ -159,6 +183,48 @@ bool analyze(const Options& options, Analysis& analysis) {
     return !analysis.set.hasErrors();
 }
 
+/// Writes the C header of a library.
+bool writeHeader(const Options& options, const Program& program) {
+    const std::string text = makeExportHeader(program, options.header);
+    if (text.empty()) {
+        return fail("this library would be empty: mark what it offers with 'pub extern \"C\"'");
+    }
+    std::error_code failure;
+    llvm::raw_fd_ostream stream(options.header, failure, llvm::sys::fs::OF_Text);
+    if (failure) {
+        return fail("cannot write '" + options.header + "': " + failure.message());
+    }
+    stream << text;
+    return true;
+}
+
+/// The name of the output if the command does not give one.
+std::string defaultOutput(const Options& options, const llvm::Triple& triple) {
+    const std::string name = llvm::sys::path::stem(options.source).str();
+    if (options.writesLlvm) {
+        return name + ".ll";
+    }
+    const bool isWindows = triple.isOSWindows();
+    switch (options.target.kind) {
+    case OutputKind::Executable: break;
+    case OutputKind::Object: return name + (isWindows ? ".obj" : ".o");
+    case OutputKind::StaticLibrary: return isWindows ? name + ".lib" : "lib" + name + ".a";
+    case OutputKind::SharedLibrary: return isWindows ? name + ".dll" : "lib" + name + (triple.isOSDarwin() ? ".dylib" : ".so");
+    }
+    return name + (isWindows ? ".exe" : "");
+}
+
+/// Where the C header goes: `libshapes.so` gets `shapes.h` next to it.
+std::string defaultHeader(const std::string& output, const llvm::Triple& triple) {
+    llvm::StringRef name = llvm::sys::path::stem(output);
+    if (!triple.isOSWindows()) {
+        name.consume_front("lib");
+    }
+    llvm::SmallString<256> path = llvm::sys::path::parent_path(output);
+    llvm::sys::path::append(path, name + ".h");
+    return std::string(path);
+}
+
 /// Builds one program. `options.output` must be set.
 bool compile(const Options& options) {
     Analysis analysis;
@@ -166,8 +232,11 @@ bool compile(const Options& options) {
         return false;
     }
     const Program& program = analysis.program;
-    if (options.kind == Output::Executable && program.main == nullptr) {
+    if (options.target.kind == OutputKind::Executable && !options.writesLlvm && program.main == nullptr) {
         return fail("'" + options.source + "' has no function 'main'");
+    }
+    if (options.makesLibrary() && !writeHeader(options, program)) {
+        return false;
     }
 
     std::string problem;
@@ -182,12 +251,12 @@ bool compile(const Options& options) {
         return fail(problem);
     }
     const std::unique_ptr<llvm::Module> module =
-        generate(program, context, std::move(bridges), *target, options.target.mode, problem);
+        generate(program, context, std::move(bridges), *target, options.target, problem);
     if (module == nullptr) {
         return fail("this is a bug in the compiler: it made code that is not valid\n" + problem);
     }
 
-    if (options.kind == Output::Llvm) {
+    if (options.writesLlvm) {
         std::error_code failure;
         llvm::raw_fd_ostream stream(options.output, failure, llvm::sys::fs::OF_Text);
         if (failure) {
@@ -196,7 +265,7 @@ bool compile(const Options& options) {
         module->print(stream, nullptr);
         return true;
     }
-    if (options.kind == Output::Object) {
+    if (options.target.kind == OutputKind::Object) {
         return writeObject(*module, *target, options.output, problem) || fail(problem);
     }
 
@@ -222,7 +291,7 @@ bool compile(const Options& options) {
     for (size_t i = 0; i < options.cSources.size(); ++i) {
         const std::string& source = options.cSources[i];
         std::string messages;
-        const bool isGood = compileC(source, cOptions(options), options.target.mode, linking.objects[i + 1], messages);
+        const bool isGood = compileC(source, cOptions(options), options.target, linking.objects[i + 1], messages);
         std::cerr << messages;
         if (!isGood) {
             return fail("'" + source + "' could not be compiled");
@@ -236,6 +305,20 @@ bool compile(const Options& options) {
         }
     }
     linking.objects.insert(linking.objects.end(), options.objects.begin(), options.objects.end());
+    if (options.target.kind == OutputKind::StaticLibrary) {
+        const std::string ending = target->getTargetTriple().isOSWindows() ? ".obj" : ".o";
+        std::vector<std::pair<std::string, std::string>> members;
+        for (size_t i = 0; i < linking.objects.size(); ++i) {
+            const std::string name = i == 0                              ? llvm::sys::path::stem(options.source).str() + ending
+                                     : i <= options.cSources.size() ? llvm::sys::path::filename(options.cSources[i - 1]).str() + ending
+                                     : i < made                          ? "crucioRuntime" + ending
+                                                                         : llvm::sys::path::filename(linking.objects[i]).str();
+            members.emplace_back(name, linking.objects[i]);
+        }
+        return makeArchive(members, options.output, target->getTargetTriple(), problem) ||
+               fail("cannot write '" + options.output + "': " + problem);
+    }
+    linking.isShared = options.target.kind == OutputKind::SharedLibrary;
     linking.libraries = options.libraries;
     if (!target->getTargetTriple().isOSWindows()) {
         linking.libraries.push_back("m");
@@ -261,17 +344,16 @@ int build(const std::vector<std::string>& arguments, bool runs) {
         return 2;
     }
     const llvm::Triple triple(tripleOf(options));
-    const std::string suffix = options.kind == Output::Llvm     ? ".ll"
-                               : options.kind == Output::Object ? (triple.isOSWindows() ? ".obj" : ".o")
-                               : triple.isOSWindows()           ? ".exe"
-                                                                : "";
     if (!runs) {
         if (options.output.empty()) {
-            options.output = llvm::sys::path::stem(options.source).str() + suffix;
+            options.output = defaultOutput(options, triple);
             if (options.output == options.source) {
                 fail("choose a name for the output with '-o'");
                 return 2;
             }
+        }
+        if (options.makesLibrary() && options.header.empty()) {
+            options.header = defaultHeader(options.output, triple);
         }
         return compile(options) ? 0 : 1;
     }

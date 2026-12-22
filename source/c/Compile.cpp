@@ -73,14 +73,21 @@ bool compileFile(const std::string& source, const COptions& options, const std::
 
 } // namespace
 
-bool compileC(const std::string& source, const COptions& options, BuildMode mode, const std::string& output,
-              std::string& messages) {
-    switch (mode) {
-    case BuildMode::Debug: return compileFile(source, options, {"-O0", "-g"}, output, messages);
-    case BuildMode::ReleaseSafe: return compileFile(source, options, {"-O2"}, output, messages);
-    case BuildMode::ReleaseFast: return compileFile(source, options, {"-O3", "-DNDEBUG"}, output, messages);
+bool compileC(const std::string& source, const COptions& options, const TargetOptions& target,
+              const std::string& output, std::string& messages) {
+    std::vector<std::string> flags;
+    switch (target.mode) {
+    case BuildMode::Debug: flags = {"-O0", "-g"}; break;
+    case BuildMode::ReleaseSafe: flags = {"-O2"}; break;
+    case BuildMode::ReleaseFast: flags = {"-O3", "-DNDEBUG"}; break;
     }
-    return false;
+    if (target.kind != OutputKind::Executable && !llvm::StringRef(options.triple).contains("windows")) {
+        flags.push_back("-fPIC");
+    }
+    if (target.kind == OutputKind::SharedLibrary) {
+        flags.push_back("-fvisibility=hidden");
+    }
+    return compileFile(source, options, flags, output, messages);
 }
 
 bool compileWindowsRuntime(const COptions& options, const std::string& output, std::string& messages) {

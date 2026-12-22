@@ -1,0 +1,65 @@
+// A library that C programs use. tests/run.py builds it as a static and as a
+// shared library, compiles shapesTest.c and shapesTest.cpp with its header, and
+// runs them.
+import std.textBuffers;
+import c "helper.h" as helper;
+import more.colors;
+
+/// A point that C can look into.
+pub struct Point {
+    pub int32 x;
+    pub int32 y;
+}
+/// With another struct in it, and names that are special in C.
+pub struct Frame {
+    pub Point origin;
+    pub [2]Point corners;
+    pub float32 int;
+    pub *var Point next;
+    pub [2][3]uint8 grid;
+    pub ?(int64(int64, *Point)) callback;
+    pub ?(void([]int32)) onlyCrucio;
+    pub colors.Color color;
+}
+/// C sees only pointers to this one, because its fields are private.
+pub struct Counter {
+    int32 total;
+    []Point points;
+}
+pub enum Level { Low = -1, Middle, High = 100 }
+
+var Counter theCounter = Counter { total = 0, points = noPoints[..] };
+[0]Point noPoints = [];
+
+/// Adds two numbers.
+/// It stops the program if the sum is too large.
+pub extern "C" int32 shapesAdd(int32 a, int32 b) { return a + b; }
+
+pub extern "C" *var Counter shapesCounter() { return &var theCounter; }
+pub extern "C" int32 shapesCount(*var Counter counter, int32 class) {
+    counter.total += class;
+    return counter.total;
+}
+pub extern "C" void shapesMove(*var Point point, Level level) {
+    point.x += cast<int32>(cast<int8>(level));
+    point.y *= 2;
+}
+pub extern "C" int64 shapesVisit(*Frame frame) {
+    val callback = frame.callback;
+    if (callback == null) { return -1; }
+    return callback(40, &frame.corners[1]) + frame.next.x + frame.grid[1][2] + helper.helperTwice(frame.origin.y);
+}
+pub extern "C" Level shapesLevel(bool isHigh) { return if (isHigh) .High else .Low; }
+pub extern "C" colors.Color shapesColor(*colors.Mixed mixed, colors.Color second) { return if (mixed.first == second) .Red else second; }
+
+/// Writes a point as text, and returns how long that is.
+pub extern "C" usize shapesDescribe(*Point point, *var char8 buffer, usize size) {
+    val text = textBuffers.formatIntoBuffer(unsafe sliceFrom(buffer, size), "({point.x}, {point.y})");
+    return if (text != null) text.length else 0;
+}
+pub extern "C" void shapesFill(*var helper.HelperData data, ?*void nothing) { data.value = if (nothing == null) 7 else 8; }
+pub extern "C" int32(int32) shapesPick() { return addOne; }
+int32 addOne(int32 x) { return x + 1; }
+
+extern "C" int32 shapesHidden() { return 5; }
+int32 unused() { return shapesHidden(); }
