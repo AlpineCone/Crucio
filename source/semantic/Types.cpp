@@ -77,7 +77,7 @@ const Type* TypeTable::optional(const Type* value) {
     return unique(TypeKind::Optional, false, value, 0);
 }
 
-const Type* TypeTable::function(const Type* result, const std::vector<const Type*>& parameters) {
+const Type* TypeTable::function(const Type* result, const std::vector<const Type*>& parameters, bool isCapturing) {
     if (result->isError()) {
         return result;
     }
@@ -86,10 +86,10 @@ const Type* TypeTable::function(const Type* result, const std::vector<const Type
             return parameter;
         }
     }
-    const Type*& type = functions[{result, parameters}];
+    const Type*& type = functions[{result, parameters, isCapturing}];
     if (type == nullptr) {
         type = arena.create<Type>(Type{
-            .kind = TypeKind::Function, .element = result, .parameters = arena.copy(parameters)});
+            .kind = isCapturing ? TypeKind::Capturing : TypeKind::Function, .element = result, .parameters = arena.copy(parameters)});
     }
     return type;
 }
@@ -130,7 +130,7 @@ std::string toString(const Type* type) {
     // belong to its result.
     const auto inner = [&] {
         const std::string text = toString(type->element);
-        return type->element->is(TypeKind::Function) ? std::format("({})", text) : text;
+        return type->element->isCallable() ? std::format("({})", text) : text;
     };
     switch (type->kind) {
     case TypeKind::Pointer:
@@ -144,8 +144,10 @@ std::string toString(const Type* type) {
         return type->length >= unknownLength ? "[?]" + inner() : std::format("[{}]{}", type->length, inner());
     case TypeKind::Optional: return "?" + inner();
     case TypeKind::Result: return std::format("{}!{}", type->failure->name, inner());
-    case TypeKind::Function: {
-        std::string text = toString(type->element) + "(";
+    case TypeKind::Function:
+    case TypeKind::Capturing: {
+        std::string text = type->is(TypeKind::Capturing) ? "capturing " : "";
+        text += (type->element->is(TypeKind::Capturing) ? inner() : toString(type->element)) + "(";
         for (size_t i = 0; i < type->parameters.size(); ++i) {
             text += (i == 0 ? "" : ", ") + toString(type->parameters[i]);
         }

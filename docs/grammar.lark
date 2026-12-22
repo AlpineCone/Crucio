@@ -51,8 +51,9 @@ attr_call: ATTR_OPEN expr ("," expr)* [","] ")"
 
 // A function type is a declaration with its names removed, so the prefixes
 // belong to the result: *Node(int32) returns *Node. Parentheses change that.
-?type: prefix_type | function_type
-function_type: type "(" [type ("," type)*] ")"
+?type: plain_type | _CAPTURING function_type       -> capturing
+?plain_type: prefix_type | function_type
+function_type: plain_type "(" [type ("," type)*] ")"
 ?prefix_type: "*" prefix_type                -> pointer
             | "*" VAR prefix_type            -> var_pointer
             | "[" "]" prefix_type            -> slice
@@ -154,6 +155,7 @@ _CLOBBER: /\bclobber\b/
 _AS: /\bas\b/
 _BREAK: /\bbreak\b/
 _C_HEADER: /\bc\b/
+_CAPTURING: /\bcapturing\b/
 _CATCH: /\bcatch\b/
 _COMPTIME: /\bcomptime\b/
 _CONTINUE: /\bcontinue\b/
@@ -201,7 +203,7 @@ PRODUCT: "/" | "%" | "*%"
 ASSIGN_OP: /(\+%|-%|\*%|<<|>>|[-+*\/%&|^])=/
 ATTR: /@[a-z]\w*(?![\w(])/
 ATTR_OPEN: /@[a-z]\w*\(/
-NAME: /\b(?!(as|asm|break|catch|comptime|continue|defer|else|enum|errdefer|extern|fail|false|for|if|import|in|interface|null|pub|resource|return|self|struct|switch|test|true|try|type|union|unsafe|val|var|while)\b)[A-Za-z_]\w*\b/
+NAME: /\b(?!(as|asm|break|capturing|catch|comptime|continue|defer|else|enum|errdefer|extern|fail|false|for|if|import|in|interface|null|pub|resource|return|self|struct|switch|test|true|try|type|union|unsafe|val|var|while)\b)[A-Za-z_]\w*\b/
 // Any word, keywords included. C libraries have fields with names such as type.
 WORD: /\b[A-Za-z_]\w*\b/
 INT: /\b(0x[0-9A-Fa-f_]+|0b[01_]+|0o[0-7_]+|0|[1-9][0-9_]*)(?![\w])(?!\.[0-9])/

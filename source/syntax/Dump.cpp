@@ -208,7 +208,7 @@ private:
         close();
     }
     void visit(const FunctionType& n) {
-        open("function");
+        open(n.isCapturing ? "capturing" : "function");
         node(n.result);
         nodes(n.parameters);
         close();

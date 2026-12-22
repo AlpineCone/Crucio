@@ -130,6 +130,8 @@ private:
     std::unordered_map<const Type*, llvm::Function*> comparisons;
     std::vector<std::pair<const Type*, llvm::Function*>> pendingComparisons;
     std::map<std::string, llvm::GlobalVariable*, std::less<>> strings;
+    std::map<const Type*, std::unique_ptr<Type>> capturingTypes;
+    std::map<const Type*, llvm::Function*> forwarders;
     llvm::Function* trapFunction = nullptr;
     std::map<const SourceFile*, llvm::DIFile*> debugFiles;
     llvm::DISubprogram* debugScope = nullptr;
@@ -173,6 +175,7 @@ private:
         case TypeKind::Float: return llvm::Type::getFloatingPointTy(context, semantics(type));
         case TypeKind::Pointer:
         case TypeKind::Function: return pointerType;
+        case TypeKind::Capturing: // The code, and what it gets behind its other arguments.
         case TypeKind::InterfacePointer: return llvm::StructType::get(context, {pointerType, pointerType});
         case TypeKind::Interface:
         case TypeKind::Parameter: return nullptr;
@@ -273,6 +276,9 @@ private:
         for (const Type* parameter : type->parameters) {
             parameters.push_back(isAggregate(parameter) ? pointerType : lower(parameter));
         }
+        if (type->is(TypeKind::Capturing)) {
+            parameters.push_back(pointerType);
+        }
         return llvm::FunctionType::get(viaMemory ? builder.getVoidTy() : lower(type->element), parameters,
                                        isVariadic);
     }
@@ -290,6 +296,47 @@ private:
             return type->isSigned ? llvm::Attribute::SExt : llvm::Attribute::ZExt;
         }
         return std::nullopt;
+    }
+
+    /// The type of a function with captured variables. It needs no entry in the
+    /// table of types, because only its parts matter here.
+    const Type* capturing(const Type* function) {
+        std::unique_ptr<Type>& type = capturingTypes[function];
+        if (type == nullptr) {
+            type = std::make_unique<Type>(*function);
+            type->kind = TypeKind::Capturing;
+        }
+        return type.get();
+    }
+
+    /// The code that calls an ordinary function, whose address it gets, where a
+    /// capturing one is wanted.
+    llvm::Function* forwarder(const Type* type) {
+        llvm::Function*& known = forwarders[type];
+        if (known == nullptr) {
+            known = llvm::Function::Create(signature(capturing(type), false), llvm::GlobalValue::InternalLinkage,
+                                           "crucio.forward", *module);
+            known->setAttributes(attributes(type));
+            prepare(*known);
+            llvm::IRBuilder<> body(BasicBlock::Create(context, "entry", known));
+            std::vector<Value*> arguments;
+            for (llvm::Argument& argument : known->args()) {
+                arguments.push_back(&argument);
+            }
+            Value* target = arguments.back();
+            arguments.pop_back();
+            llvm::CallInst* result = body.CreateCall(signature(type, false), target, arguments);
+            result->setAttributes(attributes(type));
+            result->setTailCall();
+            if (type->element->is(TypeKind::Never)) {
+                body.CreateUnreachable();
+            } else if (result->getType()->isVoidTy()) {
+                body.CreateRetVoid();
+            } else {
+                body.CreateRet(result);
+            }
+        }
+        return known;
     }
 
     llvm::AttributeList attributes(const Type* type) {
@@ -332,7 +379,7 @@ private:
             }
         }
         llvm::Function* result = llvm::Function::Create(
-            signature(function.type, function.isVariadic),
+            signature(function.captures.empty() ? function.type : capturing(function.type), function.isVariadic),
             isVisible ? llvm::GlobalValue::ExternalLinkage : llvm::GlobalValue::InternalLinkage,
             function.linkName, *module);
         result->setAttributes(attributes(function.type));
@@ -442,6 +489,12 @@ private:
                 value = slot;
             }
             locals[parameter] = value;
+        }
+        for (unsigned i = 0; i < function.captures.size(); ++i) {
+            Value* place = builder.CreateConstInBoundsGEP1_64(pointerType, argument, i);
+            llvm::LoadInst* address = builder.CreateLoad(pointerType, place, llvm::StringRef(function.captures[i]->name));
+            address->setMetadata(llvm::LLVMContext::MD_nonnull, llvm::MDNode::get(context, {}));
+            locals[function.captures[i]] = address;
         }
         statement(function.body);
         if (function.success->is(TypeKind::Void)) {
@@ -773,6 +826,9 @@ private:
             llvm::Constant* value = constant(expr->a);
             if (expr->conversion == Conversion::Wrap && !expr->type->isNullable()) {
                 return structConstant(llvm::cast<llvm::StructType>(type), {value, builder.getTrue()});
+            }
+            if (expr->conversion == Conversion::Capture) {
+                return llvm::ConstantStruct::get(llvm::cast<llvm::StructType>(type), {forwarder(expr->a->type), value});
             }
             return value;
         }
@@ -1115,6 +1171,20 @@ private:
         return result;
     }
 
+    /// A function and the addresses of the variables around it. They stay the
+    /// same for as long as the variables live, and so does what is stored here,
+    /// however often this runs.
+    Value* capture(const Expr* expr) {
+        const std::vector<Local*>& variables = expr->function->captures;
+        llvm::IRBuilder<> entry(allocations);
+        Value* addresses = entry.CreateAlloca(llvm::ArrayType::get(pointerType, variables.size()), nullptr, "captured");
+        for (unsigned i = 0; i < variables.size(); ++i) {
+            builder.CreateStore(locals.at(variables[i]), builder.CreateConstInBoundsGEP1_64(pointerType, addresses, i));
+        }
+        Value* made = builder.CreateInsertValue(llvm::PoisonValue::get(lower(expr->type)), codeOf(*expr->function), 0);
+        return builder.CreateInsertValue(made, addresses, 1);
+    }
+
     /// Computes an expression that is not an aggregate. Null for void and never.
     Value* value(const Expr* expr) {
         const Type* type = expr->type;
@@ -1124,6 +1194,7 @@ private:
         case ExprKind::Null:
         case ExprKind::String:
         case ExprKind::Function: return constant(expr);
+        case ExprKind::Capture: return capture(expr);
         case ExprKind::Local:
         case ExprKind::Global:
         case ExprKind::Dereference:
@@ -1504,6 +1575,10 @@ private:
             arguments.push_back(operand(item));
         }
         setLocation(expr->range);
+        if (type->is(TypeKind::Capturing)) {
+            arguments.push_back(builder.CreateExtractValue(target, 1));
+            target = builder.CreateExtractValue(target, 0);
+        }
         if (isMethod) {
             // The value whose type is not known here brings its methods along.
             Value*& self = arguments[viaMemory ? 1 : 0];
@@ -1806,6 +1881,10 @@ private:
                                              : builder.CreateIntCast(value, type, from->isSigned);
         case Conversion::Truncate: return builder.CreateTrunc(value, type);
         case Conversion::Relax: return value;
+        case Conversion::Capture: {
+            Value* made = builder.CreateInsertValue(llvm::PoisonValue::get(type), forwarder(from), 0);
+            return builder.CreateInsertValue(made, value, 1);
+        }
         case Conversion::Implement: {
             Value* pointer = builder.CreateInsertValue(llvm::PoisonValue::get(type), value, 0);
             return builder.CreateInsertValue(pointer, defineTable(*expr->table), 1);

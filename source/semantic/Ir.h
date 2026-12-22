@@ -175,6 +175,7 @@ enum class ExprKind : uint8_t {
     Temporary, ///< The value of a, kept in `local` until the block around the statement ends.
     // Values
     Function, ///< `function`
+    Capture,  ///< `function`, together with where the variables are that it captures
     Address,  ///< &a
     SliceOf,  ///< a[b..c], where a is a slice. b and c may be null.
     ArraySlice, ///< The array place a as a slice.
@@ -212,6 +213,7 @@ enum class Conversion : uint8_t {
     Unwrap,    ///< ?T to T where the checker has proved that it is not null.
     Reinterpret, ///< The same bits as another scalar of the same size.
     Implement, ///< *T to *I, with `table`.
+    Capture,   ///< A function to one of a capturing type.
     Relax,     ///< The same bits: *var T to *T, *T to *void, or []var T to []T.
 };
 
@@ -301,6 +303,7 @@ struct Function {
     State signature = State::New;
     State check = State::New;        ///< Of the body.
     std::vector<Local*> parameters;
+    std::vector<Local*> captures; ///< Of an inline function: the variables around it that it uses.
     std::vector<Expr*> defaults; ///< One for each parameter. May be null.
     const Type* type = nullptr;
     GenericArguments arguments;

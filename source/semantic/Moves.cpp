@@ -301,10 +301,16 @@ private:
             }
             return;
         }
-        Holder holder;
-        if (Status* status = find(place, holder); status != nullptr && requirePresent(holder, *status, place->range) &&
-                                                  holder.first == self) {
-            *status = Status::Read;
+        if (place->kind == ExprKind::Local) {
+            useWhole(place->local, place->range);
+        }
+    }
+
+    /// Uses a variable without taking the value away.
+    void useWhole(const Local* variable, SourceRange range) {
+        const auto found = flow.holders.find({variable, whole});
+        if (found != flow.holders.end() && requirePresent(found->first, found->second, range) && variable == self) {
+            found->second = Status::Read;
         }
     }
 
@@ -328,7 +334,8 @@ private:
         }
         look(place);
         if (!place->inUnsafe) {
-            const char* const where = rootOf(place)->kind == ExprKind::Global    ? "a global"
+            const char* const where = place->kind == ExprKind::Local             ? "a function around this one"
+                                      : rootOf(place)->kind == ExprKind::Global  ? "a global"
                                       : place->kind == ExprKind::Field           ? "a field"
                                       : place->kind == ExprKind::Element || place->kind == ExprKind::SliceElement
                                           ? "an array"
@@ -420,6 +427,11 @@ private:
             break;
         }
         case ExprKind::Switch: visitSwitch(expr, use); break;
+        case ExprKind::Capture:
+            for (const Local* each : expr->function->captures) {
+                useWhole(each, expr->range);
+            }
+            break;
         case ExprKind::Jump: visit(expr->jump); break;
         default:
             visit(expr->a, Use::Move);

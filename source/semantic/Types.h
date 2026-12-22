@@ -29,6 +29,7 @@ enum class TypeKind : uint8_t {
     Array,
     Optional,
     Function,
+    Capturing, ///< A function that can use variables of the function that made it.
     Struct,
     Enum,
     Result,    ///< A value or an error.
@@ -48,9 +49,9 @@ struct Type {
     bool isSigned = false;        ///< Integer.
     bool isPointerSized = false;  ///< usize and isize.
     bool isMutable = false;       ///< Pointer, InterfacePointer and Slice: whether it can be written through.
-    const Type* element = nullptr; ///< Pointer, Slice, Array, Optional and Result; result of Function.
+    const Type* element = nullptr; ///< Pointer, Slice, Array, Optional and Result; result of Function and Capturing.
     uint64_t length = 0;          ///< Array.
-    std::span<const Type* const> parameters{}; ///< Function.
+    std::span<const Type* const> parameters{}; ///< Function and Capturing.
     StructInfo* structure = nullptr;         ///< Struct.
     EnumInfo* enumeration = nullptr;         ///< Enum.
     const Type* failure = nullptr;           ///< Result: the enum of its errors.
@@ -58,6 +59,7 @@ struct Type {
     std::string_view name{};      ///< Built-in types and those with a declaration.
 
     bool is(TypeKind wanted) const { return kind == wanted; }
+    bool isCallable() const { return kind == TypeKind::Function || kind == TypeKind::Capturing; }
     bool isError() const { return kind == TypeKind::Error; }
     bool isNumber() const { return kind == TypeKind::Integer || kind == TypeKind::Float; }
     /// An optional that needs no flag, because null can stand for "absent".
@@ -94,7 +96,7 @@ public:
     const Type* slice(const Type* element, bool isMutable);
     const Type* array(const Type* element, uint64_t length);
     const Type* optional(const Type* value);
-    const Type* function(const Type* result, const std::vector<const Type*>& parameters);
+    const Type* function(const Type* result, const std::vector<const Type*>& parameters, bool isCapturing = false);
     const Type* result(const Type* value, const Type* failure);
     /// Every call makes a new type, because these are told apart by name.
     const Type* structure(std::string_view name, StructInfo* info);
@@ -108,7 +110,7 @@ private:
     std::map<std::string_view, const Type*> builtins;
     using Key = std::tuple<TypeKind, bool, const Type*, uint64_t>;
     std::map<Key, const Type*> compound;
-    std::map<std::pair<const Type*, std::vector<const Type*>>, const Type*> functions;
+    std::map<std::tuple<const Type*, std::vector<const Type*>, bool>, const Type*> functions;
     std::map<std::pair<const Type*, const Type*>, const Type*> results;
 
     const Type* builtin(std::string_view name, Type type);

@@ -32,7 +32,8 @@ struct Reach {
     /// stored through the pointer.
     int longest = INT_MAX;
     /// If that is `caller`: the parameter that points there itself, so that
-    /// everything read through it lives at least as long.
+    /// everything read through it lives at least as long. What an inline
+    /// function gets may be anywhere, so that is `caller` for it as well.
     const Local* parameter = nullptr;
 
     bool operator==(const Reach&) const = default;
@@ -44,6 +45,8 @@ Reach either(const Reach& a, const Reach& b) {
     Reach result = a.shortest >= b.shortest ? a : b;
     if (a.shortest == b.shortest && a.shortest != always) {
         result.isContent = a.isContent && b.isContent && a.source == b.source;
+    } else if (std::min(a.shortest, b.shortest) != always) {
+        result.isContent = false;
     }
     result.longest = std::min(a.longest, b.longest);
     result.parameter = a.longest < b.longest ? a.parameter : b.longest < a.longest ? b.parameter : a.parameter;
@@ -75,21 +78,7 @@ public:
         : function(function), prepare(prepare) {}
 
     std::vector<ScopeProblem> run() {
-        for (const Local* parameter : function.parameters) {
-            Variable& variable = variables[parameter];
-            variable.lifetime = local;
-            if (!canHold(parameter->type)) {
-                continue;
-            }
-            variable.content = unscoped;
-            if (!parameter->isEscaping) {
-                variable.content = {.shortest = caller, .source = parameter, .isContent = false, .longest = always};
-                if (isPointer(parameter->type)) {
-                    variable.content.longest = caller;
-                    variable.content.parameter = parameter;
-                }
-            }
-        }
+        declareParameters(function, caller);
         // A loop can bring a value back to where the variable was used before,
         // so this repeats until nothing changes. It ends because lifetimes only
         // get worse.
@@ -106,6 +95,7 @@ private:
     struct Variable {
         int lifetime = local;
         Reach content;
+        int passed = caller; ///< Of a parameter: how long lives what it gets.
     };
 
     const Function& function;
@@ -117,6 +107,67 @@ private:
     bool isReporting = false;
     int depth = local;
     int statementDepth = local; ///< Of the block with the statement that is visited.
+    int resultDepth = local;    ///< What lives in this depth or deeper is gone after `return`.
+    bool isInline = false;      ///< Whether this is inside of an inline function.
+
+    /// What the arguments point to gets the lifetime `passed`, and the
+    /// parameters themselves the next one.
+    void declareParameters(const Function& declared, int passed) {
+        for (const Local* parameter : declared.parameters) {
+            Variable& variable = variables[parameter];
+            variable.lifetime = passed + 1;
+            variable.passed = passed;
+            if (!canHold(parameter->type)) {
+                continue;
+            }
+            Reach content = unscoped;
+            if (!parameter->isEscaping) {
+                content = {.shortest = passed, .source = parameter, .isContent = false, .longest = always};
+                if (isPointer(parameter->type)) {
+                    content.longest = caller;
+                    content.parameter = parameter;
+                }
+            }
+            if (variable.content == Reach{}) {
+                variable.content = content;
+            } else {
+                update(variable, content);
+            }
+        }
+    }
+
+    /// An inline function can run at any time while it is known, but the order
+    /// makes no difference here. So its body is one more block, which sees the
+    /// variables around it. Its arguments may come from any code that the
+    /// function is given to, so they count as gone before anything here is.
+    Reach visitCapture(const Expr* expr) {
+        const Function& inner = *expr->function;
+        reportEscapingParameters(expr);
+        const int outerResult = std::exchange(resultDepth, depth + 2);
+        const int outerStatement = statementDepth;
+        const bool outerInline = std::exchange(isInline, true);
+        declareParameters(inner, depth + 1);
+        visit(inner.body, depth + 2);
+        resultDepth = outerResult;
+        statementDepth = outerStatement;
+        isInline = outerInline;
+        Reach result = unscoped;
+        for (const Local* each : inner.captures) {
+            const int lifetime = variables[each].lifetime;
+            result = either(result, {.shortest = lifetime, .source = each, .isContent = false, .longest = always});
+        }
+        return result;
+    }
+
+    void reportEscapingParameters(const Expr* expr) {
+        if (!expr->inUnsafe &&
+            std::ranges::any_of(expr->function->parameters, [](const Local* each) { return each->isEscaping; })) {
+            report(expr->range,
+                   std::format("using '{}' as a value is unsafe, because its type does not show '@escapes'",
+                               expr->function->name),
+                   "write 'unsafe' before it");
+        }
+    }
 
     void report(SourceRange range, std::string message, std::string hint) {
         if (isReporting) {
@@ -137,6 +188,7 @@ private:
         switch (type->kind) {
         case TypeKind::Pointer:
         case TypeKind::Slice:
+        case TypeKind::Capturing:
         case TypeKind::InterfacePointer: return true;
         case TypeKind::Array:
         case TypeKind::Optional: return canHold(type->element);
@@ -212,15 +264,8 @@ private:
             visit(expr->c);
             return result;
         }
-        case ExprKind::Function:
-            if (!expr->inUnsafe &&
-                std::ranges::any_of(expr->function->parameters, [](const Local* each) { return each->isEscaping; })) {
-                report(expr->range,
-                       std::format("using '{}' as a value is unsafe, because its type does not show '@escapes'",
-                                   expr->function->name),
-                       "write 'unsafe' before it");
-            }
-            return unscoped;
+        case ExprKind::Function: reportEscapingParameters(expr); return unscoped;
+        case ExprKind::Capture: return visitCapture(expr);
         case ExprKind::Convert:
         case ExprKind::Data:
         case ExprKind::Never:
@@ -300,10 +345,9 @@ private:
             called = static_cast<const InterfaceInfo*>(expr->items[0]->type->element->info)->slots[expr->a->index];
         } else if (expr->a->kind == ExprKind::Function) {
             called = expr->a->function;
-        } else {
-            visit(expr->a);
         }
-        Reach result;
+        // A capturing function may give back what it captured.
+        Reach result = called == nullptr ? visit(expr->a) : Reach{};
         for (size_t i = 0; i < expr->items.size(); ++i) {
             const Expr* argument = expr->items[i];
             const Reach value = visitArgument(argument);
@@ -448,8 +492,8 @@ private:
             (place.address.longest >= local && reach.shortest <= place.address.longest) ||
             // What was read through a parameter lives as long as what the
             // parameter points to.
-            (place.address.longest == caller && reach.shortest == caller && reach.isContent &&
-             reach.source == place.address.parameter);
+            (place.address.longest == caller && reach.isContent && place.address.parameter != nullptr &&
+             reach.source == place.address.parameter && reach.shortest == variables[reach.source].passed);
         if (!isGood && !inUnsafe) {
             reportEscape(reach, value->range,
                          place.isEscaping ? "this field has '@escapes'" : "the place it is stored in may live longer");
@@ -471,9 +515,9 @@ private:
 
     /// `return`, or an error that leaves the function.
     void checkResult(const Reach& value, SourceRange range) {
-        if (value.shortest >= local) {
+        if (value.shortest >= resultDepth) {
             report(range, std::format("the result may point to '{}', which is gone when the function ends", name(value)), "");
-        } else if (value.shortest == caller && function.escapes) {
+        } else if (value.shortest == caller && function.escapes && !isInline) {
             report(range,
                    std::format("the result may depend on '{}', but this function has '@escapes'", name(value)),
                    "only what lives always can be returned here");

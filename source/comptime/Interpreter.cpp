@@ -46,12 +46,18 @@ struct InterfaceValue {
     const MethodTable* table = nullptr;
 };
 
+/// An inline function and the variables that it captured.
+struct CapturingValue {
+    const Function* function = nullptr;
+    std::vector<std::shared_ptr<Object>> captures;
+};
+
 /// A value of the program. Structs, arrays, and enums with data have `Parts`.
 /// So have optionals and results, with one part or none. An absent pointer has
 /// no data.
 struct Value {
     using Parts = std::vector<Value>;
-    std::variant<std::monostate, APSInt, APFloat, Reference, SliceValue, InterfaceValue, const Function*, Parts> data;
+    std::variant<std::monostate, APSInt, APFloat, Reference, SliceValue, InterfaceValue, const Function*, CapturingValue, Parts> data;
     /// The variant of an enum with data. For an optional, 1 if it has a value.
     /// For a result, 1 if it has an error.
     uint32_t index = 0;
@@ -282,6 +288,10 @@ private:
                 fail(expr->range, std::format("'{}' is known only when the program runs", expr->local->name));
                 return {};
             }
+            if (!found->second->isAlive) {
+                fail(expr->range, std::format("'{}' is gone", expr->local->name));
+                return {};
+            }
             return pointerTo(found->second);
         }
         case ExprKind::Temporary: {
@@ -371,6 +381,19 @@ private:
         case ExprKind::Null: return type->isNullable() ? Value{} : whole({});
         case ExprKind::String: return textValue(expr);
         case ExprKind::Function: return {.data = const_cast<const Function*>(expr->function)};
+        case ExprKind::Capture: {
+            CapturingValue made;
+            made.function = expr->function;
+            for (const Local* each : expr->function->captures) {
+                const auto found = frame->locals.find(each);
+                if (found == frame->locals.end()) {
+                    fail(expr->range, std::format("'{}' is known only when the program runs", each->name));
+                    return {};
+                }
+                made.captures.push_back(found->second);
+            }
+            return {.data = std::move(made)};
+        }
         case ExprKind::Local:
         case ExprKind::Global:
         case ExprKind::Dereference:
@@ -781,6 +804,7 @@ private:
         const Type* from = withoutEnum(expr->a->type);
         const Type* to = withoutEnum(expr->type);
         switch (expr->conversion) {
+        case Conversion::Capture:
         case Conversion::Relax: return value;
         case Conversion::Unwrap: return from->isNullable() ? value : std::move(value.parts()[0]);
         case Conversion::Wrap:
@@ -873,12 +897,18 @@ private:
         const Expr* callee = expr->a;
         const bool isMethod = callee->kind == ExprKind::CallMethod;
         const Function* function = nullptr;
+        std::vector<std::shared_ptr<Object>> captures;
         if (!isMethod) {
             const Value target = eval(callee);
             if (!isRunning()) {
                 return {};
             }
-            function = std::get<const Function*>(target.data);
+            if (const auto* capturing = std::get_if<CapturingValue>(&target.data)) {
+                function = capturing->function;
+                captures = capturing->captures;
+            } else {
+                function = std::get<const Function*>(target.data);
+            }
         }
         Value::Parts arguments;
         for (const Expr* item : expr->items) {
@@ -896,10 +926,11 @@ private:
             }
             arguments[0] = {.data = self.self};
         }
-        return call(*function, std::move(arguments), expr->range);
+        return call(*function, std::move(arguments), expr->range, captures);
     }
 
-    Value call(const Function& function, Value::Parts arguments, SourceRange range = {}) {
+    Value call(const Function& function, Value::Parts arguments, SourceRange range = {},
+               const std::vector<std::shared_ptr<Object>>& captures = {}) {
         if (function.isAbstract) {
             stop(Evaluation::Status::Unknown);
             return {};
@@ -924,9 +955,15 @@ private:
         for (size_t i = 0; i < arguments.size(); ++i) {
             inner.locals[function.parameters[i]] = makeObject(std::move(arguments[i]));
         }
+        for (size_t i = 0; i < captures.size(); ++i) {
+            inner.locals[function.captures[i]] = captures[i];
+        }
         frame = &inner;
         run(function.body);
         frame = inner.caller;
+        for (const Local* each : function.captures) {
+            inner.locals.erase(each); // Those live on.
+        }
         for (const auto& [local, object] : inner.locals) {
             object->isAlive = false;
         }
@@ -1297,6 +1334,15 @@ private:
             Expr* expr = make(ExprKind::Function, type, range);
             expr->function = const_cast<Function*>(std::get<const Function*>(value.data));
             return expr;
+        }
+        case TypeKind::Capturing: {
+            const auto* function = std::get_if<const Function*>(&value.data);
+            if (function == nullptr) {
+                return refuse(range, "the result is a function that uses variables that are gone");
+            }
+            Expr* expr = make(ExprKind::Convert, type, range, toExpr(value, (*function)->type, range));
+            expr->conversion = Conversion::Capture;
+            return expr->a != nullptr ? expr : nullptr;
         }
         case TypeKind::Enum: {
             const EnumInfo& info = *type->enumeration;

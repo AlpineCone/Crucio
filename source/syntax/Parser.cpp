@@ -380,6 +380,9 @@ private:
     }
 
     uint32_t scanType(uint32_t index, uint32_t level = 0) const {
+        if (kind(index) == TokenKind::Capturing) {
+            ++index;
+        }
         index = scanPrefixType(index, level);
         while (index != none && kind(index) == TokenKind::LeftParen) {
             const uint32_t end = scanFunctionParameters(index, level);
@@ -409,7 +412,7 @@ private:
 
     /// If `type(parameters) {` starts here, the index of its '('.
     uint32_t scanInlineFunction() const {
-        uint32_t index = scanPrefixType(position);
+        uint32_t index = scanPrefixType(at(TokenKind::Capturing) ? position + 1 : position);
         while (index != none && kind(index) == TokenKind::LeftParen && closingOf(index) != none) {
             const TokenKind after = kind(closingOf(index) + 1);
             if (after == TokenKind::LeftBrace) {
@@ -450,10 +453,12 @@ private:
     /// the parameters of an inline function.
     Node* parseType(uint32_t limit = none) {
         const uint32_t first = position;
+        const bool isCapturing = accept(TokenKind::Capturing);
         Node* type = parsePrefixType();
+        FunctionType* function = nullptr;
         while (at(TokenKind::LeftParen) && position != limit) {
             advance();
-            auto* function = make<FunctionType>();
+            function = make<FunctionType>();
             function->result = type;
             std::vector<Node*> parameters;
             if (!at(TokenKind::RightParen)) {
@@ -464,6 +469,15 @@ private:
             expect(TokenKind::RightParen);
             function->parameters = arena.copy(parameters);
             type = finish(function, first);
+        }
+        if (isCapturing) {
+            if (function != nullptr) {
+                function->isCapturing = true;
+            } else if (position == limit) {
+                error(tokens[first].range, "an inline function is written without 'capturing'");
+            } else {
+                error(tokens[first].range, "'capturing' goes before the type of a function", "for example 'capturing bool(int32)'");
+            }
         }
         return type;
     }

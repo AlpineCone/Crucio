@@ -10,8 +10,8 @@ namespace crucio {
 
 // Every keyword of the language, with the enum value that stands for it.
 #define CRUCIO_KEYWORDS(X)                                                                         \
-    X(As, "as") X(Asm, "asm") X(Break, "break") X(Catch, "catch") X(Comptime, "comptime")          \
-    X(Continue, "continue") X(Defer, "defer") X(Else, "else") X(Enum, "enum")                      \
+    X(As, "as") X(Asm, "asm") X(Break, "break") X(Capturing, "capturing") X(Catch, "catch")        \
+    X(Comptime, "comptime") X(Continue, "continue") X(Defer, "defer") X(Else, "else") X(Enum, "enum") \
     X(ErrDefer, "errdefer") X(Extern, "extern") X(Fail, "fail") X(False, "false") X(For, "for")    \
     X(If, "if") X(Import, "import") X(In, "in") X(Interface, "interface") X(Null, "null")          \
     X(Pub, "pub") X(Resource, "resource") X(Return, "return") X(Self, "self")                      \

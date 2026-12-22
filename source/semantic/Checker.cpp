@@ -235,6 +235,10 @@ private:
     struct InlineContext {
         TypeInfo* type = nullptr;
         std::vector<Local*> locals;
+        std::vector<const Local*> present;
+        std::vector<const Local*> locked;
+        /// What it uses, and where it does so first.
+        std::vector<std::pair<Local*, SourceRange>> captures;
     };
     std::map<const Function*, InlineContext> inlineContexts;
     std::unordered_map<const Node*, FunctionDecl*> inlineDeclarations;
@@ -1117,7 +1121,8 @@ private:
                 unify(result->error, actual->failure, arguments);
             }
         } else if (const auto* function = as<FunctionType>(pattern)) {
-            if (actual->is(TypeKind::Function) && actual->parameters.size() == function->parameters.size()) {
+            const bool isGood = actual->is(TypeKind::Function) || (function->isCapturing && actual->is(TypeKind::Capturing));
+            if (isGood && actual->parameters.size() == function->parameters.size()) {
                 unify(function->result, actual->element, arguments);
                 for (size_t i = 0; i < function->parameters.size(); ++i) {
                     unify(function->parameters[i], actual->parameters[i], arguments);
@@ -1628,7 +1633,7 @@ private:
             for (const Node* parameter : function.parameters) {
                 parameters.push_back(resolveValueType(parameter, "a parameter is"));
             }
-            return types.function(result, parameters);
+            return types.function(result, parameters, function.isCapturing);
         }
         case NodeKind::ResultType: {
             const auto& result = *as<ResultType>(node);
@@ -2485,7 +2490,8 @@ private:
         case ExprKind::Address: return isConstantPlace(expr->a);
         case ExprKind::MakeSlice: return isConstant(expr->a) && isConstant(expr->b);
         case ExprKind::Convert:
-            return (expr->conversion == Conversion::Wrap || expr->conversion == Conversion::Relax) &&
+            return (expr->conversion == Conversion::Wrap || expr->conversion == Conversion::Relax ||
+                    expr->conversion == Conversion::Capture) &&
                    isConstant(expr->a);
         default: return false;
         }
@@ -2756,7 +2762,10 @@ private:
             function.type = types.function(function.result, parameters);
         }
         if (errorsFound == errorCount && !set.hasSyntaxErrors()) {
-            for (ScopeProblem& problem : checkScopes(function, [this](const Type* type) { infoOf(type); })) {
+            // The scopes of a capturing function are checked with those around it.
+            const auto context = inlineContexts.find(&function);
+            const bool isCapturing = context != inlineContexts.end() && !context->second.captures.empty();
+            for (ScopeProblem& problem : isCapturing ? std::vector<ScopeProblem>{} : checkScopes(function, [this](const Type* type) { infoOf(type); })) {
                 errorWithHint(problem.range, std::move(problem.message), std::move(problem.hint));
             }
             for (ScopeProblem& problem : checkMoves(function, [this](const Type* type) { return isUnlimited(type); })) {
@@ -3078,6 +3087,7 @@ private:
         case TypeKind::Slice: return 7;
         case TypeKind::Array: return 8;
         case TypeKind::Optional: return 9;
+        case TypeKind::Capturing:
         case TypeKind::Function: return 10;
         case TypeKind::InterfacePointer: return 11;
         default: return 12;
@@ -3767,6 +3777,10 @@ private:
             result->table = isAbstract(from) || isAbstract(type) ? nullptr : tableOf(from->element, type->element);
             return result;
         }
+        if (from->is(TypeKind::Function) && type->is(TypeKind::Capturing) && from->element == type->element &&
+            std::ranges::equal(from->parameters, type->parameters)) {
+            return convert(value, Conversion::Capture, type);
+        }
         // A string literal ends with a zero byte, so C can read it.
         if (value->kind == ExprKind::String && type->is(TypeKind::Pointer) && !type->isMutable &&
             type->element == types.char8) {
@@ -3814,6 +3828,11 @@ private:
             hint = !hasMethodsOf(from->element, *type->element->info)
                        ? std::format("'{}' does not declare '{}'", toString(from->element), name)
                        : "this pointer is read-only";
+        } else if (from->is(TypeKind::Capturing) && type->is(TypeKind::Function)) {
+            hint = value->kind == ExprKind::Capture
+                       ? std::format("it uses '{}' of the function around it, and only a 'capturing' type allows that",
+                                     value->function->captures[0]->name)
+                       : "it may use variables of the function that made it";
         } else if (type->is(TypeKind::Pointer) && type->element == from) {
             hint = type->isMutable ? "write '&var' before it" : "write '&' before it";
         }
@@ -4099,6 +4118,8 @@ private:
         if (const auto context = inlineContexts.find(&function); context != inlineContexts.end()) {
             body.locals = context->second.locals;
             body.outerLocals = body.locals.size();
+            body.present = context->second.present;
+            body.locked = context->second.locked;
         }
     }
 
@@ -4122,7 +4143,7 @@ private:
             function.arguments = *currentArguments;
         }
         InlineContext& context = inlineContexts[&function];
-        context = {currentType, body.locals};
+        context = {currentType, body.locals, body.present, body.locked, {}};
         function.isAbstract = (outer != nullptr && outer->isAbstract) || (currentType != nullptr && currentType->isAbstract);
         function.isIdentity = outer != nullptr && outer->isIdentity;
         resolveSignature(function);
@@ -4132,9 +4153,20 @@ private:
                 error(parameter->range, "'{}' is already declared around this function", parameter->name);
             }
         }
-        Expr* value = functionValue(function, range, false);
         // While the types around it are known.
         checkBody(function);
+        // The function around this one may have to capture them first.
+        for (const auto& [local, place] : context.captures) {
+            if (!isUsable(local, place)) {
+                return errorExpr(range);
+            }
+            function.captures.push_back(local);
+        }
+        Expr* value = functionValue(function, range, false);
+        if (value->kind == ExprKind::Function && !function.captures.empty()) {
+            value->kind = ExprKind::Capture;
+            value->type = types.function(function.type->element, {function.type->parameters.begin(), function.type->parameters.end()}, true);
+        }
         return value;
     }
 
@@ -5125,15 +5157,19 @@ private:
     }
 
     /// Reports the use of a variable by code that runs while compiling.
-    bool isUsable(const Local* local, SourceRange range) {
+    /// Finds out whether code can use a local. An inline function captures it
+    /// if it belongs to the function around it.
+    bool isUsable(Local* local, SourceRange range) {
         const auto end = body.locals.begin() + static_cast<ptrdiff_t>(body.outerLocals);
         if (std::find(body.locals.begin(), end, local) == end) {
             return true;
         }
-        if (body.function != nullptr && inlineContexts.contains(body.function)) {
-            errorWithHint(range, std::format("an inline function cannot use '{}' of the function around it yet", local->name),
-                          "pass it as an argument");
-            return false;
+        if (const auto context = inlineContexts.find(body.function); context != inlineContexts.end()) {
+            auto& captures = context->second.captures;
+            if (!std::ranges::contains(captures, local, &std::pair<Local*, SourceRange>::first)) {
+                captures.emplace_back(local, range);
+            }
+            return true;
         }
         errorWithHint(range, std::format("'{}' is known only when the program runs", local->name),
                       "a constant can use what is declared with 'comptime val'");
@@ -5583,7 +5619,7 @@ private:
             }
             return errorExpr(range);
         }
-        if (!callee->type->is(TypeKind::Function)) {
+        if (!callee->type->isCallable()) {
             error(callee->range, "{} cannot be called", withArticle(callee->type));
             return errorExpr(range);
         }
@@ -5927,6 +5963,7 @@ private:
         case TypeKind::Float:
         case TypeKind::Character: return {type->bits / 8u, type->bits / 8u};
         case TypeKind::InterfacePointer:
+        case TypeKind::Capturing:
         case TypeKind::Slice: return {16, 8};
         case TypeKind::Array: {
             const Layout element = layoutOf(type->element);
@@ -6587,7 +6624,7 @@ private:
             return std::ranges::all_of(type->structure->fields,
                                        [](const Field& field) { return field.isShared || allowsZero(field.type); });
         }
-        return !type->is(TypeKind::Pointer) && !type->is(TypeKind::Function);
+        return !type->is(TypeKind::Pointer) && !type->isCallable();
     }
 
     Expr* checkStruct(const StructLiteral& node) {

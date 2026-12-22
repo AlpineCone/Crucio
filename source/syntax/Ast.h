@@ -99,6 +99,7 @@ struct ResultType : NodeOf<NodeKind::ResultType> {
 struct FunctionType : NodeOf<NodeKind::FunctionType> {
     Node* result = nullptr;
     List<Node*> parameters;
+    bool isCapturing = false;
 };
 
 // ---- expressions
