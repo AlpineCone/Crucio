@@ -61,5 +61,10 @@ pub extern "C" void shapesFill(*var helper.HelperData data, ?*void nothing) { da
 pub extern "C" int32(int32) shapesPick() { return addOne; }
 int32 addOne(int32 x) { return x + 1; }
 
+pub extern "C" int64 shapesCut(int32 x) { return cast<int64>(helper.helperCut(x)) * 100000 + helper.helperCutUnsigned(x); }
+pub extern "C" int64 shapesSmall(int8 a, uint8 b, int16 c, uint16 d, char8 e, bool f) {
+    return cast<int64>(a) + b + c + d + cast<uint8>(e) + (if (f) 1 else 0);
+}
+
 extern "C" int32 shapesHidden() { return 5; }
 int32 unused() { return shapesHidden(); }

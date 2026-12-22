@@ -64,5 +64,10 @@ int RUN(void) {
     shapesFill(&data, &data);
     EXPECT(data.value, 8);
     EXPECT(shapesPick()(6), 7);
+    EXPECT(shapesCut(70000 - 1), 111 * 100000LL + 4463);
+    EXPECT(shapesCut(200), -56 * 100000LL + 200);
+    before = 0x12345680;
+    EXPECT(shapesSmall((int8_t)before, (uint8_t)before, (int16_t)before, (uint16_t)before, (char)(before >> 8), before != 0),
+           -128 + 128 + 22144 + 22144 + 0x56 + 1);
     return failures;
 }

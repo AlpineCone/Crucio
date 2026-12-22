@@ -277,9 +277,14 @@ private:
                                        isVariadic);
     }
 
-    /// C expects that small numbers are widened to an int.
-    static std::optional<llvm::Attribute::AttrKind> extension(const Type* type) {
+    /// Whether C leaves it to the caller to widen a small number to an int. On
+    /// the other systems nothing is known about the bits above it.
+    std::optional<llvm::Attribute::AttrKind> extension(const Type* type) const {
         type = withoutEnum(type);
+        const llvm::Triple& triple = module->getTargetTriple();
+        if ((triple.isAArch64() && !triple.isOSDarwin()) || (triple.isOSWindows() && !type->is(TypeKind::Bool))) {
+            return std::nullopt;
+        }
         if (type->is(TypeKind::Bool) ||
             ((type->is(TypeKind::Integer) || type->is(TypeKind::Character)) && type->bits < 32)) {
             return type->isSigned ? llvm::Attribute::SExt : llvm::Attribute::ZExt;
@@ -293,12 +298,12 @@ private:
         if (isAggregate(type->element)) {
             list = list.addParamAttribute(context, 0, llvm::Attribute::NoAlias);
             first = 1;
-        } else if (const auto kind = extension(type->element)) {
-            list = list.addRetAttribute(context, *kind);
+        } else if (const auto widening = extension(type->element)) {
+            list = list.addRetAttribute(context, *widening);
         }
         for (size_t i = 0; i < type->parameters.size(); ++i) {
-            if (const auto kind = extension(type->parameters[i])) {
-                list = list.addParamAttribute(context, first + static_cast<unsigned>(i), *kind);
+            if (const auto widening = extension(type->parameters[i])) {
+                list = list.addParamAttribute(context, first + static_cast<unsigned>(i), *widening);
             }
         }
         if (type->element->is(TypeKind::Never)) {
