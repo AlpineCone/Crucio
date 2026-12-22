@@ -45,7 +45,7 @@ bool hasValue(const Type* type) { return !type->is(TypeKind::Void) && !type->is(
 class Generator {
 public:
     Generator(const Program& program, llvm::LLVMContext& context, llvm::TargetMachine& target, BuildMode mode)
-        : program(program), context(context), target(target), mode(mode),
+        : program(program), context(context), mode(mode),
           module(std::make_unique<llvm::Module>(program.file->path(), context)), builder(context),
           layout(target.createDataLayout()), debug(*module) {
         module->setDataLayout(layout);
@@ -91,7 +91,6 @@ public:
 private:
     const Program& program;
     llvm::LLVMContext& context;
-    llvm::TargetMachine& target;
     BuildMode mode;
     std::unique_ptr<llvm::Module> module;
     llvm::IRBuilder<> builder;

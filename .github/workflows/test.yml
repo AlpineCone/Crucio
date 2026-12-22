@@ -42,16 +42,17 @@ jobs:
           tar -xf "$(find llvm -name '*.tar.xz')" -C llvm
           dirname "$(find "$PWD/llvm" -name link-flags.txt)" | sed 's/^/CMAKE_PREFIX_PATH=/' >> "$GITHUB_ENV"
       - run: cmake -S . -B build -DCMAKE_BUILD_TYPE=Release ${{ matrix.options }}
-      - run: cmake --build build --config Release --parallel 4
+      - id: build
+        run: cmake --build build --config Release --parallel 4
       - run: ctest --test-dir build -C Release --output-on-failure
       - name: Programs, traps and errors
         if: matrix.package
         run: python3 tests/run.py build/crucio
       - name: Integer arithmetic
-        if: matrix.package && !cancelled()
+        if: matrix.package && !cancelled() && steps.build.outcome == 'success'
         run: python3 tests/arithmetic.py build/crucio 150
       - name: Damaged programs
-        if: matrix.package && !cancelled()
+        if: matrix.package && !cancelled() && steps.build.outcome == 'success'
         run: python3 tests/fuzz.py build/crucio 60
 
   grammar:
