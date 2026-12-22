@@ -678,6 +678,38 @@ void main() {
 
 `crucio build` reads `project.cru`, which holds one `Project` value. Conditions on `target` are allowed. Loops, calls and file access are not, so opening a project never runs its code.
 
+### 17.1 What a build produces
+
+| Kind | `--kind` | Linux | macOS | Windows |
+| --- | --- | --- | --- | --- |
+| Executable | `executable` | `app` | `app` | `app.exe` |
+| Static library | `static-library` | `libapp.a` | `libapp.a` | `app.lib` |
+| Shared library | `shared-library` | `libapp.so` | `libapp.dylib` | `app.dll` and its import library |
+| Object file | `object` | `app.o` | `app.o` | `app.obj` |
+
+One project can list several outputs, such as a library and a program that uses it. Object output can also be one file per module.
+
+- A library exports only what is marked `pub extern "C"`. Everything else in it is hidden, so two libraries can use the same names inside.
+- Building a library also writes a C header for those declarations. An exported function may use only types that C can express, and anything else is an error.
+- A trap inside a library stops the whole program, as it does anywhere else.
+- Crucio projects use each other as source and not as compiled libraries. The layout of generics, errors and optionals across compiled files is not promised to stay the same between compiler versions.
+
+### 17.2 Cross-compiling
+
+Every compiler can build for every target. None needs a separate download:
+
+```
+crucio build --target aarch64-linux
+crucio build --target x86_64-windows --kind shared-library
+```
+
+The first targets are `x86_64` and `aarch64`, each for `linux`, `macos` and `windows`. The project file can list several, and one command then builds them all.
+
+- Compile-time code sees the target's sizes, layout and `target` value, never those of the machine that is building.
+- Pure Crucio programs need no system files. The compiler carries what it needs to link against each operating system.
+- C and C++ files need the target's system headers and libraries. `--sysroot` says where they are. Apple's and Microsoft's licenses do not allow shipping theirs with the compiler.
+- `crucio run` and `crucio test` for another target stop after building, unless `--runner` names an emulator.
+
 ## 18. Open points
 
 These need an answer before the parts that depend on them are built:
