@@ -33,6 +33,7 @@ struct Counter : TextWriter {
 }
 int32 read(Format text) { var counter = Counter {}; text.writeTo(&var counter); return counter.total; }
 struct K { @escapes P a; P b; }
+struct V { int32 own; P a; }
 struct D { *var P p; *var H h; }
 enum E { One(P p), Two(H h), None }
 type P = *int32;
@@ -43,7 +44,7 @@ struct F { Get get; Give give; }
 int32 fixed = 7;
 var P globalPointer = &fixed;
 """
-TYPES = ["int32", "P", "H", "K", "E", "?P", "[2]P", "*var P", "*var H", "*var K", "*var E", "*P", "*H", "[]P", "[]var P", "D", "*var *var P", "Format", "Get", "Give", "Swap", "F", "*var Get"] + ["P", "*var P", "*var P", "*var H"] * 2
+TYPES = ["int32", "P", "H", "K", "E", "?P", "[2]P", "*var P", "*var H", "*var K", "*var E", "*P", "*H", "[]P", "[]var P", "D", "V", "*V", "*var V", "*var *var P", "Format", "Get", "Give", "Swap", "F", "*var Get"] + ["P", "*var P", "*var P", "*var H"] * 2
 CALLS = {"Get": ("P", []), "Give": ("void", ["P"]), "Swap": ("P", ["*var P"])}
 
 
@@ -74,6 +75,9 @@ class Maker:
         if kind in ("H", "K"):
             for field in "ab":
                 self.parts(f"{code}.{field}", "P", can_change, found, depth + 1)
+        elif kind == "V":
+            found.append((f"{code}.own", "int32", can_change))
+            self.parts(f"{code}.a", "P", can_change, found, depth + 1)
         elif kind == "F":
             self.parts(f"{code}.get", "Get", can_change, found, depth + 1)
             self.parts(f"{code}.give", "Give", can_change, found, depth + 1)
@@ -170,7 +174,7 @@ class Maker:
             mutable = kind == "[]var P"
             found = [code for code, each in self.places(mutable) if each == "[2]P"]
             return (f"(&var {pick.choice(found)}[..])" if mutable else f"{pick.choice(found)}[..]") if found else None
-        items = {"H": ["P", "P"], "K": ["P", "P"], "D": ["*var P", "*var H"], "F": ["Get", "Give"], "[2]P": ["P", "P"], "?P": ["P"], "E": [pick.choice(["P", "H"])]}[kind]
+        items = {"H": ["P", "P"], "K": ["P", "P"], "V": ["P"], "D": ["*var P", "*var H"], "F": ["Get", "Give"], "[2]P": ["P", "P"], "?P": ["P"], "E": [pick.choice(["P", "H"])]}[kind]
         if kind in ("?P", "E") and pick.random() < 0.2:
             return "null" if kind == "?P" else "E.None"
         values = [self.value(each, depth + 1) for each in items]
@@ -178,6 +182,8 @@ class Maker:
             return None
         if kind in ("H", "K"):
             return f"{kind} {{ a = {values[0]}, b = {values[1]} }}"
+        if kind == "V":
+            return f"V {{ own = 3, a = {values[0]} }}"
         if kind == "D":
             return f"D {{ p = {values[0]}, h = {values[1]} }}"
         if kind == "F":
