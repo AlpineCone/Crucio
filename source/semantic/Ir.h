@@ -37,6 +37,9 @@ struct Global {
     const GlobalDecl* declaration = nullptr;
     Module* module = nullptr;
     State state = State::New;
+    bool isExtern = false; ///< Defined in C. Has no `value`.
+    bool isThreadLocal = false;
+    std::string linkName;
 };
 
 struct Field {
@@ -44,6 +47,8 @@ struct Field {
     const Type* type = nullptr;
     Expr* defaultValue = nullptr; ///< May be null.
     bool isPublic = false;
+    uint64_t offset = 0;   ///< In a struct from C.
+    bool isShared = false; ///< In a union from C: other fields use the same memory.
 };
 
 /// What structs and enums have in common.
@@ -59,6 +64,17 @@ struct StructInfo : TypeInfo {
     const StructDecl* declaration = nullptr;
     List<Field> fields;
     State defaults = State::New; ///< Whether `defaultValue` of the fields is ready.
+
+    // For structs and unions from C headers. A literal may leave out their
+    // fields, which are then zero and null in `items`.
+    bool isForeign = false;
+    bool isOpaque = false; ///< Only declared, so nothing is known about it.
+    /// Whether the fields are not simply one after the other.
+    bool hasOwnLayout = false;
+    uint64_t size = 0;
+    uint64_t alignment = 1;
+    std::map<std::string_view, std::string> hidden; ///< Unusable fields, and why.
+    bool hidesPointer = false; ///< Whether one of those may be a pointer.
 };
 
 struct Variant {
@@ -127,7 +143,7 @@ enum class ExprKind : uint8_t {
     Or,       ///< a || b
     Convert,  ///< a, changed as `conversion` says
     Call,     ///< a(items...)
-    Struct,   ///< items, one for each field. They run in the order of their ranges.
+    Struct,   ///< items, one for each field. They run in the order of their ranges. Null for zero.
     Array,    ///< items, one for each element
     Fill,     ///< a, repeated for every element
     Coalesce, ///< a ?? b
@@ -150,7 +166,7 @@ enum class Conversion : uint8_t {
     Succeed,   ///< T to !T.
     Unwrap,    ///< ?T to T where the checker has proved that it is not null.
     Reinterpret, ///< The same bits as another scalar of the same size.
-    Relax,     ///< The same bits: *var T to *T, or []var T to []T.
+    Relax,     ///< The same bits: *var T to *T, *T to *void, or []var T to []T.
 };
 
 struct Expr {
@@ -180,6 +196,8 @@ struct Expr {
     /// A literal, or arithmetic on literals, that has not got its type yet.
     /// Only the checker sees these.
     bool isUntyped = false;
+    /// The type of a literal from C where the code does not ask for another.
+    const Type* natural = nullptr;
 };
 
 enum class StmtKind : uint8_t {

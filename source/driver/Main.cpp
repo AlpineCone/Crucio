@@ -4,7 +4,6 @@
 
 #ifdef CRUCIO_HAS_BACKEND
 #include "driver/Build.h"
-#include "semantic/Checker.h"
 #endif
 
 #include <iostream>
@@ -39,6 +38,8 @@ constexpr std::string_view usage =
     "  --target <name>  system to build for, such as aarch64-linux-gnu\n"
     "  --sysroot <dir>  where the C library of that system is\n"
     "  -l<name>         link with a C library\n"
+    "  -I<folder>       look for C headers here too\n"
+    "  -D<name>=<value> define a macro for C headers\n"
     "  --emit-llvm      write LLVM code instead\n"
     "\n"
 #endif
@@ -82,18 +83,7 @@ int run(const std::vector<std::string>& arguments) {
     for (const std::string& path : paths) {
 #ifdef CRUCIO_HAS_BACKEND
         if (command == "check" && mode == ParseMode::File) {
-            ModuleSet set;
-            if (!loadModules(path, readSource, set)) {
-                std::cerr << "crucio: cannot read '" << path << "'\n";
-                failed = true;
-                continue;
-            }
-            Program program(64);
-            if (!set.hasSyntaxErrors()) {
-                check(set, program);
-            }
-            std::cerr << set.render();
-            failed |= set.hasErrors();
+            failed |= !checkProgram(path);
             continue;
         }
 #endif

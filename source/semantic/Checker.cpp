@@ -34,7 +34,8 @@ const llvm::fltSemantics& semanticsOf(const Type* type) {
 
 class Checker {
 public:
-    Checker(ModuleSet& set, Program& program) : set(set), program(program), types(program.types) {}
+    Checker(ModuleSet& set, Headers& headers, Program& program)
+        : set(set), headers(headers), program(program), types(program.types) {}
 
     void run() {
         program.file = set.modules[0].file.get();
@@ -50,27 +51,27 @@ public:
                 resolveAlias(name, symbol);
             }
         }
-        for (StructInfo& info : program.structs) {
-            resolveStruct(info);
+        // By index, because C headers and sets of errors add more of these.
+        for (size_t i = 0; i < program.structs.size(); ++i) {
+            resolveStruct(program.structs[i]);
         }
-        for (EnumInfo& info : program.enums) {
-            resolveEnum(info);
+        for (size_t i = 0; i < program.enums.size(); ++i) {
+            resolveEnum(program.enums[i]);
         }
         for (const PendingArray& array : pendingArrays) {
             module = array.module;
             checkArraySize(array.type, array.range);
         }
         structsDone = true;
-        for (StructInfo& info : program.structs) {
-            checkFieldDefaults(info);
+        for (size_t i = 0; i < program.structs.size(); ++i) {
+            checkFieldDefaults(program.structs[i]);
         }
-        for (Function& function : program.functions) {
-            resolveSignature(function);
+        for (size_t i = 0; i < program.functions.size(); ++i) {
+            resolveSignature(program.functions[i]);
         }
-        for (Global& global : program.globals) {
-            resolveGlobal(global);
+        for (size_t i = 0; i < program.globals.size(); ++i) {
+            resolveGlobal(program.globals[i]);
         }
-        // By index, because sets of errors may be added while this runs.
         for (size_t i = 0; i < program.functions.size(); ++i) {
             checkBody(program.functions[i]);
         }
@@ -81,6 +82,7 @@ public:
 
 private:
     ModuleSet& set;
+    Headers& headers;
     Program& program;
     TypeTable& types;
 
@@ -90,7 +92,9 @@ private:
         Global* global = nullptr;
         const Type* type = nullptr;
         const AliasDecl* alias = nullptr;
-        const ImportDecl* import = nullptr;
+        const Node* import = nullptr;
+        Expr* value = nullptr; ///< A constant from a C header.
+        std::string problem{}; ///< Why a name from a C header cannot be used.
         bool isPublic = false;
         SourceRange range{};
         bool isBusy = false;
@@ -136,6 +140,8 @@ private:
     TypeInfo* currentType = nullptr;
     /// The expression that is being called, rather than used as a value.
     const Node* calledNode = nullptr;
+    /// The place that is being replaced, rather than read.
+    const Node* assignedNode = nullptr;
 
     // ------------------------------------------------------------ helpers
 
@@ -333,7 +339,13 @@ private:
             }
             break;
         }
-        case NodeKind::HeaderImportDecl: unsupported(item, "imports of C headers are"); break;
+        case NodeKind::HeaderImportDecl: {
+            const auto& declaration = *as<HeaderImportDecl>(item);
+            if (declaration.alias) {
+                declare(declaration.alias, {.import = item, .isPublic = declaration.modifiers.isPublic});
+            }
+            break;
+        }
         case NodeKind::UnionDecl: unsupported(item, "unions are"); break;
         case NodeKind::InterfaceDecl: unsupported(item, "interfaces are"); break;
         case NodeKind::TestDecl: unsupported(item, "tests are"); break;
@@ -429,8 +441,15 @@ private:
             error(rangeOf(node), "{} a value, and {} has none", use, quoted(type));
             return types.error;
         }
+        if (isOpaque(type)) {
+            errorWithHint(rangeOf(node), std::format("{} a value, but C hides what is in {}", use, quoted(type)),
+                          std::format("use a pointer, as in '?*var {}'", type->name));
+            return types.error;
+        }
         return type;
     }
+
+    static bool isOpaque(const Type* type) { return type->is(TypeKind::Struct) && type->structure->isOpaque; }
 
     void resolveAlias(std::string_view name, Symbol& symbol) {
         if (symbol.alias == nullptr || symbol.type != nullptr) {
@@ -462,7 +481,21 @@ private:
     /// Finds a public name of another module, or reports that there is none.
     Symbol* findIn(Module& other, const Name& name) {
         Symbols& names = symbolsOf[&other];
-        const auto found = names.find(name.text);
+        auto found = names.find(name.text);
+        if (found == names.end() && other.isHeader) {
+            // Headers have many names, so each is looked up when it is needed.
+            if (std::optional<CSymbol> symbol = headers.find(other, name.text)) {
+                found = names.emplace(name.text, Symbol{.function = symbol->function,
+                                                        .global = symbol->global,
+                                                        .type = symbol->type,
+                                                        .value = symbol->value,
+                                                        .problem = std::move(symbol->problem),
+                                                        .isPublic = true}).first;
+            } else {
+                error(rangeOf(name), "the C header '{}' has no '{}'", other.name, name.text);
+                return nullptr;
+            }
+        }
         if (found == names.end()) {
             error(rangeOf(name), "the module '{}' has no '{}'", other.name, name.text);
             return nullptr;
@@ -527,6 +560,10 @@ private:
         {
             const Visit visit(*this, where, nullptr);
             resolveAlias(name.text, symbol);
+        }
+        if (!symbol.problem.empty()) {
+            error(rangeOf(name), "'{}' cannot be used: {}", name.text, symbol.problem);
+            return types.error;
         }
         if (symbol.type == nullptr) {
             error(rangeOf(name), "'{}' is not a type", name.text);
@@ -1130,7 +1167,8 @@ private:
         case ExprKind::Function: return true;
         case ExprKind::Variant:
         case ExprKind::Struct:
-        case ExprKind::Array: return std::ranges::all_of(expr->items, isConstant);
+        case ExprKind::Array:
+            return std::ranges::all_of(expr->items, [](const Expr* item) { return item == nullptr || isConstant(item); });
         case ExprKind::Fill: return isConstant(expr->a);
         case ExprKind::Convert:
             return (expr->conversion == Conversion::Wrap || expr->conversion == Conversion::Relax) &&
@@ -1145,7 +1183,8 @@ private:
         case ExprKind::Float: return expr->real->isPosZero();
         case ExprKind::Null: return true;
         case ExprKind::Struct:
-        case ExprKind::Array: return std::ranges::all_of(expr->items, isZero);
+        case ExprKind::Array:
+            return std::ranges::all_of(expr->items, [](const Expr* item) { return item == nullptr || isZero(item); });
         case ExprKind::Fill: return expr->type->length == 0 || isZero(expr->a);
         default: return false;
         }
@@ -1303,7 +1342,7 @@ private:
     // ------------------------------------------------------------ bodies
 
     void checkBody(Function& function) {
-        if (function.declaration->body == nullptr || function.check != State::New) {
+        if (function.check != State::New || function.declaration->body == nullptr) {
             return;
         }
         function.check = State::Busy;
@@ -1463,7 +1502,9 @@ private:
         }
         // The target keeps its declared type, even where it is known not to be
         // null.
+        const Node* const outer = std::exchange(assignedNode, node.isCompound ? nullptr : node.target);
         Expr* target = checkPlace(node.target);
+        assignedNode = outer;
         if (!requireMutable(target, "assign to")) {
             checkValue(node.value, target->type);
             return nullptr;
@@ -1828,6 +1869,9 @@ private:
         if (!value->isUntyped) {
             return value;
         }
+        if (value->natural != nullptr) {
+            return coerce(value, value->natural);
+        }
         if (value->kind == ExprKind::Float) {
             return coerce(value, types.float64);
         }
@@ -1956,6 +2000,19 @@ private:
         return !from->isSigned && most < least;
     }
 
+    /// Whether a pointer or slice becomes the other type by promising less.
+    static bool relaxes(const Type* from, const Type* to) {
+        if (from->isNullable() && to->isNullable()) {
+            from = from->element;
+            to = to->element;
+        }
+        if (from->kind != to->kind || (to->isMutable && !from->isMutable)) {
+            return false;
+        }
+        return (from->is(TypeKind::Pointer) && (from->element == to->element || to->element->is(TypeKind::Void))) ||
+               (from->is(TypeKind::Slice) && from->element == to->element);
+    }
+
     /// Converts to a type where that needs no cast. Returns null if it does.
     Expr* tryCoerce(Expr* value, const Type* type) {
         const Type* from = value->type;
@@ -1993,9 +2050,7 @@ private:
         if (widens(from, type)) {
             return convert(value, Conversion::Widen, type);
         }
-        const bool sameShape = (from->is(TypeKind::Pointer) && type->is(TypeKind::Pointer)) ||
-                               (from->is(TypeKind::Slice) && type->is(TypeKind::Slice));
-        if (sameShape && from->element == type->element && from->isMutable) {
+        if (relaxes(from, type)) {
             return convert(value, Conversion::Relax, type);
         }
         // A string literal ends with a zero byte, so C can read it.
@@ -2898,7 +2953,19 @@ private:
         if (symbol.global != nullptr) {
             return globalValue(*symbol.global, range);
         }
+        if (symbol.value != nullptr) {
+            Expr* copy = program.arena.create<Expr>(*symbol.value);
+            copy->range = range;
+            return copy;
+        }
+        if (!symbol.problem.empty()) {
+            error(rangeOf(name), "'{}' cannot be used: {}", name.text, symbol.problem);
+            return errorExpr(range);
+        }
         symbol.isUsed = true;
+        if (symbol.type != nullptr && symbol.type->isError()) {
+            return errorExpr(range);
+        }
         error(range, "'{}' is a {}, and a value is needed here", name.text,
               symbol.import != nullptr ? "module" : "type");
         return errorExpr(range);
@@ -2941,8 +3008,13 @@ private:
             error(range, "the value of '{}' depends on itself", global.name);
             return errorExpr(range);
         }
-        if (global.type->isError() || global.value->kind == ExprKind::Error) {
+        if (global.type->isError() || (global.value != nullptr && global.value->kind == ExprKind::Error)) {
             return errorExpr(range);
+        }
+        if (global.isExtern) {
+            Expr* expr = make(ExprKind::Global, global.type, range);
+            expr->global = &global;
+            return expr;
         }
         // An immutable number is as good as a literal, for example as a length.
         const Expr* value = global.value;
@@ -3026,17 +3098,28 @@ private:
                         return errorExpr(range);
                     }
                     checkAccess(fields[i].isPublic, *type->structure, node.name);
+                    if (fields[i].isShared && !body.inUnsafe && assignedNode != &node) {
+                        errorWithHint(range, std::format("reading '{}' is unsafe, because it is in a union", name),
+                                      "it is right only if this field was written last; write 'unsafe' before it");
+                    }
                     Expr* field = make(ExprKind::Field, fields[i].type, range, base);
                     field->index = i;
                     return field;
                 }
             }
         }
+        if (type->is(TypeKind::Struct) && type->structure->hidden.contains(name)) {
+            error(rangeOf(node.name), "the field '{}' cannot be used: {}", name, type->structure->hidden.at(name));
+            return errorExpr(range);
+        }
         if (const TypeInfo* info = infoOf(type); info != nullptr && info->methods.contains(name)) {
             error(rangeOf(node.name), "'{}' is a method and must be called", name);
             return errorExpr(range);
         }
         std::string hint;
+        if (isOpaque(type)) {
+            hint = "C hides what is in it";
+        }
         if (type->is(TypeKind::Result)) {
             hint = "it can be an error; write 'try' before it or 'catch' after it";
         }
@@ -3289,7 +3372,7 @@ private:
         for (size_t i = arguments.size(); i < wanted; ++i) {
             Expr* defaultValue = function != nullptr ? function->defaults[i] : nullptr;
             if (defaultValue == nullptr) {
-                const std::string which = function != nullptr
+                const std::string which = function != nullptr && !function->parameters[i]->name.empty()
                                               ? std::format("'{}'", function->parameters[i]->name)
                                               : std::format("number {}", i + 1);
                 error(rangeOf(&node), "the argument {} is missing", which);
@@ -3458,7 +3541,7 @@ private:
         if (type->isError() || count->kind == ExprKind::Error) {
             return errorExpr(range);
         }
-        if (!type->is(TypeKind::Pointer) || type->element->is(TypeKind::Void)) {
+        if (!type->is(TypeKind::Pointer) || type->element->is(TypeKind::Void) || isOpaque(type->element)) {
             error(pointer->range, "'{}' needs a pointer to a value, not {}", name, quoted(type));
             return errorExpr(range);
         }
@@ -3529,6 +3612,9 @@ private:
         case TypeKind::Never: return {0, 1};
         case TypeKind::Struct: {
             resolveStruct(*type->structure);
+            if (type->structure->isForeign) {
+                return {type->structure->size, type->structure->alignment};
+            }
             sawUnfinished |= type->structure->state != State::Done;
             std::vector<const Type*> fields;
             for (const Field& field : type->structure->fields) {
@@ -3592,6 +3678,10 @@ private:
             }
             if (pointer->type->element->is(TypeKind::Void)) {
                 error(range, "a pointer to void has no value; convert it first");
+                return errorExpr(range);
+            }
+            if (isOpaque(pointer->type->element)) {
+                error(range, "C hides what is in {}, so only its address can be used", quoted(pointer->type->element));
                 return errorExpr(range);
             }
             return make(ExprKind::Dereference, pointer->type->element, range, pointer);
@@ -3820,10 +3910,13 @@ private:
             return binaryOperation(op, left, right, range);
         }
         if (left->kind == ExprKind::Integer && right->kind == ExprKind::Integer) {
+            const Type* const natural = left->natural == right->natural ? left->natural : nullptr;
             Expr* result = foldIntegers(op, *left->integer, *right->integer,
                                         isComparison(op) ? types.boolean : types.int32, range, true);
             if (result->kind == ExprKind::Integer && !isComparison(op)) {
                 result->isUntyped = true;
+                const bool keeps = natural != nullptr && fits(*result->integer, natural);
+                result->natural = keeps ? natural : nullptr;
                 if (result->integer->getSignificantBits() > 129) {
                     error(range, "no integer type can hold the result");
                     return errorExpr(range);
@@ -3932,6 +4025,10 @@ private:
         case TypeKind::Optional: return isComparable(type->element, visited);
         case TypeKind::Struct:
             resolveStruct(*type->structure);
+            if (!type->structure->hidden.empty() ||
+                std::ranges::any_of(type->structure->fields, &Field::isShared)) {
+                return false;
+            }
             // A slice in a struct may lead back to that struct.
             return !visited.insert(type).second ||
                    std::ranges::all_of(type->structure->fields, [&](const Field& field) {
@@ -4107,6 +4204,18 @@ private:
         return make(ExprKind::Fill, type, range, value);
     }
 
+    /// Whether zero bytes are a value of a type from C.
+    static bool allowsZero(const Type* type) {
+        while (type->is(TypeKind::Array)) {
+            type = type->element;
+        }
+        if (type->is(TypeKind::Struct)) {
+            return std::ranges::all_of(type->structure->fields,
+                                       [](const Field& field) { return field.isShared || allowsZero(field.type); });
+        }
+        return !type->is(TypeKind::Pointer) && !type->is(TypeKind::Function);
+    }
+
     Expr* checkStruct(const StructLiteral& node) {
         const SourceRange range = rangeOf(&node);
         const Type* type = resolveType(node.type);
@@ -4131,7 +4240,10 @@ private:
         for (const FieldValue& item : node.fields) {
             const auto found = std::ranges::find(fields, item.name.text, &Field::name);
             if (found == fields.end()) {
-                if (item.name) {
+                if (const auto hidden = type->structure->hidden.find(item.name.text);
+                    hidden != type->structure->hidden.end()) {
+                    error(rangeOf(item.name), "the field '{}' cannot be used: {}", item.name.text, hidden->second);
+                } else if (item.name) {
                     error(rangeOf(item.name), "'{}' has no field '{}'", type->name, item.name.text);
                 }
                 checkValue(item.value, nullptr);
@@ -4145,11 +4257,23 @@ private:
                 error(rangeOf(item.name), "the field '{}' is given twice", item.name.text);
                 good = false;
             }
+            for (size_t i = 0; found->isShared && i < fields.size(); ++i) {
+                if (given[i] != nullptr && i != index && fields[i].offset < found->offset + layoutOf(found->type).size &&
+                    found->offset < fields[i].offset + layoutOf(fields[i].type).size) {
+                    error(rangeOf(item.name), "'{}' and '{}' share the same memory, so only one can be given",
+                          fields[i].name, found->name);
+                    good = false;
+                    break;
+                }
+            }
             given[index] = value;
             good &= value->kind != ExprKind::Error;
         }
         for (size_t i = 0; i < fields.size(); ++i) {
             if (given[i] == nullptr) {
+                if (type->structure->isForeign && (fields[i].isShared || allowsZero(fields[i].type))) {
+                    continue;
+                }
                 given[i] = fields[i].defaultValue;
                 if (given[i] == nullptr && good) {
                     const bool isBusy = type->structure->defaults == State::Busy;
@@ -4172,8 +4296,8 @@ private:
 
 } // namespace
 
-void check(ModuleSet& set, Program& program) {
-    Checker(set, program).run();
+void check(ModuleSet& set, Headers& headers, Program& program) {
+    Checker(set, headers, program).run();
 }
 
 } // namespace crucio

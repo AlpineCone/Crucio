@@ -1,0 +1,3 @@
+pub import c "shapes.h" as c;
+
+pub int32 sum(c.Point p) { return c.sumPoint(p); }

@@ -1,5 +1,7 @@
 #include "backend/Linker.h"
 
+#include "c/Clang.h"
+
 #include <clang/Basic/Diagnostic.h>
 #include <clang/Basic/DiagnosticIDs.h>
 #include <clang/Basic/DiagnosticOptions.h>
@@ -25,31 +27,6 @@ LLD_HAS_DRIVER(macho)
 LLD_HAS_DRIVER(mingw)
 
 namespace crucio {
-
-namespace {
-
-/// Where Xcode keeps the macOS SDK, or nothing.
-std::string findMacSdk() {
-    if (const char* chosen = std::getenv("SDKROOT")) {
-        return chosen;
-    }
-    llvm::SmallString<128> path;
-    if (llvm::sys::fs::createTemporaryFile("crucio-sdk", "txt", path)) {
-        return {};
-    }
-    const std::optional<llvm::StringRef> redirects[] = {"", llvm::StringRef(path), ""};
-    std::string sdk;
-    if (llvm::sys::ExecuteAndWait("/usr/bin/xcrun", {"xcrun", "--sdk", "macosx", "--show-sdk-path"}, std::nullopt,
-                                  redirects) == 0) {
-        if (auto text = llvm::MemoryBuffer::getFile(path)) {
-            sdk = (*text)->getBuffer().trim().str();
-        }
-    }
-    llvm::sys::fs::remove(path);
-    return sdk;
-}
-
-} // namespace
 
 bool link(const LinkOptions& options, const llvm::Triple& triple, std::string& problem) {
     llvm::raw_string_ostream stream(problem);

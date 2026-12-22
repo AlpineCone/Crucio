@@ -26,6 +26,8 @@ struct Options {
     std::string output;
     std::string sysroot;
     std::vector<std::string> libraries;
+    std::vector<std::string> includePaths;
+    std::vector<std::string> defines;
     std::vector<std::string> programArguments;
     TargetOptions target;
     Output kind = Output::Executable;
@@ -57,6 +59,10 @@ bool parseOptions(const std::vector<std::string>& arguments, bool runs, Options&
         }
         if (argument.starts_with("-l") && argument.size() > 2) {
             options.libraries.push_back(argument.substr(2));
+            continue;
+        }
+        if ((argument.starts_with("-I") || argument.starts_with("-D")) && argument.size() > 2) {
+            (argument[1] == 'I' ? options.includePaths : options.defines).push_back(argument.substr(2));
             continue;
         }
         // The other options have a value, as `--name value` or `--name=value`.
@@ -96,24 +102,43 @@ bool parseOptions(const std::vector<std::string>& arguments, bool runs, Options&
     return !options.source.empty() || fail("no file given");
 }
 
-/// Builds one program. `options.output` must be set.
-bool compile(const Options& options) {
+std::string tripleOf(const Options& options) {
+    return options.target.triple.empty() ? llvm::sys::getDefaultTargetTriple()
+                                         : llvm::Triple::normalize(options.target.triple);
+}
+
+/// Everything that is known about a program before code is made for it.
+struct Analysis {
     ModuleSet set;
-    if (!loadModules(options.source, readSource, set)) {
+    Program program{64};
+    std::unique_ptr<Headers> headers;
+};
+
+/// Reads and checks a program, and prints its errors.
+bool analyze(const Options& options, Analysis& analysis) {
+    if (!loadModules(options.source, readSource, analysis.set)) {
         return fail("cannot read '" + options.source + "'");
     }
-    Program program(64);
-    const llvm::Triple triple(options.target.triple.empty() ? llvm::sys::getDefaultTargetTriple()
-                                                            : llvm::Triple::normalize(options.target.triple));
-    program.hasFloat128 = !triple.isOSDarwin() && !triple.isOSWindows();
+    const llvm::Triple triple(tripleOf(options));
+    analysis.program.hasFloat128 = !triple.isOSDarwin() && !triple.isOSWindows();
+    analysis.headers = std::make_unique<Headers>(
+        COptions{triple.str(), options.sysroot, options.includePaths, options.defines}, analysis.program);
     // Broken syntax would only lead to more errors about the same places.
-    if (!set.hasSyntaxErrors()) {
-        check(set, program);
+    if (!analysis.set.hasSyntaxErrors()) {
+        analysis.headers->read(analysis.set);
+        check(analysis.set, *analysis.headers, analysis.program);
     }
-    std::cerr << set.render();
-    if (set.hasErrors()) {
+    std::cerr << analysis.set.render();
+    return !analysis.set.hasErrors();
+}
+
+/// Builds one program. `options.output` must be set.
+bool compile(const Options& options) {
+    Analysis analysis;
+    if (!analyze(options, analysis)) {
         return false;
     }
+    const Program& program = analysis.program;
     if (options.kind == Output::Executable && program.main == nullptr) {
         return fail("'" + options.source + "' has no function 'main'");
     }
@@ -124,8 +149,13 @@ bool compile(const Options& options) {
         return fail(problem);
     }
     llvm::LLVMContext context;
+    std::unique_ptr<llvm::Module> bridges =
+        analysis.headers->makeBridges(context, options.target.mode != BuildMode::Debug, problem);
+    if (!problem.empty()) {
+        return fail(problem);
+    }
     const std::unique_ptr<llvm::Module> module =
-        generate(program, context, *target, options.target.mode, problem);
+        generate(program, context, std::move(bridges), *target, options.target.mode, problem);
     if (module == nullptr) {
         return fail("this is a bug in the compiler: it made code that is not valid\n" + problem);
     }
@@ -165,13 +195,19 @@ bool compile(const Options& options) {
 
 } // namespace
 
+bool checkProgram(const std::string& path) {
+    Options options;
+    options.source = path;
+    Analysis analysis;
+    return analyze(options, analysis);
+}
+
 int build(const std::vector<std::string>& arguments, bool runs) {
     Options options;
     if (!parseOptions(arguments, runs, options)) {
         return 2;
     }
-    const llvm::Triple triple(options.target.triple.empty() ? llvm::sys::getDefaultTargetTriple()
-                                                            : llvm::Triple::normalize(options.target.triple));
+    const llvm::Triple triple(tripleOf(options));
     const std::string suffix = options.kind == Output::Llvm     ? ".ll"
                                : options.kind == Output::Object ? (triple.isOSWindows() ? ".obj" : ".o")
                                : triple.isOSWindows()           ? ".exe"

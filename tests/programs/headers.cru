@@ -1,0 +1,126 @@
+// C headers, with structs by value, unions, macros and callbacks.
+import c "parts/shapes.h" as c;
+import c "stdio.h" as stdio;
+import c "stdlib.h" as stdlib;
+import c "sys/stat.h" as sys;
+import parts.reexport;
+
+void number(int64 n) { _ = unsafe stdio.printf("%lld\n", n); }
+void real(float64 x) { _ = unsafe stdio.printf("%g\n", x); }
+
+struct Holder { c.Point point; int8 small; c.Event event; }
+c.Point globalPoint = c.Point { y = 5 };
+c.Tagged globalTagged = c.Tagged { kind = 1, number = 2, high = 3 };
+var c.Event globalEvent = c.Event { whole = 77 };
+[2]c.Packed globalPacked = [c.Packed { number = 9 }, c.Packed { kind = '\x01', wide = 1 << 40 }];
+
+int32 tripled(int32 x, ?*var void data) { return x * 3; }
+int32 compare(?*void a, ?*void b) {
+    if (a == null || b == null) { return 0; }
+    val x = *unsafe bitCast<*int32>(a);
+    val y = *unsafe bitCast<*int32>(b);
+    return if (x < y) -1 else if (x > y) 1 else 0;
+}
+
+int32 main() {
+    val p = c.pointAt(3, 4);
+    number(p.x);                                                   // output: 3
+    number(c.sumPoint(p));                                         // output: 7
+    number(c.makePoint(1, 1).y);                                   // output: 1
+    number(c.sumPoint(c.Point { x = 9 }));                         // output: 9
+    c.POINT_TYPE typed = p;
+    number(typed.y);                                               // output: 4
+    val rect = c.rectOf(p, 2.0, 1.5);
+    real(c.area(rect));                                            // output: 3
+    number(rect.origin.y);                                         // output: 4
+    number(c.sumBig(c.bigOf(10), 2));                              // output: 48
+    number(c.bigOf(6).parts[0]);                                   // output: 6
+    number(c.sumSmall(c.smallOf(1)));                              // output: 123
+
+    var packed = c.Packed { kind = 'a', number = 3 };
+    packed.wide = 100;
+    number(unsafe c.readPacked(&packed));                          // output: 200
+    number(globalPacked[0].number);                                // output: 9
+    number(globalPacked[1].wide >> 40);                            // output: 1
+
+    var event = c.Event {};
+    number(unsafe event.whole);                                    // output: 0
+    event.type = 7;
+    number(c.eventKind(event));                                    // output: 7
+    unsafe { event.motion.x = 2.5; }
+    real(unsafe c.eventX(&event));                                 // output: 2.5
+    number(unsafe event.bytes[0]);                                 // output: 7
+    number(unsafe globalEvent.whole);                              // output: 77
+    globalEvent.whole = 78;
+    number(unsafe globalEvent.whole);                              // output: 78
+    val holder = Holder { point = p, small = 1, event = event };
+    number(unsafe holder.event.type + holder.point.x);             // output: 10
+    number(globalPoint.x + globalPoint.y);                         // output: 5
+    number(c.tagged(globalTagged));                                // output: 1203
+    number(c.tagged(c.Tagged { low = 4 }));                        // output: 40
+    number(c.afterFlags(c.Flags { after = 6 }));                   // output: 6
+
+    var x = c.Tagged { kind = 2 };
+    val low = &var x.low;
+    *low = 9;
+    number(x.low);                                                 // output: 9
+
+    number(cast<int64>(sizeOf<c.Event>()));                        // output: 16
+    number(if (sizeOf<c.Event>() == c.sizes(0)) 1 else 0);         // output: 1
+    number(if (sizeOf<c.Tagged>() == c.sizes(1)) 1 else 0);        // output: 1
+    number(if (sizeOf<c.Packed>() == c.sizes(2)) 1 else 0);        // output: 1
+    number(if (sizeOf<c.Rect>() == c.sizes(3)) 1 else 0);          // output: 1
+    number(if (sizeOf<c.Long>() == c.sizes(4)) 1 else 0);          // output: 1
+    number(if (sizeOf<c.Small>() == c.sizes(5)) 1 else 0);         // output: 1
+
+    number(c.LIMIT + c.ALIAS);                                     // output: 200
+    number(c.MASK);                                                // output: 4294967295
+    number(c.BIG);                                                 // output: 8589934591
+    real(c.SCALE);                                                 // output: 5
+    _ = unsafe stdio.puts(c.TITLE);                                // output: shapes and more
+    number(c.LETTER);                                              // output: 120
+    number(c.SHIFTED);                                             // output: 18
+    number(c.fixedNumber);                                         // output: 12
+    number(c.Loose + c.Negative);                                  // output: 4
+    ?*var void nothing = c.NOTHING;
+    number(if (nothing == null) 1 else 0);                         // output: 1
+    number(if (c.FAILED == null) 1 else 0);                        // output: 0
+    uint8 fits = c.LIMIT;
+    number(fits);                                                  // output: 100
+
+    var color = c.ColorRed;
+    number(if (c.isRed(color)) 1 else 0);                          // output: 1
+    color = c.nextColor(color);
+    number(switch (color) { c.ColorRed => 1, c.ColorGreen => 2, else => 3 }); // output: 2
+    number(c.narrow(-300, -5, 250));                               // output: -55
+
+    number(unsafe c.apply(tripled, 5, null));                      // output: 15
+    val callback = unsafe c.chooseCallback(false);
+    if (callback != null) {
+        number(callback(21, null));                                // output: 42
+    }
+    number(if (unsafe c.chooseCallback(true) == null) 1 else 0);   // output: 1
+
+    val last = c.Node { name = "last" };
+    val first = c.Node { next = unsafe bitCast<*var c.Node>(&last), type = 3 };
+    number(unsafe c.countNodes(&first));                           // output: 2
+    number(first.type);                                            // output: 3
+
+    var int32 secret = 33;
+    val hidden = unsafe c.hide(&var secret);
+    number(unsafe c.reveal(hidden));                               // output: 33
+    number(unsafe c.firstOf(&secret));                             // output: 33
+
+    var [5]int32 numbers = [4, 1, 5, 3, 2];
+    unsafe stdlib.qsort(&var numbers, 5, sizeOf<int32>(), compare);
+    for (n in numbers[..]) { number(n); }                          // output: 1 2 3 4 5
+
+    var status = sys.stat {};
+    number(unsafe sys.stat("/", &var status));                     // output: 0
+    number(if (status.st_mode != 0) 1 else 0);                     // output: 1
+
+    number(reexport.c.LIMIT);                                      // output: 100
+    reexport.c.Point other = p;
+    number(reexport.sum(other));                                   // output: 7
+    return stdlib.EXIT_SUCCESS;
+}

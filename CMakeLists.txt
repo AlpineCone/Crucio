@@ -42,9 +42,15 @@ target_link_libraries(crucio PRIVATE crucioCompiler)
 # whole compiler.
 find_package(LLVMClangStatic CONFIG)
 if(LLVMClangStatic_FOUND)
+  include(cmake/EmbedClangHeaders.cmake)
+  set(clangHeaders "${CMAKE_CURRENT_BINARY_DIR}/ClangHeaders.cpp")
+  embed_clang_headers("${LLVMClangStatic_RESOURCE_DIR}/include" "${clangHeaders}")
   add_library(crucioBackend STATIC
+    ${clangHeaders}
     source/backend/CodeGenerator.cpp
     source/backend/Linker.cpp
+    source/c/Clang.cpp
+    source/c/Headers.cpp
     source/driver/Build.cpp
     source/semantic/Checker.cpp
     source/semantic/Module.cpp

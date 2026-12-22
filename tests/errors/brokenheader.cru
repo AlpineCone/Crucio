@@ -1,0 +1,2 @@
+import c "parts/broken.h" as broken; // error: 'parts/broken.h' has an error
+void main() { broken.f(); }

@@ -50,6 +50,8 @@ public:
             for (const Node* item : module.tree.items) {
                 if (const auto* import = as<ImportDecl>(item)) {
                     module.imports[import] = follow(module, *import);
+                } else if (const auto* header = as<HeaderImportDecl>(item)) {
+                    module.imports[header] = findHeader(module, *header);
                 }
             }
         }
@@ -60,6 +62,27 @@ private:
     const FileReader& read;
     ModuleSet& set;
     std::map<std::string, Module*> known;
+
+    /// Which header an import means. Clang looks for it later.
+    Module* findHeader(const Module& from, const HeaderImportDecl& import) {
+        std::string_view text = from.file->text(from.tree.source.tokens[import.header].range);
+        text = text.substr(1, text.size() - 2);
+        // Next to the file that imports it, or else where the system has headers.
+        const std::filesystem::path local = std::filesystem::path(from.file->path()).parent_path() / text;
+        std::error_code failure;
+        const bool isLocal = std::filesystem::is_regular_file(local, failure);
+        const std::string path = isLocal ? std::filesystem::absolute(local, failure).lexically_normal().generic_string() : "";
+        for (Module& header : set.headers) {
+            if (header.headerPath == path && (isLocal || header.name == text)) {
+                return &header;
+            }
+        }
+        Module& header = set.headers.emplace_back();
+        header.name = text;
+        header.headerPath = path;
+        header.isHeader = true;
+        return &header;
+    }
 
     Module* follow(Module& from, const ImportDecl& import) {
         std::string name;

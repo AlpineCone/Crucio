@@ -13,13 +13,15 @@ namespace crucio {
 
 /// One parsed file of a program.
 struct Module {
-    std::string name; ///< As it is imported: `app.model.user`.
+    std::string name; ///< As it is imported: `app.model.user`, or as it is written for a C header.
+    bool isHeader = false;     ///< A C header, which has nothing of what follows.
+    std::string headerPath{};  ///< Empty if the header is one of the system.
     std::unique_ptr<SourceFile> file;
     Diagnostics diagnostics;
     SyntaxTree tree;
     bool hasSyntaxErrors = false;
     /// The modules it imports. Null after an import that failed.
-    std::map<const ImportDecl*, Module*> imports;
+    std::map<const Node*, Module*> imports;
 };
 
 /// Reads a file. Returns false if that is not possible.
@@ -28,6 +30,7 @@ using FileReader = std::function<bool(const std::string& path, std::string& text
 /// All files of a program, found by following the imports of the first one.
 struct ModuleSet {
     std::deque<Module> modules; ///< The first one is where the program starts.
+    std::deque<Module> headers;
 
     bool hasErrors() const;
     bool hasSyntaxErrors() const;

@@ -1,0 +1,43 @@
+import c "../programs/parts/shapes.h" as c;
+import c "stdio.h" as stdio;
+import c "setjmp.h" as jump;
+import c "alloca.h" as stack;
+
+c.Hidden hidden = 1;                       // error: a global is a value, but C hides what is in 'Hidden'
+c.Nothing nothing = 1;                     // error: has no 'Nothing'
+c.pointAt notType = 1;                     // error: 'pointAt' is not a type
+int32 called = c.LIMIT;
+int32 broken = c.BROKEN;                   // error: 'BROKEN' cannot be used: this macro has no constant value
+int32 commas = c.COMMAS;                   // error: 'COMMAS' cannot be used: this macro has no constant value
+int32 empty = c.EMPTY;                     // error: 'EMPTY' cannot be used: this macro is empty
+int32 parameters = c.CALL(1);              // error: 'CALL' cannot be used: it is a macro with parameters
+int32 changing = c.NOT_CONSTANT;           // error: 'NOT_CONSTANT' cannot be used: this macro has no constant value
+int32 own = c.ownCopy;                     // error: 'ownCopy' cannot be used: every C file has its own copy
+int32 other = stdio.LIMIT;                 // error: the C header 'stdio.h' has no 'LIMIT'
+int8 large = c.LIMIT * 2;                  // error: 200 does not fit in 'int8'
+
+void main() {
+    val event = c.Event {};
+    _ = event.type;                        // error: reading 'type' is unsafe, because it is in a union
+    _ = c.Event { type = 1, whole = 2 };   // error: 'type' and 'whole' share the same memory
+    _ = c.Tagged { number = 1, low = 2 };
+    _ = c.Tagged { number = 1, real = 2 }; // error: 'number' and 'real' share the same memory
+    _ = c.Flags {}.a;                      // error: the field 'a' cannot be used: bit-fields are not supported yet
+    _ = c.Flags { a = 1 };                 // error: the field 'a' cannot be used: bit-fields are not supported yet
+    _ = event == event;                    // error: does not work on
+    var int32 x = 1;
+    val pointer = unsafe c.hide(&var x);
+    if (pointer != null) {
+        _ = *pointer;                      // error: C hides what is in 'Hidden'
+        _ = pointer.field;                 // error: a Hidden has no 'field'
+    }
+    _ = c.countNodes(null);                // error: calling 'countNodes' is unsafe
+    _ = unsafe c.firstOf(null);            // error: expected a *int32, found null
+    _ = stdio.printf("x");                 // error: calling 'printf' is unsafe
+    _ = unsafe jump.setjmp(0);             // error: 'setjmp' cannot be used
+    _ = unsafe stack.alloca(8);            // error: 'alloca' cannot be used
+    _ = c.pointAt(1);                      // error: the argument 'y' is missing
+    _ = c.sumPoint(1);                     // error: expected a Point, found a whole number
+    _ = c.Point { x = 1, z = 2 };          // error: 'Point' has no field 'z'
+    c.fixedNumber = 2;                     // error: this is a temporary value
+}

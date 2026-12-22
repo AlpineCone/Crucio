@@ -25,10 +25,15 @@ struct TargetOptions {
 /// Returns null and sets `problem` if the target is unknown.
 std::unique_ptr<llvm::TargetMachine> createTarget(const TargetOptions& options, std::string& problem);
 
-/// Turns a program without errors into LLVM code and optimizes it. Returns null
+/// What the names of the functions start with that Clang makes to call C.
+inline constexpr const char* bridgePrefix = "crucioBridge_";
+
+/// Turns a program without errors into LLVM code and optimizes it. `bridges` has
+/// functions that it calls, and may be null. Returns null
 /// and sets `problem` if the result is not valid, which is a compiler bug.
 std::unique_ptr<llvm::Module> generate(const Program& program, llvm::LLVMContext& context,
-                                       llvm::TargetMachine& target, BuildMode mode, std::string& problem);
+                                       std::unique_ptr<llvm::Module> bridges, llvm::TargetMachine& target,
+                                       BuildMode mode, std::string& problem);
 
 /// Writes an object file. Returns false and sets `problem` if that fails.
 bool writeObject(llvm::Module& module, llvm::TargetMachine& target, const std::string& path,

@@ -1,6 +1,7 @@
 #include "backend/CodeGenerator.h"
 
 #include <llvm/Analysis/CGSCCPassManager.h>
+#include <llvm/ADT/StringSet.h>
 #include <llvm/Analysis/LoopAnalysisManager.h>
 #include <llvm/BinaryFormat/Dwarf.h>
 #include <llvm/IR/DIBuilder.h>
@@ -8,6 +9,7 @@
 #include <llvm/IR/LegacyPassManager.h>
 #include <llvm/IR/MDBuilder.h>
 #include <llvm/IR/Verifier.h>
+#include <llvm/Linker/Linker.h>
 #include <llvm/MC/TargetRegistry.h>
 #include <llvm/Passes/PassBuilder.h>
 #include <llvm/Support/FileSystem.h>
@@ -78,6 +80,17 @@ public:
             }
         }
         for (const Global& global : program.globals) {
+            if (global.isExtern) {
+                llvm::GlobalVariable*& known = globals[&global];
+                known = module->getNamedGlobal(global.linkName);
+                if (known == nullptr) {
+                    known = new llvm::GlobalVariable(*module, lower(global.type), !global.isMutable,
+                                                     llvm::GlobalValue::ExternalLinkage, nullptr, global.linkName);
+                    known->setAlignment(alignment(global.type));
+                    known->setThreadLocal(global.isThreadLocal);
+                }
+                continue;
+            }
             // A constant refers to functions and texts, but never to a global.
             llvm::Constant* value = constant(global.value);
             globals[&global] = new llvm::GlobalVariable(*module, value->getType(), !global.isMutable,
@@ -176,6 +189,12 @@ private:
                                                                           : llvm::StructType::get(context),
                                                    lower(type->failure), builder.getInt1Ty()});
         case TypeKind::Struct: {
+            if (const StructInfo& info = *type->structure; info.hasOwnLayout) {
+                // Units as large as the alignment give the whole that alignment.
+                llvm::Type* unit = builder.getIntNTy(static_cast<unsigned>(info.alignment * 8));
+                return llvm::StructType::create(context, {llvm::ArrayType::get(unit, info.size / info.alignment)},
+                                                std::string(type->name));
+            }
             std::vector<llvm::Type*> fields;
             for (const Field& field : type->structure->fields) {
                 fields.push_back(lower(field.type));
@@ -504,6 +523,10 @@ private:
         builder.CreateMemCpy(to, alignment(type), from, alignment(type), sizeOf(type));
     }
     Value* member(const Type* type, Value* base, unsigned index) {
+        if (type->is(TypeKind::Struct) && type->structure->hasOwnLayout) {
+            return builder.CreateConstInBoundsGEP1_64(builder.getInt8Ty(), base,
+                                                      type->structure->fields[index].offset);
+        }
         return builder.CreateStructGEP(lower(type), base, index);
     }
     Value* element(const Type* type, Value* base, Value* index) {
@@ -594,9 +617,22 @@ private:
             return compose(parts, layout.getTypeAllocSize(type));
         }
         case ExprKind::Struct: {
+            const List<Field> known = expr->type->structure->fields;
+            if (expr->type->structure->hasOwnLayout) {
+                std::vector<Part> parts;
+                for (size_t i = 0; i < expr->items.size(); ++i) {
+                    if (expr->items[i] != nullptr) {
+                        parts.push_back({known[i].offset, constant(expr->items[i])});
+                    }
+                }
+                std::ranges::stable_sort(parts, {}, &Part::offset);
+                return compose(parts, layout.getTypeAllocSize(type));
+            }
             std::vector<llvm::Constant*> fields;
-            for (const Expr* item : expr->items) {
-                fields.push_back(constant(item));
+            for (size_t i = 0; i < expr->items.size(); ++i) {
+                const Expr* item = expr->items[i];
+                fields.push_back(item != nullptr ? constant(item)
+                                                 : llvm::Constant::getNullValue(lower(known[i].type)));
             }
             return structConstant(llvm::cast<llvm::StructType>(type), fields);
         }
@@ -802,9 +838,14 @@ private:
             }
             return;
         case ExprKind::Struct: {
-            std::vector<unsigned> order(expr->items.size());
-            for (unsigned i = 0; i < order.size(); ++i) {
-                order[i] = i;
+            std::vector<unsigned> order;
+            for (unsigned i = 0; i < expr->items.size(); ++i) {
+                if (expr->items[i] != nullptr) {
+                    order.push_back(i);
+                }
+            }
+            if (type->structure->isForeign && (order.size() < expr->items.size() || type->structure->hasOwnLayout)) {
+                builder.CreateMemSet(to, builder.getInt8(0), type->structure->size, alignment(type));
             }
             std::ranges::stable_sort(order, {}, [&](unsigned i) { return expr->items[i]->range.begin; });
             for (const unsigned i : order) {
@@ -2025,11 +2066,30 @@ std::unique_ptr<llvm::TargetMachine> createTarget(const TargetOptions& options, 
 }
 
 std::unique_ptr<llvm::Module> generate(const Program& program, llvm::LLVMContext& context,
-                                       llvm::TargetMachine& target, BuildMode mode, std::string& problem) {
+                                       std::unique_ptr<llvm::Module> bridges, llvm::TargetMachine& target,
+                                       BuildMode mode, std::string& problem) {
     std::unique_ptr<llvm::Module> module = Generator(program, context, target, mode).run();
     llvm::raw_string_ostream stream(problem);
     if (llvm::verifyModule(*module, &stream)) {
         return nullptr;
+    }
+    if (bridges != nullptr) {
+        llvm::StringSet<> names;
+        for (const llvm::Function& function : *bridges) {
+            if (function.getName().starts_with(bridgePrefix)) {
+                names.insert(function.getName());
+            }
+        }
+        if (llvm::Linker::linkModules(*module, std::move(bridges))) {
+            problem = "the functions for C could not be added";
+            return nullptr;
+        }
+        for (const auto& name : names) {
+            if (llvm::Function* function = module->getFunction(name.getKey()); !function->isDeclaration()) {
+                function->setVisibility(llvm::GlobalValue::DefaultVisibility);
+                function->setLinkage(llvm::GlobalValue::InternalLinkage);
+            }
+        }
     }
     optimize(*module, target, mode);
     return module;

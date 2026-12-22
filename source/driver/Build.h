@@ -9,4 +9,7 @@ namespace crucio {
 /// of the program that ran.
 int build(const std::vector<std::string>& arguments, bool runs);
 
+/// `crucio check` for one program. Returns whether it has no errors.
+bool checkProgram(const std::string& path);
+
 } // namespace crucio

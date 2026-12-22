@@ -1,0 +1,3 @@
+import c "not/there.h" as gone; // error: there is no C header
+import c "stdio.h" as stdio;
+void main() { gone.x(); _ = gone.Y { a = stdio.EOF }; }

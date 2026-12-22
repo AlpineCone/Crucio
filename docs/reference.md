@@ -91,6 +91,8 @@ These happen without being written:
 - An integer to a wider integer that holds every value of the first, such as `uint8` to `int16`. The same rule applies between floats.
 - `uint8`, `uint16` and `uint32` to `usize`, and `usize` to `uint64` or `uint128`. `int8`, `int16`, `int32`, `uint8` and `uint16` to `isize`, and `isize` to `int64` or `int128`. These hold on 32-bit and 64-bit systems alike, so `uint64` to `usize` needs a `cast`.
 - `*var T` to `*T`, and `[]var T` to `[]T`.
+- `*T` to `*void`, and `*var T` to `*var void`. The way back is a `bitCast`.
+- Both of these also behind a `?`, such as `?*var T` to `?*T`.
 - `T` to `?T`, `!T` or `E!T`, and `null` to `?T`.
 - `never` to any type.
 - `*T` to `*I` when `T` declares interface `I`, and the same for `*var`.
