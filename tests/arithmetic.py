@@ -87,7 +87,8 @@ def cases(random):
 
 def write(found, mode):
     lines = ['extern "C" { int32 fork(); int32 waitpid(int32 id, *var int32 status, int32 options);',
-             "    never _exit(int32 code); int32 printf(*char8 format, ...); int32 close(int32 file); }"]
+             "    never _exit(int32 code); int32 printf(*char8 format, ...); int32 close(int32 file);",
+             "    ?(void(int32)) signal(int32 number, void(int32) handler); }"]
     calls = []
     # C is given the address of `nothing`, so the optimizer cannot know that it
     # stays 0 and cannot compute these cases while compiling.
@@ -107,12 +108,14 @@ var int32 failures = 0;
 var int32 sink = 0;
 void ignore(int32 x) { sink = x; }
 void wrong(int32 i) { failures += 1; _ = unsafe printf("%d\\n", i); }
+// Ends without a crash report, which some systems take long to write.
+extern "C" void stopped(int32 number) { _exit(42); }
 void expectTrap(void() run, int32 number) {
     val child = fork();
-    if (child == 0) { _ = close(2); run(); _exit(0); }
+    if (child == 0) { _ = close(2); _ = unsafe signal(6, stopped); run(); _exit(0); }
     var int32 status = 0;
     _ = unsafe waitpid(child, &var status, 0);
-    if (status & 127 != 6) { wrong(number); }
+    if (status != 42 << 8) { wrong(number); }
 }""")
     # Several smaller functions compile faster than one that is very long.
     groups = [calls[i:i + 200] for i in range(0, len(calls), 200)]
