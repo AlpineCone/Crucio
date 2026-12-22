@@ -2080,6 +2080,8 @@ std::unique_ptr<llvm::Module> generate(const Program& program, llvm::LLVMContext
                 names.insert(function.getName());
             }
         }
+        // Clang writes the same system in another way, such as macosx15 for darwin24.
+        bridges->setTargetTriple(module->getTargetTriple());
         if (llvm::Linker::linkModules(*module, std::move(bridges))) {
             problem = "the functions for C could not be added";
             return nullptr;
