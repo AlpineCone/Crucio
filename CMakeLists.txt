@@ -9,6 +9,9 @@ if(NOT CMAKE_BUILD_TYPE AND NOT CMAKE_CONFIGURATION_TYPES)
   set(CMAKE_BUILD_TYPE Release)
 endif()
 
+# The program needs no other files, and this is how LLVM is built.
+set(CMAKE_MSVC_RUNTIME_LIBRARY MultiThreaded)
+
 option(CRUCIO_SANITIZE "Build with the address and undefined-behavior sanitizers" OFF)
 
 add_library(crucioCompiler STATIC

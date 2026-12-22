@@ -21,7 +21,7 @@ jobs:
   build:
     name: ${{ matrix.name }}
     runs-on: ${{ matrix.runner }}
-    timeout-minutes: 20
+    timeout-minutes: 40
     strategy:
       fail-fast: false
       matrix:
@@ -30,35 +30,42 @@ jobs:
           - { name: Linux on ARM, runner: ubuntu-24.04-arm, options: -DCMAKE_CXX_COMPILER=g++, package: linux-arm64 }
           - { name: Linux with sanitizers, runner: ubuntu-24.04, options: -DCMAKE_CXX_COMPILER=clang++ -DCRUCIO_SANITIZE=ON, package: linux-x64 }
           - { name: macOS, runner: macos-15, package: macos-arm64 }
-          # There is no LLVM package for Windows yet, so only the parser is built.
-          - { name: Windows, runner: windows-2025 }
+          - { name: Windows, runner: windows-2025, package: windows-x64 }
+    defaults:
+      run:
+        shell: bash
+    env:
+      CRUCIO: ${{ startsWith(matrix.runner, 'windows') && 'build/Release/crucio.exe' || 'build/crucio' }}
+      PYTHON: ${{ startsWith(matrix.runner, 'windows') && 'python' || 'python3' }}
     steps:
       - uses: actions/checkout@v7
       - name: Get LLVM
-        if: matrix.package
         env:
           FILE: llvm-clang-static-23.1.8-${{ matrix.package }}
         run: |
           curl -fsSL --retry 3 -o llvm.zip "https://github.com/AlpineJoyrider/CompilerBackend/releases/download/llvm-static-23.1.8/$FILE.zip"
           unzip -q llvm.zip -d llvm
-          tar -xf "$(find llvm -name '*.tar.xz')" -C llvm
-          dirname "$(find "$PWD/llvm" -name link-flags.txt)" | sed 's/^/CMAKE_PREFIX_PATH=/' >> "$GITHUB_ENV"
+          # Each has another archive inside.
+          find llvm -name '*.tar.xz' -exec tar -xf {} -C llvm ';'
+          find llvm -name '*.zip' -exec unzip -q {} -d llvm ';'
+          folder=$PWD
+          if [ "$RUNNER_OS" = Windows ]; then folder=$(pwd -W); fi
+          dirname "$(find "$folder/llvm" -name link-flags.txt)" | sed 's/^/CMAKE_PREFIX_PATH=/' >> "$GITHUB_ENV"
       - run: cmake -S . -B build -DCMAKE_BUILD_TYPE=Release ${{ matrix.options }}
       - id: build
         run: cmake --build build --config Release --parallel 4
       - run: ctest --test-dir build -C Release --output-on-failure
       - name: Programs, traps and errors
-        if: matrix.package
-        run: python3 tests/run.py build/crucio
+        run: $PYTHON tests/run.py $CRUCIO
       - name: Integer arithmetic
-        if: matrix.package && !cancelled() && steps.build.outcome == 'success'
-        run: python3 tests/arithmetic.py build/crucio 150
+        if: "!cancelled() && steps.build.outcome == 'success'"
+        run: $PYTHON tests/arithmetic.py $CRUCIO 150
       - name: Structs between C and Crucio
-        if: matrix.package && !cancelled() && steps.build.outcome == 'success'
-        run: python3 tests/interop.py build/crucio 240
+        if: "!cancelled() && steps.build.outcome == 'success'"
+        run: $PYTHON tests/interop.py $CRUCIO 240
       - name: Damaged programs
-        if: matrix.package && !cancelled() && steps.build.outcome == 'success'
-        run: python3 tests/fuzz.py build/crucio 60
+        if: "!cancelled() && steps.build.outcome == 'success'"
+        run: $PYTHON tests/fuzz.py $CRUCIO 60
 
   grammar:
     name: Parser against the formal grammar

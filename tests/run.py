@@ -91,7 +91,7 @@ def trap(code, message, mode):
         path = os.path.join(folder, "trap.cru")
         with open(path, "w") as file:
             file.write(TRAP_START + "    " + code + '\n    _ = unsafe puts("went on");\n    return 0;\n}\n')
-        output = os.path.join(folder, "trap")
+        output = os.path.join(folder, "trap.exe")
         built = crucio("build", "--mode", mode, "-o", output, path)
         if built.returncode != 0:
             return [built.stderr.strip()]
