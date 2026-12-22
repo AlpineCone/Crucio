@@ -16,4 +16,8 @@ bool isCppSource(const std::string& path);
 bool compileC(const std::string& source, const COptions& options, BuildMode mode, const std::string& output,
               std::string& messages);
 
+/// Compiles the functions that programs for Windows need and that its C library
+/// lacks.
+bool compileWindowsRuntime(const COptions& options, const std::string& output, std::string& messages);
+
 } // namespace crucio

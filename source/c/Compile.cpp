@@ -9,6 +9,9 @@
 #include <llvm/Support/Path.h>
 #include <llvm/Support/raw_ostream.h>
 
+/// The text of `runtime/windows.c`.
+extern const char* const windowsRuntime;
+
 namespace crucio {
 
 bool isCppSource(const std::string& path) {
@@ -18,14 +21,14 @@ bool isCppSource(const std::string& path) {
 
 bool isCSource(const std::string& path) { return llvm::sys::path::extension(path) == ".c" || isCppSource(path); }
 
-bool compileC(const std::string& source, const COptions& options, BuildMode mode, const std::string& output,
-              std::string& messages) {
+namespace {
+
+/// Compiles `source`, which may be one of `extraFiles` in the virtual folder.
+bool compileFile(const std::string& source, const COptions& options, const std::vector<std::string>& flags,
+                 const std::string& output, std::string& messages,
+                 const std::vector<std::pair<std::string, std::string>>& extraFiles = {}) {
     std::vector<std::string> arguments = clangCommand(options);
-    switch (mode) {
-    case BuildMode::Debug: arguments.insert(arguments.end(), {"-O0", "-g"}); break;
-    case BuildMode::ReleaseSafe: arguments.push_back("-O2"); break;
-    case BuildMode::ReleaseFast: arguments.insert(arguments.end(), {"-O3", "-DNDEBUG"}); break;
-    }
+    arguments.insert(arguments.end(), flags.begin(), flags.end());
     arguments.insert(arguments.end(),
                      {"-ffunction-sections", "-fdata-sections", "-c", source, "-o", output});
     std::vector<const char*> pointers;
@@ -38,7 +41,7 @@ bool compileC(const std::string& source, const COptions& options, BuildMode mode
     clang::TextDiagnosticPrinter printer(stream, diagnosticOptions);
     const auto diagnostics = llvm::makeIntrusiveRefCnt<clang::DiagnosticsEngine>(
         llvm::makeIntrusiveRefCnt<clang::DiagnosticIDs>(), diagnosticOptions, &printer, false);
-    const auto files = createFileSystem();
+    const auto files = createFileSystem(extraFiles);
     clang::driver::Driver driver(arguments[0], options.triple, *diagnostics, "crucio", files);
     const std::unique_ptr<clang::driver::Compilation> compilation(driver.BuildCompilation(pointers));
     if (compilation == nullptr || compilation->containsError() || diagnostics->hasErrorOccurred()) {
@@ -64,6 +67,23 @@ bool compileC(const std::string& source, const COptions& options, BuildMode mode
         }
     }
     return true;
+}
+
+} // namespace
+
+bool compileC(const std::string& source, const COptions& options, BuildMode mode, const std::string& output,
+              std::string& messages) {
+    switch (mode) {
+    case BuildMode::Debug: return compileFile(source, options, {"-O0", "-g"}, output, messages);
+    case BuildMode::ReleaseSafe: return compileFile(source, options, {"-O2"}, output, messages);
+    case BuildMode::ReleaseFast: return compileFile(source, options, {"-O3", "-DNDEBUG"}, output, messages);
+    }
+    return false;
+}
+
+bool compileWindowsRuntime(const COptions& options, const std::string& output, std::string& messages) {
+    return compileFile(std::string(virtualFolder) + "/runtime.c", options, {"-O2"}, output, messages,
+                       {{"runtime.c", windowsRuntime}});
 }
 
 } // namespace crucio

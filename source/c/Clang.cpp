@@ -84,6 +84,11 @@ std::vector<std::string> clangCommand(const COptions& options) {
     if (!triple.isOSWindows()) {
         command.push_back("-fPIC");
     }
+    if (triple.isWindowsMSVCEnvironment()) {
+        // Makes printf and its relatives ordinary functions. link() adds the
+        // library that has them.
+        command.push_back("-D_NO_CRT_STDIO_INLINE");
+    }
     for (const std::string& path : options.includePaths) {
         command.push_back("-I" + path);
     }

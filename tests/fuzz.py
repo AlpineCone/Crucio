@@ -74,7 +74,7 @@ def behavior(path, mode):
     except subprocess.TimeoutExpired:
         return None
     # The sign of NaN is not defined, and too much recursion depends on the size of the stack frames.
-    return None if result.returncode == -11 else f"{result.returncode} {result.stdout} {result.stderr}".replace("-nan", "nan")
+    return None if result.returncode in (-11, 0xC00000FD) else f"{result.returncode} {result.stdout} {result.stderr}".replace("-nan", "nan")
 
 
 def work(number, programs, broken, end, folder):

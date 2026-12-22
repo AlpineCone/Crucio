@@ -81,23 +81,7 @@ public:
             }
         }
         for (const Global& global : program.globals) {
-            if (global.isExtern) {
-                llvm::GlobalVariable*& known = globals[&global];
-                known = module->getNamedGlobal(global.linkName);
-                if (known == nullptr) {
-                    known = new llvm::GlobalVariable(*module, lower(global.type), !global.isMutable,
-                                                     llvm::GlobalValue::ExternalLinkage, nullptr, global.linkName);
-                    known->setAlignment(alignment(global.type));
-                    known->setThreadLocal(global.isThreadLocal);
-                }
-                continue;
-            }
-            // A constant refers to functions and texts, but never to a global.
-            llvm::Constant* value = constant(global.value);
-            globals[&global] = new llvm::GlobalVariable(*module, value->getType(), !global.isMutable,
-                                                        llvm::GlobalValue::InternalLinkage, value,
-                                                        "crucio." + std::string(global.name));
-            globals[&global]->setAlignment(alignment(global.type));
+            defineGlobal(global);
         }
         for (const MethodTable& table : program.tables) {
             defineTable(table);
@@ -334,6 +318,48 @@ private:
             prepare(*result);
         }
         return result;
+    }
+
+    /// Constants can hold the addresses of other globals, which are made first.
+    /// The checker reports values that depend on themselves.
+    llvm::GlobalVariable* defineGlobal(const Global& global) {
+        if (const auto known = globals.find(&global); known != globals.end()) {
+            return known->second;
+        }
+        if (global.isExtern) {
+            llvm::GlobalVariable* outside = module->getNamedGlobal(global.linkName);
+            if (outside == nullptr) {
+                outside = new llvm::GlobalVariable(*module, lower(global.type), !global.isMutable,
+                                                   llvm::GlobalValue::ExternalLinkage, nullptr, global.linkName);
+                outside->setAlignment(alignment(global.type));
+                outside->setThreadLocal(global.isThreadLocal);
+            }
+            return globals[&global] = outside;
+        }
+        llvm::Constant* value = constant(global.value);
+        auto* made = new llvm::GlobalVariable(*module, value->getType(), !global.isMutable,
+                                              llvm::GlobalValue::InternalLinkage, value,
+                                              "crucio." + std::string(global.name));
+        made->setAlignment(alignment(global.type));
+        return globals[&global] = made;
+    }
+
+    /// The address of a global or of a part of it.
+    llvm::Constant* constantAddress(const Expr* place) {
+        if (place->kind == ExprKind::Global) {
+            return defineGlobal(*place->global);
+        }
+        const Type* type = place->a->type;
+        uint64_t offset = 0;
+        if (place->kind == ExprKind::Element) {
+            offset = place->b->integer->getZExtValue() * sizeOf(type->element);
+        } else if (type->structure->hasOwnLayout) {
+            offset = type->structure->fields[place->index].offset;
+        } else {
+            offset = layout.getStructLayout(llvm::cast<llvm::StructType>(lower(type)))
+                         ->getElementOffset(static_cast<unsigned>(place->index));
+        }
+        return llvm::ConstantExpr::getInBoundsGetElementPtr(builder.getInt8Ty(), constantAddress(place->a), size(offset));
     }
 
     void defineTable(const MethodTable& table) {
@@ -650,6 +676,8 @@ private:
                        : data;
         }
         case ExprKind::Function: return functions.at(expr->function);
+        case ExprKind::Address: return constantAddress(expr->a);
+        case ExprKind::MakeSlice: return llvm::ConstantStruct::get(sliceType, {constant(expr->a), constant(expr->b)});
         case ExprKind::Variant: {
             const Variant& variant = expr->type->enumeration->variants[expr->index];
             if (!expr->type->enumeration->hasPayload) {

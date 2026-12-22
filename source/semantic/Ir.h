@@ -25,6 +25,7 @@ struct Local {
     std::string_view name;
     const Type* type = nullptr;
     bool isMutable = false;
+    struct Global* constant = nullptr; ///< After `comptime val`, what holds the value.
 };
 
 struct Expr;
@@ -305,6 +306,15 @@ struct Function {
     bool isUnsafe = false;
     bool isExported = false;
     Stmt* body = nullptr; ///< Null when defined elsewhere.
+    uint64_t stepLimit = 0; ///< How much work it may do while compiling. 0 for the usual limit.
+    bool isBroken = false;  ///< Whether an error was found in the body.
+};
+
+/// What a program is built for, by the names that `target` uses.
+struct TargetNames {
+    std::string os = "Linux";
+    std::string arch = "X64";
+    std::string mode = "Debug";
 };
 
 /// Everything that code generation needs from all modules.
@@ -314,6 +324,10 @@ struct Program {
     const SourceFile* file = nullptr; ///< The first one.
     /// Whether the system has the functions that float128 arithmetic needs.
     bool hasFloat128 = true;
+    TargetNames target;
+    /// Where the stack of the checker starts, and how much of it may be used.
+    uintptr_t stackStart = 0;
+    uintptr_t stackSize = 0;
     TypeTable types;
     Arena arena;
     std::deque<llvm::APSInt> integers;

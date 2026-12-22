@@ -144,6 +144,11 @@ bool analyze(const Options& options, Analysis& analysis) {
     }
     const llvm::Triple triple(tripleOf(options));
     analysis.program.hasFloat128 = !triple.isOSDarwin() && !triple.isOSWindows();
+    analysis.program.target = {.os = triple.isOSDarwin() ? "MacOs" : triple.isOSWindows() ? "Windows" : "Linux",
+                               .arch = triple.isAArch64() ? "Arm64" : "X64",
+                               .mode = options.target.mode == BuildMode::Debug         ? "Debug"
+                                       : options.target.mode == BuildMode::ReleaseSafe ? "ReleaseSafe"
+                                                                                       : "ReleaseFast"};
     analysis.headers = std::make_unique<Headers>(cOptions(options), analysis.program);
     // Broken syntax would only lead to more errors about the same places.
     if (!analysis.set.hasSyntaxErrors()) {
@@ -196,13 +201,15 @@ bool compile(const Options& options) {
     }
 
     LinkOptions linking;
+    // One for the Crucio code, one for each C file, and one for the runtime.
+    const bool needsRuntime = target->getTargetTriple().isWindowsMSVCEnvironment();
+    const size_t made = 1 + options.cSources.size() + (needsRuntime ? 1 : 0);
     const llvm::scope_exit cleanup([&] {
-        for (size_t i = 0; i <= options.cSources.size() && i < linking.objects.size(); ++i) {
+        for (size_t i = 0; i < made && i < linking.objects.size(); ++i) {
             llvm::sys::fs::remove(linking.objects[i]);
         }
     });
-    // The first one is for the Crucio code, and each C file gets one too.
-    for (size_t i = 0; i <= options.cSources.size(); ++i) {
+    for (size_t i = 0; i < made; ++i) {
         llvm::SmallString<128> object;
         if (const std::error_code failure = llvm::sys::fs::createTemporaryFile("crucio", "o", object)) {
             return fail("cannot make a temporary file: " + failure.message());
@@ -221,6 +228,12 @@ bool compile(const Options& options) {
             return fail("'" + source + "' could not be compiled");
         }
         linking.usesCpp |= isCppSource(source);
+    }
+    if (needsRuntime) {
+        std::string messages;
+        if (!compileWindowsRuntime(cOptions(options), linking.objects.back(), messages)) {
+            return fail("the runtime for Windows could not be compiled\n" + messages);
+        }
     }
     linking.objects.insert(linking.objects.end(), options.objects.begin(), options.objects.end());
     linking.libraries = options.libraries;

@@ -36,7 +36,12 @@ bool link(const LinkOptions& options, const llvm::Triple& triple, std::string& p
     static int anchor = 0;
     const std::string self = llvm::sys::fs::getMainExecutable("crucio", &anchor);
 
-    std::vector<std::string> arguments = {"clang", "-fuse-ld=lld", "--ld-path=" + self, "-o", options.output};
+    std::vector<std::string> arguments = {"clang", "-fuse-ld=lld", "-o", options.output};
+    if (triple.isWindowsMSVCEnvironment()) {
+        arguments.push_back("-llegacy_stdio_definitions"); // See clangCommand().
+    } else {
+        arguments.push_back("--ld-path=" + self);
+    }
     if (options.usesCpp) {
         arguments.push_back("--driver-mode=g++");
     }

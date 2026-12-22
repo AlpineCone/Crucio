@@ -86,6 +86,10 @@ def traps():
             yield number, code, message
 
 
+# How a program ends after a trap: with a signal on Unix, with a code on Windows.
+STOPPED = (3, 0xC0000409) if os.name == "nt" else (-6,)
+
+
 def trap(code, message, mode):
     with tempfile.TemporaryDirectory() as folder:
         path = os.path.join(folder, "trap.cru")
@@ -96,10 +100,9 @@ def trap(code, message, mode):
         if built.returncode != 0:
             return [built.stderr.strip()]
         result = subprocess.run([output], capture_output=True, text=True, timeout=60)
-    # The program sees a signal on Unix systems and an exit code on Windows.
     if not re.fullmatch(r".*trap\.cru:9:\d+: trap: " + re.escape(message) + r"\n", result.stderr):
         return [f"printed '{result.stdout.strip()}{result.stderr.strip()}'"]
-    return [] if result.returncode in (-6, 3) and not result.stdout else [f"stopped with {result.returncode}"]
+    return [] if result.returncode in STOPPED and not result.stdout else [f"stopped with {result.returncode}"]
 
 
 def main():

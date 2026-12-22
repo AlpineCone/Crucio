@@ -1,7 +1,6 @@
 import c "../programs/parts/shapes.h" as c;
 import c "stdio.h" as stdio;
 import c "setjmp.h" as jump;
-import c "alloca.h" as stack;
 
 c.Hidden hidden = 1;                       // error: a global is a value, but C hides what is in 'Hidden'
 c.Nothing nothing = 1;                     // error: has no 'Nothing'
@@ -35,7 +34,6 @@ void main() {
     _ = unsafe c.firstOf(null);            // error: expected a *int32, found null
     _ = stdio.printf("x");                 // error: calling 'printf' is unsafe
     _ = unsafe jump.setjmp(0);             // error: 'setjmp' cannot be used
-    _ = unsafe stack.alloca(8);            // error: 'alloca' cannot be used
     _ = c.pointAt(1);                      // error: the argument 'y' is missing
     _ = c.sumPoint(1);                     // error: expected a Point, found a whole number
     _ = c.Point { x = 1, z = 2 };          // error: 'Point' has no field 'z'

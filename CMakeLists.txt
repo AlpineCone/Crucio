@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.25)
-project(crucio VERSION 0.1.0 LANGUAGES CXX)
+project(crucio VERSION 0.1.0 LANGUAGES C CXX)
 
 set(CMAKE_CXX_STANDARD 23)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -48,6 +48,10 @@ if(LLVMClangStatic_FOUND)
   include(cmake/EmbedClangHeaders.cmake)
   set(clangHeaders "${CMAKE_CURRENT_BINARY_DIR}/ClangHeaders.cpp")
   embed_clang_headers("${LLVMClangStatic_RESOURCE_DIR}/include" "${clangHeaders}")
+  file(READ runtime/windows.c windowsRuntime)
+  set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS runtime/windows.c)
+  file(CONFIGURE OUTPUT Runtime.cpp @ONLY CONTENT
+    "extern const char* const windowsRuntime;\nconst char* const windowsRuntime = R\"crucio(@windowsRuntime@)crucio\";\n")
   # The headers of Clang do not compile as C++23 with MSVC.
   add_library(crucioClang OBJECT
     source/backend/Linker.cpp
@@ -58,7 +62,9 @@ if(LLVMClangStatic_FOUND)
   add_library(crucioBackend STATIC
     $<TARGET_OBJECTS:crucioClang>
     ${clangHeaders}
+    "${CMAKE_CURRENT_BINARY_DIR}/Runtime.cpp"
     source/backend/CodeGenerator.cpp
+    source/comptime/Interpreter.cpp
     source/driver/Build.cpp
     source/semantic/Checker.cpp
     source/semantic/Module.cpp
@@ -86,3 +92,9 @@ add_executable(parserTests tests/compiler/ParserTests.cpp)
 target_link_libraries(parserTests PRIVATE crucioCompiler)
 target_compile_definitions(parserTests PRIVATE CRUCIO_ROOT="${CMAKE_CURRENT_SOURCE_DIR}")
 add_test(NAME parser COMMAND parserTests)
+# MSVC has no 128-bit integers to compare with.
+if(NOT MSVC)
+  add_executable(runtimeTests tests/compiler/RuntimeTests.c)
+  target_link_libraries(runtimeTests PRIVATE m)
+  add_test(NAME runtime COMMAND runtimeTests)
+endif()

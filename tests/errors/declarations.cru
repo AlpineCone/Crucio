@@ -2,12 +2,12 @@ int32 same = 1;
 void same() {}                                    // error: 'same' is already declared on line 1
 int32 a = b;
 int32 b = a;                                      // error: the value of 'a' depends on itself
-int32 called = compute();                         // error: the value of a global must be a constant
+int32 called = unsafe rand();                  // error: the value of a global must be a constant
 usize length = 1;
 usize size() { return 1; }
 int32 compute() { return 1; }
 [length + 1]int32 list = [1, 2];
-[size()]int32 bad = [1];                       // error: the length of an array must be a constant
+[cast<usize>(unsafe rand())]int32 bad = [1];             // error: the length of an array must be a constant
 [-1]int32 negative = [];                          // error: does not fit in 'usize'
 struct Self {}                                    // error: 'Self' is the name of a built-in type
 struct Loop { Loop inner; }                       // error: 'Loop' would contain itself
@@ -38,7 +38,7 @@ int32 random() { return rand(); }
 extern "C" int32 rand();                         // error: 'rand' is already declared on line 36
 struct Sizes { [sizeOf<Sizes>()]uint8 bytes; }    // error: the size of 'Sizes' depends on itself
 [1000000][1000000][1000]uint8 huge = [[[0; 1000]; 1000000]; 1000000]; // error: this array is too large // error: this array is too large
-struct Defaults { int32 x = compute(); }          // error: the default of a field must be a constant
+struct Defaults { int32 x = unsafe rand(); }   // error: the default of a field must be a constant
 struct Inner { int32 x = 5; }
 struct Outer { Late late = Late {}; Inner inner = Inner {}; }
 struct Late { int32 y = 6; }

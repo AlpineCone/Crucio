@@ -1,0 +1,43 @@
+struct Point { int32 x; int32 y; }
+struct Other { int32 x; }
+extern "C" int32 getchar();
+@stepLimit void noNumber() { }                     // error: write the number of steps
+@stepLimit(cast<usize>(unsafe getchar())) void unknown() { }    // error: cannot run while compiling
+@stepLimit(1) struct Bad { int32 x; }              // error: stepLimit
+int32 perField<T>(*T value) {
+    comptime for (field in typeInfo<T>().fields) {
+        int32 x = *field.of(value);            // error: expected an int32, found a float64
+    }
+    return 0;
+}
+struct Real { float64 r; }
+int32 main() {
+    val point = Point { x = 1, y = 2 };
+    val other = Other { x = 1 };
+    val limit = unsafe getchar();
+    comptime for (i in 0..limit) { }               // error: 'limit' is known only when the program runs
+    comptime for (i in 0..100000) { }              // error: at most 10000 elements
+    comptime for (i in 5) { }                      // error: a loop goes over a range, an array or a slice
+    comptime for (*i in [1, 2]) { }                // error: constants without an address
+    comptime for (i in 0..3) { if (i == limit) { break; } }      // error: 'break' cannot leave a compile-time loop
+    comptime for (i in 0..3) { if (i == limit) { continue; } }   // error: 'continue' cannot leave a compile-time loop
+    comptime while (true) { }                      // error: comptime for
+    comptime for (field in typeInfo<Point>().fields) {
+        _ = field.of(&other);                      // error: is no pointer to one
+        _ = field.of();                            // error: 'of' takes one argument
+        field.Type copy = *field.of(&point);
+        field.Nothing wrong = 1;               // error: a field has no type 'Nothing'
+        *field.of(&point) = 3;                     // error: cannot
+    }
+    for (field in typeInfo<Point>().fields) {
+        val x = *field.of(&point);                 // error: the field must be known while compiling
+        field.Type y = 1;                      // error: the field must be known while compiling
+    }
+    comptime for (x in [1, 2]) { x = 3; }          // error: x
+    comptime for (x in 0..2) { val y = x; }
+    val gone = y;                                  // error: 'y'
+    _ = perField(&point);
+    val real = Real { r = 1 };
+    _ = perField(&real);
+    return 0;
+}

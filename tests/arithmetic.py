@@ -6,12 +6,14 @@ usage: arithmetic.py <crucio> [cases per type] [seed]
 
 Every case runs in a function of its own. A case that must trap runs in a child
 process, so one program can hold thousands of them. Needs a Unix system.
+The same cases are computed while compiling as well, where a trap is an error.
 """
 
 import concurrent.futures
 import os
 import pathlib
 import random
+import re
 import subprocess
 import sys
 import tempfile
@@ -85,29 +87,13 @@ def cases(random):
                 yield f"cast<{name}>(cast<{real}>(b))", name, a, "int32", max(min(int(x), 2**20), -2**20), name, fits(max(min(int(x), 2**20), -2**20))
 
 
-def write(found, mode):
-    lines = ['extern "C" { int32 fork(); int32 waitpid(int32 id, *var int32 status, int32 options);',
-             "    never _exit(int32 code); int32 printf(*char8 format, ...); int32 close(int32 file);",
-             "    ?(void(int32)) signal(int32 number, void(int32) handler); }"]
-    calls = []
-    # C is given the address of `nothing`, so the optimizer cannot know that it
-    # stays 0 and cannot compute these cases while compiling.
-    hidden = lambda name, value, i: f"{value} +% truncate<{name}>(nothing)" if i % 2 else value
-    for i, (code, first, a, second, b, result, value) in enumerate(found):
-        if value is None:
-            if mode != "release-fast":
-                lines.append(f"void t{i}() {{ var {first} a = {hidden(first, a, i)}; var {second} b = {hidden(second, b, i)}; ignore(if (({code}) == 0) 1 else 2); }}")
-                calls.append(f"expectTrap(t{i}, {i});")
-        else:
-            lines.append(f"void t{i}() {{ var {first} a = {hidden(first, a, i)}; var {second} b = {hidden(second, b, i)}; {result} r = {code}; "
-                         f"if (r != {value}) {{ wrong({i}); }} }}")
-            calls.append(f"t{i}();")
-    lines.append("""
-var int128 nothing = 0;
-var int32 failures = 0;
-var int32 sink = 0;
-void ignore(int32 x) { sink = x; }
-void wrong(int32 i) { failures += 1; _ = unsafe printf("%d\\n", i); }
+on_windows = os.name == "nt"
+TRAPS = """
+extern "C" {
+    int32 fork(); int32 waitpid(int32 id, *var int32 status, int32 options);
+    never _exit(int32 code); int32 close(int32 file);
+    ?(void(int32)) signal(int32 number, void(int32) handler);
+}
 // Ends without a crash report, which some systems take long to write.
 extern "C" void stopped(int32 number) { _exit(42); }
 void expectTrap(void() run, int32 number) {
@@ -116,12 +102,39 @@ void expectTrap(void() run, int32 number) {
     var int32 status = 0;
     _ = unsafe waitpid(child, &var status, 0);
     if (status != 42 << 8) { wrong(number); }
-}""")
+}"""
+
+
+def write(found, mode):
+    lines = ['extern "C" { int32 printf(*char8 format, ...); int32 sscanf(*char8 text, *char8 format, ...); }']
+    calls = []
+    # C is given the address of `nothing`, so the optimizer cannot know that it
+    # stays 0 and cannot compute these cases while compiling.
+    hidden = lambda name, value, i: f"{value} +% truncate<{name}>(nothing)" if i % 2 else value
+    for i, (code, first, a, second, b, result, value) in enumerate(found):
+        if value is None:
+            if mode != "release-fast" and not on_windows:
+                lines.append(f"void t{i}() {{ var {first} a = {hidden(first, a, i)}; var {second} b = {hidden(second, b, i)}; ignore(if (({code}) == 0) 1 else 2); }}")
+                calls.append(f"expectTrap(t{i}, {i});")
+        else:
+            lines.append(f"void t{i}() {{ var {first} a = {hidden(first, a, i)}; var {second} b = {hidden(second, b, i)}; {result} r = {code}; "
+                         f"if (r != {value}) {{ wrong({i}); }} }}")
+            calls.append(f"t{i}();")
+    # Windows has no fork(), so only tests/run.py checks traps there.
+    if not on_windows:
+        lines.append(TRAPS)
+    lines.append("""
+var int128 nothing = 0;
+var int32 failures = 0;
+var int32 sink = 0;
+void ignore(int32 x) { sink = x; }
+void wrong(int32 i) { failures += 1; _ = unsafe printf("%d\\n", i); }
+""")
     # Several smaller functions compile faster than one that is very long.
     groups = [calls[i:i + 200] for i in range(0, len(calls), 200)]
     for i, group in enumerate(groups):
         lines.append(f"void g{i}() {{ {' '.join(group)} }}")
-    lines.append(f"int32 main() {{ _ = unsafe waitpid(-1, unsafe bitCast<*var int32>(&var nothing), 1); {' '.join(f'g{i}();' for i in range(len(groups)))} return if (failures == 0) 0 else 1; }}")
+    lines.append(f"int32 main() {{ _ = unsafe sscanf(\"\", \"%d\", &var nothing); {' '.join(f'g{i}();' for i in range(len(groups)))} return if (failures == 0) 0 else 1; }}")
     return "\n".join(lines)
 
 
@@ -141,16 +154,38 @@ def run(found, mode):
     return problems
 
 
+def compute(found):
+    """Computes the cases while compiling."""
+    lines = ["void differs() { val zero = 0; _ = 1 / zero; }"]
+    for i, (code, first, a, second, b, result, value) in enumerate(found):
+        lines.append(f"{result} f{i}({first} a, {second} b) {{ return {code}; }} comptime {{ "
+                     + (f"_ = f{i}({a}, {b});" if value is None else f"if (f{i}({a}, {b}) != {value}) {{ differs(); }}") + " }")
+    with tempfile.TemporaryDirectory() as folder:
+        path = os.path.join(folder, "arithmetic.cru")
+        with open(path, "w") as file:
+            file.write("\n".join(lines))
+        result = subprocess.run([compiler, "check", path], capture_output=True, text=True)
+    failed = {int(line) - 2 for line in re.findall(r"arithmetic\.cru:(\d+):\d+: error: this block must be", result.stderr)}
+    expected = {i for i, case in enumerate(found) if case[-1] is None}
+    problems = [f"while compiling: {found[i]}" for i in sorted(failed ^ expected)]
+    if result.stderr.count(": error: ") != len(failed):
+        problems.append(f"while compiling: other errors\n{result.stderr[:1000]}")
+    return problems
+
+
 def main():
     found = list(cases(random.Random(seed)))
     parts = [found[i:i + 1500] for i in range(0, len(found), 1500)]
     jobs = [(part, mode) for part in parts for mode in ("debug", "release-safe", "release-fast")]
     with concurrent.futures.ThreadPoolExecutor(os.cpu_count()) as pool:
         problems = [problem for result in pool.map(lambda job: run(*job), jobs) for problem in result]
+        # The compiler shows the first 200 errors.
+        parts = [found[i:i + 400] for i in range(0, len(found), 400)]
+        problems += [problem for result in pool.map(compute, parts) for problem in result]
     for problem in problems[:10]:
         print(problem)
     traps = sum(case[-1] is None for case in found)
-    print(f"{len(found)} cases ({traps} traps) in 3 modes, {len(problems)} wrong, seed {seed}")
+    print(f"{len(found)} cases ({traps} traps) in 3 modes and while compiling, {len(problems)} wrong, seed {seed}")
     return bool(problems)
 
 
