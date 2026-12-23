@@ -14,7 +14,10 @@
 #include <llvm/TargetParser/Triple.h>
 
 #include <cstdlib>
+#include <map>
+#include <mutex>
 #include <optional>
+#include <tuple>
 
 namespace crucio {
 
@@ -24,28 +27,63 @@ const char* const virtualFolder = "C:/__crucio__";
 const char* const virtualFolder = "/__crucio__";
 #endif
 
-llvm::IntrusiveRefCntPtr<llvm::vfs::FileSystem>
-createFileSystem(const COptions& options, const std::vector<std::pair<std::string, std::string>>& files) {
+namespace {
+
+/// Files that never change, for many threads. All of their paths are absolute.
+class SharedFiles : public llvm::vfs::ProxyFileSystem {
+public:
+    using ProxyFileSystem::ProxyFileSystem;
+    std::error_code setCurrentWorkingDirectory(const llvm::Twine&) override { return {}; }
+};
+
+/// The files that the compiler brings along, as far as these options need them.
+llvm::IntrusiveRefCntPtr<llvm::vfs::FileSystem> ownFiles(const COptions& options) {
     const std::string folder = virtualFolder;
+    const llvm::Triple triple(options.triple);
     auto memory = llvm::makeIntrusiveRefCnt<llvm::vfs::InMemoryFileSystem>();
-    for (const auto& [name, text] : clangHeaders()) {
-        memory->addFile(folder + "/include/" + name, 0, llvm::MemoryBuffer::getMemBuffer(text, name, false));
-    }
-    if (options.isSelfContained && llvm::Triple(options.triple).isOSLinux()) {
-        for (const auto& [name, text] : linuxFiles()) {
-            if (options.isLibraryItself || name.starts_with("musl/bits/") || name.starts_with("musl/include/")) {
-                memory->addFile(folder + "/linux/" + name, 0, llvm::MemoryBuffer::getMemBuffer(text, name, false));
+    const auto addAll = [&](const std::string& start, const ArchiveFiles& all, std::initializer_list<const char*> wanted) {
+        for (const auto& [name, text] : all) {
+            if (llvm::any_of(wanted, [&](const char* part) { return name.starts_with(part); })) {
+                memory->addFile(folder + start + name, 0, llvm::MemoryBuffer::getMemBuffer(text, name, false));
             }
         }
-    }
+    };
+    addAll("/include/", clangHeaders(), {""});
     if (options.isLibraryItself) {
+        addAll("/linux/", linuxFiles(), {triple.isOSLinux() ? "" : "builtins/"});
         memory->addFile(folder + "/linux/runtime.c", 0, llvm::MemoryBuffer::getMemBuffer(linuxRuntime));
+    } else if (options.isSelfContained && triple.isOSLinux()) {
+        addAll("/linux/", linuxFiles(), {"musl/bits/", "musl/include/"});
     }
-    for (const auto& [name, text] : files) {
-        memory->addFile(folder + "/" + name, 0, llvm::MemoryBuffer::getMemBufferCopy(text, name));
+    if (options.isSelfContained && triple.isOSWindows()) {
+        addAll("/windows/", windowsFiles(), {"include/", options.isLibraryItself ? "crt/" : "include/"});
     }
+    return llvm::makeIntrusiveRefCnt<SharedFiles>(std::move(memory));
+}
+
+} // namespace
+
+llvm::IntrusiveRefCntPtr<llvm::vfs::FileSystem>
+createFileSystem(const COptions& options, const std::vector<std::pair<std::string, std::string>>& files) {
+    // There are thousands of files, and many programs compile more than one.
+    static std::mutex lock;
+    static std::map<std::tuple<std::string, bool, bool>, llvm::IntrusiveRefCntPtr<llvm::vfs::FileSystem>> known;
     auto result = llvm::makeIntrusiveRefCnt<llvm::vfs::OverlayFileSystem>(llvm::vfs::getRealFileSystem());
-    result->pushOverlay(std::move(memory));
+    {
+        const std::scoped_lock guard(lock);
+        auto& own = known[{options.triple, options.isSelfContained, options.isLibraryItself}];
+        if (own == nullptr) {
+            own = ownFiles(options);
+        }
+        result->pushOverlay(own);
+    }
+    if (!files.empty()) {
+        auto memory = llvm::makeIntrusiveRefCnt<llvm::vfs::InMemoryFileSystem>();
+        for (const auto& [name, text] : files) {
+            memory->addFile(std::string(virtualFolder) + "/" + name, 0, llvm::MemoryBuffer::getMemBufferCopy(text, name));
+        }
+        result->pushOverlay(std::move(memory));
+    }
     return result;
 }
 
@@ -83,6 +121,9 @@ std::vector<std::string> clangCommand(const COptions& options) {
         const std::string folder = std::string(virtualFolder) + "/linux/musl/";
         command.insert(command.end(), {"-nostdlibinc", "-isystem", folder + "bits/" + (triple.isAArch64() ? "aarch64" : "x86_64"),
                                        "-isystem", folder + "include"});
+    }
+    if (options.isSelfContained && triple.isOSWindows()) {
+        command.insert(command.end(), {"-nostdlibinc", "-isystem", std::string(virtualFolder) + "/windows/include"});
     }
     for (const std::string& define : options.defines) {
         command.push_back("-D" + define);

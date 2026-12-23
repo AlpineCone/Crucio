@@ -29,6 +29,8 @@ wanted = sys.argv[2] if len(sys.argv) > 2 else ""
 
 options = os.environ.get("CRUCIO_TEST_OPTIONS", "").split()
 runner = os.environ.get("CRUCIO_TEST_RUNNER", "").split()
+target = " ".join(options)
+system = "Windows" if "windows" in target else "Darwin" if "macos" in target else "Linux" if "linux" in target else platform.system()
 
 
 def crucio(command, *arguments):
@@ -111,7 +113,7 @@ def traps(name="traps.txt"):
 
 
 # How a program ends after a trap: with a signal on Unix, with a code on Windows.
-STOPPED = (3, 0xC0000409) if os.name == "nt" else (-6,)
+STOPPED = (3, 9, 0xC0000409) if system == "Windows" else (-6,)
 
 
 def trap(code, message, mode):
@@ -334,7 +336,7 @@ def main():
     with concurrent.futures.ThreadPoolExecutor(os.cpu_count()) as pool:
         for path in sorted((TESTS / "programs").glob("*.cru")):
             text = path.read_text()
-            if f"// not on: {platform.system()}" in text or (options and re.search(r"sources: .*\.cpp", text)):
+            if f"// not on: {system}" in text or (options and re.search(r"sources: .*\.cpp", text)):
                 continue
             for mode in MODES:
                 jobs[f"programs/{path.name} ({mode})"] = (program, path, mode)

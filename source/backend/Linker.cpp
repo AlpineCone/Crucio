@@ -1,7 +1,7 @@
 #include "backend/Linker.h"
 
 #include "c/Clang.h"
-#include "c/LinuxLibrary.h"
+#include "c/SystemLibrary.h"
 
 #include <clang/Basic/Diagnostic.h>
 #include <clang/Basic/DiagnosticIDs.h>
@@ -49,10 +49,19 @@ bool linkBare(const LinkOptions& options, llvm::raw_ostream& stream) {
     return lld::lldMain(command, stream, stream, drivers).retCode == 0;
 }
 
+bool run(const std::vector<std::string>& command, llvm::ArrayRef<lld::DriverDef> drivers, std::string& problem) {
+    std::vector<const char*> pointers;
+    for (const std::string& argument : command) {
+        pointers.push_back(argument.c_str());
+    }
+    llvm::raw_string_ostream stream(problem);
+    return lld::lldMain(pointers, stream, stream, drivers).retCode == 0;
+}
+
 /// Links a program for Linux with the C library that the compiler brings along.
 bool linkLinux(const LinkOptions& options, const llvm::Triple& triple, std::string& problem) {
-    LinuxLibrary library;
-    if (!findLinuxLibrary(triple, library, problem)) {
+    std::string folder;
+    if (!findSystemLibrary(triple, folder, problem)) {
         return false;
     }
     std::vector<std::string> command = {"ld.lld", "-static", "-pie", "--no-dynamic-linker", "-z", "text", "-z", "relro", "-z", "now",
@@ -63,7 +72,7 @@ bool linkLinux(const LinkOptions& options, const llvm::Triple& triple, std::stri
     if (!options.keepsDebugInfo) {
         command.emplace_back("-s");
     }
-    command.push_back(library.start);
+    command.push_back(folder + "/start.o");
     command.insert(command.end(), options.objects.begin(), options.objects.end());
     for (const std::string& name : options.libraries) {
         // These are parts of the library itself.
@@ -71,14 +80,47 @@ bool linkLinux(const LinkOptions& options, const llvm::Triple& triple, std::stri
             command.push_back("-l" + name);
         }
     }
-    command.push_back(library.library);
-    std::vector<const char*> pointers;
-    for (const std::string& argument : command) {
-        pointers.push_back(argument.c_str());
-    }
+    command.push_back(folder + "/libc.a");
     static constexpr lld::DriverDef drivers[] = {{lld::Gnu, &lld::elf::link}};
-    llvm::raw_string_ostream stream(problem);
-    return lld::lldMain(pointers, stream, stream, drivers).retCode == 0;
+    return run(command, drivers, problem);
+}
+
+/// The same for Windows. The C library is a part of Windows itself since version 10.
+bool linkWindows(const LinkOptions& options, const llvm::Triple& triple, std::string& problem) {
+    std::string folder;
+    if (!findSystemLibrary(triple, folder, problem)) {
+        return false;
+    }
+    std::vector<std::string> command = {"ld.lld", "-m", triple.isAArch64() ? "arm64pe" : "i386pep", "-Bstatic", "--gc-sections", "-o", options.output};
+    if (!options.keepsDebugInfo) {
+        command.emplace_back("-s");
+    }
+    if (options.isShared) {
+        const llvm::StringRef name(options.output);
+        command.insert(command.end(), {"-shared", "-e", "DllMainCRTStartup", "--out-implib",
+                                       (name.ends_with_insensitive(".dll") ? name.drop_back(4) : name).str() + ".lib"});
+    }
+    command.push_back(folder + (options.isShared ? "/startLibrary.o" : "/start.o"));
+    command.insert(command.end(), options.objects.begin(), options.objects.end());
+    std::vector<std::string> libraries = options.libraries;
+    libraries.insert(libraries.end(), {"kernel32", "user32", "advapi32", "shell32", "ntdll"});
+    for (const char* part : {"conio", "convert", "environment", "filesystem", "heap", "locale", "math", "multibyte", "private", "process",
+                             "runtime", "stdio", "string", "time", "utility"}) {
+        libraries.push_back("api-ms-win-crt-" + std::string(part) + "-l1-1-0");
+    }
+    for (const std::string& name : libraries) {
+        std::vector<std::string> paths;
+        if (!findWindowsLibrary(triple, folder, name, paths, problem)) {
+            return false;
+        }
+        if (paths.empty()) {
+            paths.push_back("-l" + name);
+        }
+        command.insert(command.end(), paths.begin(), paths.end());
+    }
+    command.push_back(folder + "/libc.a");
+    static constexpr lld::DriverDef drivers[] = {{lld::MinGW, &lld::mingw::link}};
+    return run(command, drivers, problem);
 }
 
 } // namespace
@@ -91,6 +133,16 @@ bool hasSystemLibrary(const llvm::Triple& triple) {
     // The names stay as they are here if there are no such files.
     const std::unique_ptr<clang::driver::Compilation> compilation(driver.BuildCompilation({"clang", "-pie", "program.o"}));
     int found = 0;
+    if (triple.isWindowsMSVCEnvironment()) {
+        for (const clang::driver::Command& job : compilation->getJobs()) {
+            for (llvm::StringRef argument : job.getArguments()) {
+                if (argument.consume_front("-libpath:")) {
+                    found += llvm::sys::fs::exists(argument + "/libcmt.lib") ? 1 : 0;
+                }
+            }
+        }
+        return found != 0;
+    }
     for (const clang::driver::Command& job : compilation->getJobs()) {
         for (const llvm::StringRef argument : job.getArguments()) {
             const llvm::StringRef name = llvm::sys::path::filename(argument);
@@ -101,8 +153,8 @@ bool hasSystemLibrary(const llvm::Triple& triple) {
 }
 
 bool link(const LinkOptions& options, const llvm::Triple& triple, std::string& problem) {
-    if (options.isSelfContained && triple.isOSLinux()) {
-        return linkLinux(options, triple, problem);
+    if (options.isSelfContained) {
+        return triple.isOSLinux() ? linkLinux(options, triple, problem) : linkWindows(options, triple, problem);
     }
     llvm::raw_string_ostream stream(problem);
     if (triple.getOS() == llvm::Triple::UnknownOS) {

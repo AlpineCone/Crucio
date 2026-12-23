@@ -12,12 +12,11 @@ the makefile of musl makes. The licenses are in the archive. Needs `zstd`.
 
 import hashlib
 import io
-import pathlib
 import re
-import subprocess
 import sys
 import tarfile
-import urllib.request
+
+from packing import get, write
 
 MUSL = "1.2.6"
 MUSL_HASH = "d585fd3b613c66151fc3249e8ed44f77020cb5e6c1e635a616d3f9f82460512a"
@@ -26,17 +25,7 @@ LLVM = "23.1.8"
 LLVM_URL = f"https://raw.githubusercontent.com/llvm/llvm-project/llvmorg-{LLVM}/compiler-rt/"
 PROCESSORS = ("x86_64", "aarch64")
 
-downloads = pathlib.Path(sys.argv[1])
 files = {}
-
-
-def get(url, name):
-    path = downloads / name
-    if not path.exists():
-        path.parent.mkdir(parents=True, exist_ok=True)
-        with urllib.request.urlopen(url) as answer:
-            path.write_bytes(answer.read())
-    return path.read_bytes()
 
 
 def all_types(text):
@@ -95,6 +84,8 @@ for group in ("GENERIC_SOURCES", "GENERIC_TF_SOURCES", "x86_80_BIT_SOURCES"):
     sources += re.search(rf"set\({group}\n(.*?)\)", lists, re.S)[1].split()
 skipped = ("apple_versioning.c", "os_version_check.c", "trampoline_setup.c")
 waiting = [name for name in sources if name not in skipped]
+# Those with a large stack frame call these on Windows.
+waiting += ["assembly.h", "x86_64/chkstk.S", "aarch64/chkstk.S"]
 while waiting:
     name = waiting.pop()
     if f"builtins/{name}" in files:
@@ -104,14 +95,4 @@ while waiting:
     waiting += re.findall(r'^\s*#\s*include "([^"/]+)"', content.decode(), re.M)
 files["builtins/LICENSE.TXT"] = get(LLVM_URL + "LICENSE.TXT", "builtins/LICENSE.TXT")
 
-out = io.BytesIO()
-with tarfile.open(fileobj=out, mode="w", format=tarfile.GNU_FORMAT) as archive:
-    for name in sorted(files):
-        if len(name) >= 100:
-            sys.exit(f"'{name}' is too long for the reader in the compiler")
-        member = tarfile.TarInfo(name)
-        member.size = len(files[name])
-        archive.addfile(member, io.BytesIO(files[name]))
-target = pathlib.Path(__file__).resolve().parent.parent / "runtime" / "linux.tar.zst"
-target.write_bytes(subprocess.run(["zstd", "-19", "-c"], input=out.getvalue(), stdout=subprocess.PIPE, check=True).stdout)
-print(f"{len(files)} files, {len(out.getvalue())} bytes, packed {target.stat().st_size}")
+write(files, "linux")

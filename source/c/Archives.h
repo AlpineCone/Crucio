@@ -17,14 +17,18 @@ struct PackedArchive {
     size_t size; ///< Of the archive, or a little more.
 };
 extern const PackedArchive packedClangHeaders;
-extern const PackedArchive packedLinux; ///< See tools/pack_linux.py.
+extern const PackedArchive packedLinux;   ///< See tools/pack_linux.py.
+extern const PackedArchive packedWindows; ///< See tools/pack_windows.py.
 
 /// The names and contents of the files in an archive.
 using ArchiveFiles = std::vector<std::pair<std::string, llvm::StringRef>>;
 
 /// Clang's own headers.
 const ArchiveFiles& clangHeaders();
-/// The sources and headers of the C library for Linux.
+/// The sources and headers of the C library for Linux, and the functions of the
+/// compiler library for all systems.
 const ArchiveFiles& linuxFiles();
+/// The headers, the start-up code and the names in the DLLs of Windows.
+const ArchiveFiles& windowsFiles();
 
 } // namespace crucio

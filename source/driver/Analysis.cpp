@@ -1,6 +1,7 @@
 #include "driver/Analysis.h"
 
 #include "backend/Linker.h"
+#include "c/SystemLibrary.h"
 #include "driver/Files.h"
 
 #include <llvm/ADT/StringSwitch.h>
@@ -33,12 +34,13 @@ std::string fullTriple(const std::string& name) {
 
 void chooseLibrary(Options& options) {
     llvm::Triple triple(tripleOf(options));
-    if (!triple.isOSLinux() || !options.sysroot.empty()) {
+    if (!hasOwnLibrary(triple) || !options.sysroot.empty()) {
         return;
     }
-    options.isSelfContained |= triple.isMusl() || (options.target.kind == OutputKind::Executable && !hasSystemLibrary(triple));
-    if (options.isSelfContained && !triple.isMusl()) {
-        triple.setEnvironment(llvm::Triple::Musl);
+    const bool isMade = options.target.kind == OutputKind::Executable || (triple.isOSWindows() && options.target.kind == OutputKind::SharedLibrary);
+    options.isSelfContained |= triple.isMusl() || triple.isWindowsGNUEnvironment() || (isMade && !hasSystemLibrary(triple));
+    if (options.isSelfContained) {
+        triple.setEnvironment(triple.isOSLinux() ? llvm::Triple::Musl : llvm::Triple::GNU);
         options.target.triple = triple.str();
     }
 }

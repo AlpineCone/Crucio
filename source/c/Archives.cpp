@@ -54,4 +54,10 @@ const ArchiveFiles& linuxFiles() {
     return files;
 }
 
+const ArchiveFiles& windowsFiles() {
+    static llvm::SmallVector<uint8_t, 0> archive;
+    static const ArchiveFiles files = unpack(packedWindows, archive);
+    return files;
+}
+
 } // namespace crucio
