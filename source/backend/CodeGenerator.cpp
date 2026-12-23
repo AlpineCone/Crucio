@@ -2679,7 +2679,9 @@ private:
         const auto isPlain = [](const Type* one) {
             return laneOf(one)->isNumber() || one->is(TypeKind::Character) || one->is(TypeKind::Pointer) || one->isNullable();
         };
-        if (expr->conversion == Conversion::Reinterpret && (!isPlain(from) || !isPlain(to))) {
+        // A vector of three elements takes the space of four, but LLVM sees only three.
+        const auto hasSameBits = [&] { return layout.getTypeSizeInBits(lower(from)) == layout.getTypeSizeInBits(lower(to)); };
+        if (expr->conversion == Conversion::Reinterpret && (!isPlain(from) || !isPlain(to) || !hasSameBits())) {
             return load(expr->type, bytesOf(expr));
         }
         Value* value = this->value(expr->a);

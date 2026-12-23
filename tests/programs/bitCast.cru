@@ -29,6 +29,10 @@ void main() {
     val moved = unsafe bitCast<vector<float32, 3>>(three) + place;
     console.printLine("{moved.x} {moved.y} {moved.z}"); // output: 2.0 4.0 6.0
 
+    // The fourth element is the free space behind the third one.
+    val four = unsafe bitCast<vector<uint32, 4>>(place);
+    console.printLine("{four[0]:x} {four[2]:x}"); // output: 3f800000 40400000
+
     val text = "hello";
     [2]usize parts = unsafe bitCast<[2]usize>(text);
     console.printLine("{parts[1]} {unsafe bitCast<string>(parts)}"); // output: 5 hello
