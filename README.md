@@ -17,6 +17,7 @@ The compiler builds and runs programs. What works so far:
 - Inline functions, which can use the variables around them without allocating
 - Text with values, such as `"{name} is {age}"`, written exactly and without allocating, and the first modules of the standard library: `std.console`, `std.textBuffers` and `std.operatingSystem`
 - `test` blocks and `crucio test`
+- `crucio language-server` for editors: errors while writing, suggestions, documentation, definitions, uses and renaming, also across C headers
 - `crucio format` for the usual style, and `crucio doc` for web pages from the comments, with samples that `crucio test` runs
 - Projects with several outputs and targets, and packages from folders and Git repositories. `crucio create hello` makes a project
 - Threads, locks and atomics in `std.threads` and `std.atomics`
@@ -56,6 +57,16 @@ Without the package the result can only check syntax. Linking uses the C library
 
 On Windows, give the first command the folder with forward slashes, build with `cmake --build build --config Release`, and find the compiler at `build/Release/crucio.exe`.
 
+## Editors
+
+Any editor with support for the Language Server Protocol can use Crucio. It has to run `crucio language-server` for files that end with `.cru`. In Neovim, for example:
+
+```lua
+vim.filetype.add({ extension = { cru = "crucio" } })
+vim.lsp.config.crucio = { cmd = { "crucio", "language-server" }, filetypes = { "crucio" }, root_markers = { "project.cru" } }
+vim.lsp.enable("crucio")
+```
+
 ## Testing
 
 ```
@@ -64,6 +75,7 @@ python tests/run.py build/crucio             # programs, traps and error message
 python tests/projects.py build/crucio        # projects and packages from Git
 python tests/formats.py build/crucio         # crucio format
 python tests/documentation.py build/crucio   # crucio doc
+python tests/languageServer.py build/crucio  # crucio language-server, also with broken code
 python tests/arithmetic.py build/crucio      # integer arithmetic against exact results
 python tests/formatting.py build/crucio      # numbers as text against exact results
 python tests/containers.py build/crucio     # lists, maps and sets against those of Python

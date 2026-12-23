@@ -48,6 +48,8 @@ public:
 
     void read(ModuleSet& set);
     std::optional<CSymbol> find(const Module& header, std::string_view name);
+    std::optional<Description> describe(const Module& header, std::string_view name);
+    std::vector<std::string> list(const Module& header);
     std::unique_ptr<llvm::Module> makeBridges(llvm::LLVMContext& context, bool isOptimized, const std::string& more,
                                               bool usesHeaders, std::string& problem);
 
@@ -901,6 +903,9 @@ void Headers::Reader::read(ModuleSet& set) {
         std::vector<std::string> command = clangCommand(options);
         command.insert(command.end(), {"-fsyntax-only", "-w", "-ferror-limit=0", "-fno-spell-checking",
                                        std::string(virtualFolder) + "/imports.c"});
+        if (options.keepsComments) {
+            command.insert(command.end() - 1, {"-fparse-all-comments", "-fretain-comments-from-system-headers"});
+        }
         std::shared_ptr<clang::CompilerInvocation> invocation = createInvocation(command, system, *consumer);
         if (invocation == nullptr) {
             return false;
@@ -962,6 +967,70 @@ std::optional<CSymbol> Headers::Reader::find(const Module& header, std::string_v
     return find(header, name, 0);
 }
 
+std::optional<Headers::Description> Headers::Reader::describe(const Module& header, std::string_view name) {
+    if (!isRead) {
+        return std::nullopt;
+    }
+    const clang::SourceManager& manager = ast().getSourceManager();
+    const auto at = [&](clang::SourceLocation place) {
+        const clang::PresumedLoc known = manager.getPresumedLoc(manager.getExpansionLoc(place));
+        Description result;
+        if (known.isValid()) {
+            result.path = known.getFilename();
+            result.place = {known.getLine(), known.getColumn()};
+        }
+        return result;
+    };
+    const auto found = names.find(name);
+    const Names all = found != names.end() ? found->second : Names{};
+    const clang::NamedDecl* declaration = isReachable(header, all.ordinary) ? all.ordinary : isReachable(header, all.tag) ? all.tag : nullptr;
+    if (declaration == nullptr) {
+        clang::Preprocessor& preprocessor = compiler->getPreprocessor();
+        const clang::MacroInfo* macro = preprocessor.getMacroInfo(preprocessor.getIdentifierInfo(llvm::StringRef(name)));
+        if (macro == nullptr) {
+            return std::nullopt;
+        }
+        Description result = at(macro->getDefinitionLoc());
+        result.declaration = std::format("#define {}", name);
+        for (const clang::Token& token : macro->tokens()) {
+            result.declaration += (token.hasLeadingSpace() || &token == macro->tokens().data() ? " " : "") + preprocessor.getSpelling(token);
+        }
+        return result;
+    }
+    Description result = at(declaration->getLocation());
+    clang::PrintingPolicy policy(ast().getLangOpts());
+    policy.TerseOutput = true;
+    llvm::raw_string_ostream stream(result.declaration);
+    declaration->print(stream, policy);
+    if (const clang::RawComment* comment = ast().getRawCommentForAnyRedecl(declaration)) {
+        result.comment = comment->getFormattedText(manager, ast().getDiagnostics());
+    }
+    return result;
+}
+
+std::vector<std::string> Headers::Reader::list(const Module& header) {
+    std::vector<std::string> result;
+    if (!isRead) {
+        return result;
+    }
+    for (const auto& [name, all] : names) {
+        if (isReachable(header, all.ordinary) || isReachable(header, all.tag)) {
+            result.emplace_back(name);
+        }
+    }
+    const clang::Preprocessor& preprocessor = compiler->getPreprocessor();
+    for (const auto& [name, state] : preprocessor.macros()) {
+        const clang::MacroInfo* macro = preprocessor.getMacroInfo(name);
+        if (macro != nullptr && Probe::isExpression(*macro) && isReachable(header, macro->getDefinitionLoc())) {
+            result.emplace_back(view(name->getName()));
+        }
+    }
+    std::ranges::sort(result);
+    const auto rest = std::ranges::unique(result);
+    result.erase(rest.begin(), rest.end());
+    return result;
+}
+
 std::unique_ptr<llvm::Module> Headers::Reader::makeBridges(llvm::LLVMContext& context, bool isOptimized,
                                                            const std::string& more, bool usesHeaders,
                                                            std::string& problem) {
@@ -1002,6 +1071,10 @@ Headers::~Headers() = default;
 void Headers::read(ModuleSet& set) { reader->read(set); }
 
 std::optional<CSymbol> Headers::find(const Module& header, std::string_view name) { return reader->find(header, name); }
+
+std::optional<Headers::Description> Headers::describe(const Module& header, std::string_view name) { return reader->describe(header, name); }
+
+std::vector<std::string> Headers::list(const Module& header) { return reader->list(header); }
 
 std::unique_ptr<llvm::Module> Headers::makeBridges(llvm::LLVMContext& context, bool isOptimized,
                                                    const std::string& text, bool usesHeaders, std::string& problem) {

@@ -6,6 +6,7 @@
 #ifdef CRUCIO_HAS_BACKEND
 #include "driver/Build.h"
 #include "driver/Documentation.h"
+#include "server/LanguageServer.h"
 #endif
 
 #include <iostream>
@@ -41,6 +42,9 @@ constexpr std::string_view usage =
 #endif
     "  format [files]   put files and those in folders into the usual style; without any, those here.\n"
     "                   With --check, only list them. With -, read one and print the result\n"
+#ifdef CRUCIO_HAS_BACKEND
+    "  language-server  help an editor to understand Crucio, with the Language Server Protocol\n"
+#endif
     "  tree <files>     print the syntax tree, for debugging the compiler\n"
     "  help             show this text\n"
     "\n"
@@ -83,6 +87,9 @@ int run(const std::vector<std::string>& arguments) {
 #ifdef CRUCIO_HAS_BACKEND
     if (command == "doc") {
         return writeDocumentation({arguments.begin() + 1, arguments.end()});
+    }
+    if (command == "language-server") { // Editors may add options such as `--stdio`.
+        return serveEditor();
     }
     if (command == "create") {
         return createProject({arguments.begin() + 1, arguments.end()});

@@ -50,21 +50,14 @@ COptions cOptions(const Options& options) {
             .sysroot = options.sysroot,
             .includePaths = options.includePaths,
             .defines = options.defines,
-            .isSelfContained = options.isSelfContained};
+            .isSelfContained = options.isSelfContained,
+            .keepsComments = options.isForEditor};
 }
 
-bool analyze(const Options& options, Analysis& analysis) {
-    const FileReader read = [&](const std::string& path, std::string& text) {
-        if (options.testsLibrary && path == options.source) {
-            text = importWholeLibrary();
-            return true;
-        }
-        return readSource(path, text);
-    };
+bool readProgram(const Options& options, const FileReader& read, Analysis& analysis) {
     if (!loadModules(options.source, read, analysis.set, options.package, options.samples)) {
-        return fail("cannot read '" + options.source + "'");
+        return false;
     }
-    analysis.set.modules.front().isSample |= options.testsLibrary; // It uses nothing of what it imports.
     const llvm::Triple triple(tripleOf(options));
     analysis.program.hasFloat128 = triple.isOSLinux();
     analysis.program.target = {.operatingSystem = triple.isOSDarwin() ? "MacOs" : triple.isOSWindows() ? "Windows"
@@ -75,6 +68,21 @@ bool analyze(const Options& options, Analysis& analysis) {
                                        : options.target.mode == BuildMode::ReleaseSafe ? "ReleaseSafe"
                                                                                        : "ReleaseFast"};
     analysis.headers = std::make_unique<Headers>(cOptions(options), analysis.program);
+    return true;
+}
+
+bool analyze(const Options& options, Analysis& analysis) {
+    const FileReader read = [&](const std::string& path, std::string& text) {
+        if (options.testsLibrary && path == options.source) {
+            text = importWholeLibrary();
+            return true;
+        }
+        return readSource(path, text);
+    };
+    if (!readProgram(options, read, analysis)) {
+        return fail("cannot read '" + options.source + "'");
+    }
+    analysis.set.modules.front().isSample |= options.testsLibrary; // It uses nothing of what it imports.
     // Broken syntax would only lead to more errors about the same places.
     if (!analysis.set.hasSyntaxErrors()) {
         analysis.headers->read(analysis.set);

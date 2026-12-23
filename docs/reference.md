@@ -1207,6 +1207,19 @@ pub struct Plant {
 - Opening braces are at the end of a line, or all on their own lines. A file keeps what it uses more often.
 - Comments at the ends of lines that follow each other stay lined up.
 
+### 17.7 Editors
+
+`crucio language-server` helps an editor to understand Crucio, over its standard input and output and with the [Language Server Protocol](https://microsoft.github.io/language-server-protocol/). An editor needs to know only this command, and that the files end with `.cru`.
+
+- Errors and warnings appear while writing, in all files of a project, also in those that are not open.
+- Hovering over a name shows its declaration and its documentation, also for names from the standard library and from C headers, and the type of a variable. Types that the compiler worked out are shown next to the names of variables.
+- Editors can go to the declaration of a name, its type and what implements it, find all its uses, and change it everywhere. A change that would lead to a new error is refused.
+- Suggestions fit the place: the members of a value, the variants of an enum, the names in a module or a C header, or the fields of a struct that is being written. Choosing a module adds its import.
+- There are fixes for some errors, such as an import that is missing or a forgotten `try`.
+- It also gives colors, outlines, folding, signatures of functions, and the style of `crucio format`.
+
+Code that the compiler leaves out, such as the other branch of a `comptime if`, is not looked at. So names in it are not found or changed.
+
 ## 18. Hardware access
 
 ### 18.1 Volatile access

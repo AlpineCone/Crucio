@@ -34,6 +34,7 @@ struct Options {
     TargetOptions target;
     SampleSource samples = SampleSource::None; ///< Which code in documentation is a part of the tests.
     std::set<std::string> testedModules; ///< Modules whose tests ran already, as a part of another output.
+    bool isForEditor = false; ///< Whether comments in C headers matter.
     bool testsLibrary = false; ///< Runs the code in the documentation of the standard library.
     bool hasTests = true; ///< Set by a build with tests.
     bool writesLlvm = false; ///< Instead of code for the machine.
@@ -62,6 +63,10 @@ struct Analysis {
     Program program{64};
     std::unique_ptr<Headers> headers;
 };
+
+/// Reads the files of a program, and prepares for checking them. Returns false if
+/// the first one cannot be read.
+bool readProgram(const Options& options, const FileReader& read, Analysis& analysis);
 
 /// Reads and checks a program, and prints its errors.
 bool analyze(const Options& options, Analysis& analysis);

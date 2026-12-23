@@ -1503,6 +1503,7 @@ private:
             operand.kind = AsmOperand::Kind::Clobber;
         } else {
             errorExpected("'in', 'out', 'inout' or 'clobber'");
+            operand.value = errorNode();
             return operand;
         }
         advance();

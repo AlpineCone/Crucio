@@ -16,6 +16,7 @@ option(CRUCIO_SANITIZE "Build with the address and undefined-behavior sanitizers
 
 add_library(crucioCompiler STATIC
   source/syntax/Comments.cpp
+  source/syntax/Declarations.cpp
   source/syntax/Dump.cpp
   source/syntax/Lexer.cpp
   source/syntax/Parser.cpp
@@ -32,7 +33,8 @@ else()
   target_compile_options(crucioCompiler PUBLIC -Wall -Wextra -Wpedantic -Werror)
 endif()
 if(CRUCIO_SANITIZE)
-  target_compile_options(crucioCompiler PUBLIC -fsanitize=address,undefined -fno-sanitize-recover=all -g)
+  # LLVM has no information about types, which `vptr` needs.
+  target_compile_options(crucioCompiler PUBLIC -fsanitize=address,undefined -fno-sanitize=vptr -fno-sanitize-recover=all -g)
   target_link_options(crucioCompiler PUBLIC -fsanitize=address,undefined)
 endif()
 
@@ -86,12 +88,17 @@ if(LLVMClangStatic_FOUND)
     source/driver/Packages.cpp
     source/driver/Project.cpp
     source/semantic/Checker.cpp
+    source/semantic/Index.cpp
     source/semantic/Module.cpp
     source/semantic/Moves.cpp
     source/semantic/NameStyle.cpp
     source/semantic/Registers.cpp
     source/semantic/Scopes.cpp
-    source/semantic/Types.cpp)
+    source/semantic/Types.cpp
+    source/server/Answers.cpp
+    source/server/LanguageServer.cpp
+    source/server/Suggestions.cpp
+    source/server/Workspace.cpp)
   foreach(library IN ITEMS crucioClang crucioBackend)
     target_link_libraries(${library} PUBLIC crucioCompiler LLVMClangStatic::LLVMClangStatic)
     # As LLVM itself is built.

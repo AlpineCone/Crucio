@@ -4,6 +4,7 @@
 #include "driver/Files.h"
 #include "driver/Project.h"
 #include "syntax/Comments.h"
+#include "syntax/Declarations.h"
 #include "syntax/Format.h"
 #include "text/Markdown.h"
 
@@ -120,42 +121,6 @@ struct Page {
     std::map<std::string, std::string, std::less<>> importedNames; ///< The modules behind the names of imports.
 };
 
-const Modifiers* modifiersOf(const Node* node) {
-    switch (node->kind) {
-    case NodeKind::FunctionDecl: return &as<FunctionDecl>(node)->modifiers;
-    case NodeKind::StructDecl: return &as<StructDecl>(node)->modifiers;
-    case NodeKind::EnumDecl: return &as<EnumDecl>(node)->modifiers;
-    case NodeKind::InterfaceDecl: return &as<InterfaceDecl>(node)->modifiers;
-    case NodeKind::AliasDecl: return &as<AliasDecl>(node)->modifiers;
-    case NodeKind::GlobalDecl: return &as<GlobalDecl>(node)->modifiers;
-    case NodeKind::FieldDecl: return &as<FieldDecl>(node)->modifiers;
-    default: return nullptr;
-    }
-}
-
-std::string_view nameOf(const Node* node) {
-    switch (node->kind) {
-    case NodeKind::FunctionDecl: return as<FunctionDecl>(node)->name.text;
-    case NodeKind::StructDecl: return as<StructDecl>(node)->name.text;
-    case NodeKind::EnumDecl: return as<EnumDecl>(node)->name.text;
-    case NodeKind::InterfaceDecl: return as<InterfaceDecl>(node)->name.text;
-    case NodeKind::AliasDecl: return as<AliasDecl>(node)->name.text;
-    case NodeKind::GlobalDecl: return as<GlobalDecl>(node)->name.text;
-    case NodeKind::FieldDecl: return as<FieldDecl>(node)->name.text;
-    case NodeKind::VariantDecl: return as<VariantDecl>(node)->name.text;
-    default: return {};
-    }
-}
-
-List<Node*> membersOf(const Node* node) {
-    switch (node->kind) {
-    case NodeKind::StructDecl: return as<StructDecl>(node)->members;
-    case NodeKind::EnumDecl: return as<EnumDecl>(node)->members;
-    case NodeKind::InterfaceDecl: return as<InterfaceDecl>(node)->members;
-    default: return {};
-    }
-}
-
 /// Whether other modules can use something. The members of enums and interfaces
 /// are as public as these are.
 bool isPublic(const Node* node, const Node* owner = nullptr) {
@@ -206,11 +171,11 @@ public:
             }
         }
         for (const Node* item : publicItems(page.tree)) {
-            const std::string name(nameOf(item));
+            const std::string name(nameOf(item).text);
             page.urls[name] = page.url + "#" + name;
             for (const Node* member : membersOf(item)) {
                 if (isPublic(member, item)) {
-                    const std::string whole = name + "." + std::string(nameOf(member));
+                    const std::string whole = name + "." + std::string(nameOf(member).text);
                     page.urls[whole] = page.url + "#" + whole;
                 }
             }
@@ -444,21 +409,10 @@ private:
 
     /// What a declaration looks like, without the body of a function or the members of a type.
     std::string signature(const Page& page, const Node* node, std::string_view name) const {
-        uint32_t end = node->endToken;
         const auto& tokens = page.tree.source.tokens;
         const List<Node*> members = membersOf(node);
         const bool isType = node->kind == NodeKind::StructDecl || node->kind == NodeKind::EnumDecl || node->kind == NodeKind::InterfaceDecl;
-        if (const auto* function = as<FunctionDecl>(node); function != nullptr && function->body != nullptr) {
-            end = function->body->firstToken;
-        } else if (isType) {
-            end = members.empty() ? node->endToken - 1 : members.front()->firstToken;
-            while (tokens[end].kind != TokenKind::LeftBrace) {
-                --end;
-            }
-        } else if (tokens[end - 1].kind == TokenKind::Semicolon) {
-            --end;
-        }
-        std::string out = "<pre><code>" + code(page, page.tree, node->firstToken, end, name, false);
+        std::string out = "<pre><code>" + code(page, page.tree, node->firstToken, endOfHead(page.tree, node), name, false);
         if (isType) {
             std::string inside;
             bool hasMore = false;
@@ -500,7 +454,7 @@ private:
             if (!isPublic(member, node)) {
                 continue;
             }
-            const std::string part(nameOf(member));
+            const std::string part(nameOf(member).text);
             if (member->kind == NodeKind::FunctionDecl) {
                 methods += describe(page, member, part, name, entries);
                 continue;
@@ -524,7 +478,7 @@ private:
                 if (std::ranges::find(kinds, item->kind) == kinds.end()) {
                     continue;
                 }
-                inside += describe(page, item, std::string(nameOf(item)), "", entries);
+                inside += describe(page, item, std::string(nameOf(item).text), "", entries);
             }
             if (!inside.empty()) {
                 out += "<h2>" + std::string(heading) + "</h2>\n" + inside;
@@ -535,7 +489,7 @@ private:
             for (const size_t part : {0, 1, 2}) { // Types come first, then functions and values.
                 for (const Node* item : items) {
                     if (part == (item->kind == NodeKind::FunctionDecl ? 1U : item->kind == NodeKind::GlobalDecl ? 2U : 0U)) {
-                        const std::string name = escapeHtml(nameOf(item));
+                        const std::string name = escapeHtml(nameOf(item).text);
                         rows += "<tr><td><a href=\"#" + name + "\"><code>" + name + "</code></a></td><td>" +
                                 inlineHtml(page, "", firstSentence(documentationBefore(page.tree, item->firstToken).text)) + "</td></tr>\n";
                     }

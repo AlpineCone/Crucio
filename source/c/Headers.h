@@ -40,6 +40,18 @@ public:
     /// stands for in the program. Nothing if there is no such name.
     std::optional<CSymbol> find(const Module& header, std::string_view name);
 
+    /// What an editor shows for a name in a header.
+    struct Description {
+        std::string declaration; ///< In C, without a body.
+        std::string comment;     ///< Without its slashes and stars.
+        std::string path;        ///< Of the file that it is in.
+        LineColumn place;
+    };
+    std::optional<Description> describe(const Module& header, std::string_view name);
+
+    /// All names that a header or one that it includes declares.
+    std::vector<std::string> list(const Module& header);
+
     /// C functions which this compiler cannot call directly are called through
     /// functions that Clang makes, together with those in `text`. Returns null if
     /// there are none, or if that fails, and then sets `problem`.

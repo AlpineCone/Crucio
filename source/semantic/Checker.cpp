@@ -51,8 +51,8 @@ const llvm::fltSemantics& semanticsOf(const Type* type) {
 
 class Checker {
 public:
-    Checker(ModuleSet& set, Headers& headers, Program& program)
-        : set(set), headers(headers), program(program), types(program.types) {}
+    Checker(ModuleSet& set, Headers& headers, Program& program, Index* index)
+        : set(set), headers(headers), program(program), types(program.types), noted(index) {}
 
     void run() {
         program.file = set.modules[0].file.get();
@@ -156,6 +156,7 @@ private:
     Headers& headers;
     Program& program;
     TypeTable& types;
+    Index* const noted; ///< Null unless an editor asks.
 
     /// What a name in the module stands for.
     /// A type or alias with parameters. Each set of arguments makes a new type.
@@ -417,10 +418,231 @@ private:
         return stmt;
     }
 
+    // ------------------------------------------------------------ names for editors
+
+    /// Where a name is declared in the file of a module. The name must be a part of its text.
+    static SourceRange placeOf(std::string_view name, const Module* where) {
+        if (where == nullptr || where->file == nullptr || name.empty()) {
+            return {};
+        }
+        const std::string_view text = where->file->text();
+        const std::less<> isBefore;
+        if (isBefore(name.data(), text.data()) || !isBefore(name.data(), text.data() + text.size())) {
+            return {};
+        }
+        const auto begin = static_cast<uint32_t>(name.data() - text.data());
+        return {begin, begin + static_cast<uint32_t>(name.size())};
+    }
+
+    /// Notes what a name in the current module means.
+    void noteUse(SourceRange range, Definition definition) {
+        if (range.begin == range.end || (definition.range.begin == definition.range.end && definition.module != nullptr && !definition.module->isHeader)) {
+            return;
+        }
+        noted->use(module, range, noted->define(std::move(definition)));
+    }
+
+    void noteLocal(SourceRange range, const Local& local) {
+        if (noted != nullptr) {
+            const bool isParameter = body.function != nullptr && std::ranges::contains(body.function->parameters, &local);
+            noteUse(range, {.kind = isParameter ? NameKind::Parameter : NameKind::Local, .name = std::string(local.name),
+                            .module = module, .range = local.range, .type = local.type, .isMutable = local.isMutable});
+        }
+    }
+
+    Definition definitionOf(std::string_view name, const Symbol& symbol, Module* where) {
+        Definition made{.kind = NameKind::Type, .name = std::string(name), .module = where, .range = symbol.range, .type = symbol.type};
+        if (symbol.function != nullptr) {
+            made.kind = NameKind::Function;
+            made.function = symbol.function;
+            made.type = symbol.function->type;
+        } else if (symbol.global != nullptr || symbol.value != nullptr) {
+            made.kind = NameKind::Global;
+            made.type = symbol.global != nullptr ? symbol.global->type : symbol.value->type;
+            made.isMutable = symbol.global != nullptr && symbol.global->isMutable;
+        } else if (symbol.import != nullptr) {
+            made.kind = NameKind::Module;
+            const auto target = where->imports.find(symbol.import);
+            made.target = target != where->imports.end() ? target->second : nullptr;
+        }
+        return made;
+    }
+    void noteSymbol(const Name& name, const Symbol& symbol, Module* where) {
+        if (noted != nullptr) {
+            noteUse(rangeOf(name), definitionOf(name.text, symbol, where));
+        }
+    }
+
+    void noteArgument(const Name& name, const GenericArgument& argument) {
+        if (noted != nullptr) {
+            noteUse(rangeOf(name), {.kind = argument.value != nullptr ? NameKind::ValueParameter : NameKind::TypeParameter, .name = std::string(name.text),
+                                    .module = module, .range = placeOf(argument.name, module),
+                                    .type = argument.value != nullptr ? argument.value->type : argument.type});
+        }
+    }
+
+    static Definition definitionOf(const Function& method) {
+        return {.kind = NameKind::Method, .name = std::string(method.name), .module = method.module,
+                .range = placeOf(method.name, method.module), .type = method.type, .function = &method};
+    }
+    void noteMethod(const Name& name, const Function& method) {
+        if (noted != nullptr) {
+            noteUse(rangeOf(name), definitionOf(method));
+        }
+    }
+
+    static Definition definitionOf(const Field& field, const TypeInfo& info) {
+        return {.kind = NameKind::Field, .name = std::string(field.name), .module = info.module,
+                .range = placeOf(field.name, info.module), .type = field.type};
+    }
+    void noteField(const Name& name, const Field& field, const TypeInfo& info) {
+        if (noted != nullptr) {
+            noteUse(rangeOf(name), definitionOf(field, info));
+        }
+    }
+
+    static Definition definitionOf(const Variant& variant) {
+        const Module* const where = variant.origin->enumeration->module;
+        return {.kind = NameKind::Variant, .name = std::string(variant.name), .module = where,
+                .range = placeOf(variant.name, where), .type = variant.origin};
+    }
+    void noteVariant(const Name& name, const Variant& variant) {
+        if (noted != nullptr) {
+            noteUse(rangeOf(name), definitionOf(variant));
+        }
+    }
+
+    void noteBuiltin(const Name& name, NameKind kind, const Type* type) {
+        if (noted != nullptr) {
+            noteUse(rangeOf(name), {.kind = kind, .name = std::string(name.text), .type = type});
+        }
+    }
+
+    /// Whether this name is the one that the editor wants suggestions for, and
+    /// has not got any.
+    bool isSuggested(const Name& name) const {
+        return noted != nullptr && noted->suggestions.module == module && name && noted->suggestions.place == Suggestions::Place::Nowhere &&
+               rangeOf(name).begin == noted->suggestions.offset;
+    }
+
+    /// Everything that has a name here.
+    void suggestNames(Suggestions::Place place, const Type* wanted) {
+        Suggestions& suggestions = noted->suggestions;
+        suggestions.place = place;
+        suggestions.wanted = wanted;
+        std::set<std::string_view> seen;
+        for (size_t i = body.locals.size(); i-- > 0;) {
+            const Local& local = *body.locals[i];
+            if (local.range.begin != local.range.end && seen.insert(local.name).second) {
+                suggestions.items.push_back({.kind = NameKind::Local, .name = std::string(local.name), .module = module,
+                                             .range = local.range, .type = local.type, .isMutable = local.isMutable});
+            }
+        }
+        const auto addArguments = [&](const GenericArguments& arguments) {
+            for (const GenericArgument& argument : arguments) {
+                suggestions.items.push_back({.kind = argument.value != nullptr ? NameKind::ValueParameter : NameKind::TypeParameter,
+                                             .name = std::string(argument.name), .module = module, .range = placeOf(argument.name, module),
+                                             .type = argument.value != nullptr ? argument.value->type : argument.type});
+            }
+        };
+        if (currentArguments != nullptr) {
+            addArguments(*currentArguments);
+        }
+        if (currentType != nullptr) {
+            addArguments(currentType->arguments);
+            suggestions.items.push_back({.kind = NameKind::TypeParameter, .name = "Self", .type = currentType->type});
+        }
+        suggestSymbols(*module, false);
+        suggestSymbols(set.core, true);
+        if (module->projects != nullptr) {
+            suggestSymbols(*module->projects, true);
+        }
+    }
+
+    void suggestSymbols(Module& where, bool onlyPublic) {
+        for (const auto& [name, symbol] : symbolsOf[&where]) {
+            if (symbol.isPublic || !onlyPublic) {
+                noted->suggestions.items.push_back(definitionOf(name, symbol, &where));
+            }
+        }
+    }
+
+    void suggestMethods(const TypeInfo& info, bool wantsSelf) {
+        for (const auto& [name, method] : info.methods) {
+            if (hasSelf(*method) == wantsSelf && (method->isPublic || info.module == module || method->isRequirement)) {
+                noted->suggestions.items.push_back(definitionOf(*method));
+            }
+        }
+    }
+    void suggestVariants(const Type* type) {
+        noted->suggestions.place = Suggestions::Place::Member;
+        if (type != nullptr && type->is(TypeKind::Enum)) {
+            resolveEnum(*type->enumeration);
+            for (const Variant& variant : type->enumeration->variants) {
+                noted->suggestions.items.push_back(definitionOf(variant));
+            }
+        }
+    }
+    void suggestFields(const StructInfo& info, Suggestions::Place place) {
+        noted->suggestions.place = place;
+        for (const Field& field : info.fields) {
+            if (field.isPublic || info.module == module || info.isForeign) {
+                noted->suggestions.items.push_back(definitionOf(field, info));
+            }
+        }
+    }
+
+    /// Suggests what may come after the dot.
+    void suggestMembers(const MemberExpr& node) {
+        Suggestions& suggestions = noted->suggestions;
+        if (const ModulePath path = asModule(node.base); path.isModule) {
+            suggestions.place = Suggestions::Place::Member;
+            if (path.module != nullptr && path.module->isHeader) {
+                suggestions.header = path.module;
+            } else if (path.module != nullptr) {
+                suggestSymbols(*path.module, true);
+            }
+            return;
+        }
+        if (const Type* named = asTypeName(node.base)) {
+            suggestions.place = Suggestions::Place::Member;
+            if (const TypeInfo* info = infoOf(named)) {
+                suggestMethods(*info, false);
+            }
+            suggestVariants(named);
+            return;
+        }
+        const Type* type = settle(checkValue(node.base, nullptr))->type;
+        if (type->is(TypeKind::Pointer)) {
+            type = type->element;
+        }
+        suggestions.place = Suggestions::Place::Member;
+        if (type->is(TypeKind::Struct)) {
+            resolveStruct(*type->structure);
+            suggestFields(*type->structure, Suggestions::Place::Member);
+        }
+        if (const TypeInfo* info = infoOf(type)) {
+            suggestMethods(*info, true);
+        }
+        const auto add = [&](std::string_view name, const Type* itsType) {
+            suggestions.items.push_back({.kind = NameKind::Builtin, .name = std::string(name), .type = itsType});
+        };
+        if (type->isRow() || type->is(TypeKind::Slice)) {
+            add("length", types.usize);
+        }
+        if (type->is(TypeKind::Slice)) {
+            add("pointer", types.pointer(type->element, type->isMutable));
+        }
+        for (uint64_t i = 0; type->is(TypeKind::Vector) && i < std::min<uint64_t>(type->length, 4); ++i) {
+            add(std::string_view("xyzw").substr(i, 1), type->element);
+        }
+    }
+
     // ------------------------------------------------------------ declarations
 
     void declare(const Name& name, Symbol symbol) {
         symbol.range = rangeOf(name);
+        noteSymbol(name, symbol, module);
         if (types.find(name.text) != nullptr || name.text == "Self" || name.text == "vector" || name.text == "Type") {
             error(symbol.range, "'{}' is the name of a built-in type", name.text);
             return;
@@ -998,6 +1220,7 @@ private:
                 argument.value->index = ++unknownValues;
             }
             arguments.push_back(argument);
+            noteArgument(parameter.name, argument);
         }
         return arguments;
     }
@@ -1085,6 +1308,7 @@ private:
             const auto found = symbols().find(wanted);
             const Symbol* symbol = found != symbols().end() ? &found->second : coreSymbol(wanted);
             if (symbol != nullptr && findLocal(wanted) == nullptr) {
+                noteSymbol(name->name, *symbol, found != symbols().end() ? module : coreModuleOf(wanted));
                 function = symbol->function;
             }
         } else if (const auto* member = as<MemberExpr>(callee)) {
@@ -1094,6 +1318,9 @@ private:
                 if (const TypeInfo* info = infoOf(type)) {
                     const auto found = info->methods.find(member->name.text);
                     function = found != info->methods.end() ? found->second : nullptr;
+                    if (function != nullptr) {
+                        noteMethod(member->name, *function);
+                    }
                 }
             }
         }
@@ -1518,6 +1745,7 @@ private:
             function->isPublic = true;
             function->isAbstract = true;
             function->arguments = interface.arguments;
+            noteMethod(declaration->name, *function);
             result.push_back(function);
         }
         return result;
@@ -1590,6 +1818,9 @@ private:
                 }
                 Function& method = *found->second;
                 resolveSignature(method);
+                if (noted != nullptr) {
+                    noted->related.emplace_back(noted->define(definitionOf(method)), noted->define(definitionOf(*wanted)));
+                }
                 const SourceRange place = rangeOf(method.declaration->name);
                 if (method.isTemplate) {
                     error(place, "'{}' of '{}' is not generic", method.name, interface->name);
@@ -1970,6 +2201,7 @@ private:
             error(rangeOf(name), "the module '{}' has no '{}'", other.name, name.text);
             return nullptr;
         }
+        noteSymbol(name, found->second, &other);
         if (!found->second.isPublic) {
             errorWithHint(rangeOf(name), std::format("'{}' is private to the module '{}'", name.text, other.name),
                           "write 'pub' before its declaration");
@@ -1989,6 +2221,7 @@ private:
             if (found == symbols().end() || found->second.import == nullptr) {
                 return {};
             }
+            noteSymbol(name->name, found->second, module);
             return {true, follow(found->second)};
         }
         const auto* member = as<MemberExpr>(node);
@@ -2004,6 +2237,7 @@ private:
         if (found == symbolsOf[base.module].end() || found->second.import == nullptr || !found->second.isPublic) {
             return {};
         }
+        noteSymbol(member->name, found->second, base.module);
         const Visit visit(*this, base.module, nullptr);
         return {true, follow(found->second)};
     }
@@ -2054,11 +2288,15 @@ private:
         Module* where = module;
         for (size_t i = 0; i + 1 < named.path.size(); ++i) {
             const Name& name = named.path[i];
+            if (i == 0 && isSuggested(name)) {
+                suggestNames(Suggestions::Place::Type, nullptr);
+            }
             Symbol* symbol = nullptr;
             if (i > 0) {
                 symbol = findIn(*where, name);
             } else if (const auto found = symbols().find(name.text); found != symbols().end()) {
                 symbol = &found->second;
+                noteSymbol(name, *symbol, module);
             } else {
                 error(rangeOf(name), "there is no module '{}' here", name.text);
             }
@@ -2069,10 +2307,20 @@ private:
                 error(rangeOf(name), "'{}' is not a module", name.text);
                 return types.error;
             }
-            const Visit visit(*this, where, nullptr);
-            where = follow(*symbol);
+            {
+                const Visit visit(*this, where, nullptr);
+                where = follow(*symbol);
+            }
             if (where == nullptr) {
                 return types.error;
+            }
+            if (isSuggested(named.path[i + 1])) {
+                noted->suggestions.place = Suggestions::Place::Type;
+                if (where->isHeader) {
+                    noted->suggestions.header = where;
+                } else {
+                    suggestSymbols(*where, true);
+                }
             }
         }
         const Name& name = named.path.back();
@@ -2123,6 +2371,9 @@ private:
         if (!name) {
             return types.error;
         }
+        if (named.path.size() == 1 && isSuggested(name)) {
+            suggestNames(Suggestions::Place::Type, nullptr);
+        }
         if (const Local* field = named.path.size() == 2 ? findFieldInfo(name.text) : nullptr) {
             if (named.path[1].text != "Type") {
                 error(rangeOf(named.path[1]), "a field has no type '{}', only 'Type'", named.path[1].text);
@@ -2152,9 +2403,11 @@ private:
                 error(rangeOf(&named), "'Self' has a meaning only inside a type");
                 return types.error;
             }
+            noteBuiltin(name, NameKind::Type, currentType->type);
             return hasArguments ? takesNone() : currentType->type;
         }
         if (const GenericArgument* argument = findArgument(name.text)) {
+            noteArgument(name, *argument);
             if (argument->type == nullptr) {
                 error(rangeOf(&named), "'{}' is a value, and a type is needed here", name.text);
                 return types.error;
@@ -2169,11 +2422,13 @@ private:
                 error(rangeOf(&named), "'float128' is not supported on this system yet");
                 return types.error;
             }
+            noteBuiltin(name, NameKind::Type, builtin);
             return builtin;
         }
         auto found = symbols().find(name.text);
         if (found == symbols().end()) {
             if (Symbol* common = coreSymbol(name.text)) {
+                noteSymbol(name, *common, coreModuleOf(name.text));
                 return typeOf(*common, name, &set.core, named.arguments);
             }
             std::string hint = suggestType(name.text);
@@ -2182,6 +2437,7 @@ private:
         }
         Symbol& symbol = found->second;
         resolveAlias(name.text, symbol);
+        noteSymbol(name, symbol, module);
         if (symbol.generic != nullptr) {
             return instantiate(*symbol.generic, named.arguments, rangeOf(&named));
         }
@@ -2246,6 +2502,9 @@ private:
 
     void declareMethod(const FunctionDecl& declaration, TypeInfo& info) {
         Function* function = declareFunction(declaration, &info, false);
+        if (declaration.name) {
+            noteMethod(declaration.name, *function);
+        }
         if (declaration.name && !info.methods.emplace(declaration.name.text, function).second) {
             error(rangeOf(declaration.name), "'{}' already has a method '{}'", info.name,
                   declaration.name.text);
@@ -2324,6 +2583,7 @@ private:
         variant.name = declaration.name.text;
         variant.origin = info.type;
         variant.originIndex = static_cast<uint32_t>(variants.size());
+        noteVariant(declaration.name, variant);
         if (std::ranges::contains(variants, variant.name, &Variant::name)) {
             error(rangeOf(declaration.name), "'{}' already has a value '{}'", info.name, variant.name);
             return;
@@ -2471,6 +2731,7 @@ private:
                 error(rangeOf(declaration->defaultValue), "a field of a union has no default, because only one field has a value");
             }
             fields.push_back(field);
+            noteField(declaration->name, field, info);
         }
         if (info.isUnion && info.declaration->members.empty()) {
             error(rangeOf(info.declaration->name), "a union needs at least one field");
@@ -2642,6 +2903,10 @@ private:
                 error(rangeOf(parameter.name), "'{}' is already the name of a generic parameter", local->name);
             }
             function.parameters.push_back(local);
+            if (noted != nullptr) {
+                noteUse(local->range, {.kind = NameKind::Parameter, .name = std::string(local->name), .module = module,
+                                       .range = local->range, .type = local->type});
+            }
             function.defaults.push_back(defaultValue);
             parameterTypes.push_back(local->type);
         }
@@ -3125,6 +3390,7 @@ private:
             error(rangeOf(name), "'{}' is a built-in name", name.text);
         }
         body.locals.push_back(local);
+        noteLocal(local->range, *local);
         return local;
     }
 
@@ -3447,6 +3713,12 @@ private:
         Symbols& projects = symbolsOf[module->projects];
         const auto known = projects.find(name);
         return known != projects.end() && known->second.isPublic ? &known->second : nullptr;
+    }
+
+    /// Where that symbol is.
+    Module* coreModuleOf(std::string_view name) {
+        const auto found = symbolsOf[&set.core].find(name);
+        return (found != symbolsOf[&set.core].end() && found->second.isPublic) || module->projects == nullptr ? &set.core : module->projects;
     }
 
     const Type* coreType(std::string_view name) { return symbolsOf[&set.core].at(name).type; }
@@ -4746,6 +5018,9 @@ private:
         if (const auto* name = as<NameExpr>(node); name != nullptr && findLocal(name->name.text) == nullptr) {
             const auto found = symbols().find(name->name.text);
             symbol = found != symbols().end() ? &found->second : nullptr;
+            if (symbol != nullptr && symbol->global != nullptr) {
+                noteSymbol(name->name, *symbol, module);
+            }
         } else if (const Outside outside = asOutside(node); outside.isOutside) {
             symbol = outside.symbol;
         }
@@ -4760,6 +5035,7 @@ private:
         }
         if (const auto* name = as<NameExpr>(node)) {
             if (const Local* local = findLocal(name->name.text); local != nullptr && local->constant != nullptr) {
+                noteLocal(rangeOf(name->name), *local);
                 Expr* value = make(ExprKind::Global, local->constant->type, rangeOf(node));
                 value->global = local->constant;
                 return value;
@@ -4794,6 +5070,9 @@ private:
                 return typeExpr(type, range);
             }
         }
+        if (const auto* name = as<NameExpr>(node); name != nullptr && isSuggested(name->name)) {
+            suggestNames(Suggestions::Place::Value, wanted);
+        }
         switch (node->kind) {
         case NodeKind::ErrorNode: return errorExpr(range);
         case NodeKind::LiteralExpr:
@@ -4805,6 +5084,7 @@ private:
         case NodeKind::NameExpr: return checkName(*as<NameExpr>(node));
         case NodeKind::SelfExpr:
             if (Local* self = findLocal("self")) {
+                noteLocal(range, *self);
                 if (!isUsable(self, range)) {
                     return errorExpr(range);
                 }
@@ -4913,6 +5193,9 @@ private:
             }
             return errorExpr(range);
         };
+        if (isSuggested(name)) {
+            suggestVariants(type);
+        }
         if (!name || (type != nullptr && type->isError())) {
             return checkData();
         }
@@ -4972,6 +5255,8 @@ private:
         }
         if (found < 0) {
             error(rangeOf(name), "'{}' has no value '{}'", info.name, name.text);
+        } else {
+            noteVariant(name, info.variants[static_cast<size_t>(found)]);
         }
         return found;
     }
@@ -5200,6 +5485,9 @@ private:
         const SourceRange range = patternRange(pattern, arm);
         if (pattern.kind == Pattern::Kind::Variant) {
             int index = -1;
+            if (isSuggested(pattern.variant)) {
+                suggestVariants(type);
+            }
             if (type->is(TypeKind::Enum) && pattern.variant) {
                 index = findVariant(*type->enumeration, pattern.variant);
             } else if (!type->isError() && pattern.variant) {
@@ -5922,6 +6210,7 @@ private:
             return errorExpr(range);
         }
         if (Local* local = findLocal(name)) {
+            noteLocal(range, *local);
             if (local->constant != nullptr) {
                 return globalValue(*local->constant, range);
             }
@@ -5940,6 +6229,7 @@ private:
             return errorExpr(range);
         }
         if (const GenericArgument* argument = findArgument(name)) {
+            noteArgument(node.name, *argument);
             if (argument->value == nullptr) {
                 error(range, "'{}' is a type, and a value is needed here", name);
                 return errorExpr(range);
@@ -5951,12 +6241,14 @@ private:
         const auto found = symbols().find(name);
         if (found == symbols().end()) {
             if (Symbol* common = coreSymbol(name)) {
+                noteSymbol(node.name, *common, coreModuleOf(name));
                 return symbolValue(*common, node.name, &node, node.arguments);
             }
             types.find(name) != nullptr ? error(range, "'{}' is a type, and a value is needed here", name)
                                         : error(range, "there is no '{}' here", name);
             return errorExpr(range);
         }
+        noteSymbol(node.name, found->second, module);
         return symbolValue(found->second, node.name, &node, node.arguments);
     }
 
@@ -6085,6 +6377,9 @@ private:
             checkValue(node.base, nullptr);
             return errorExpr(range);
         }
+        if (isSuggested(node.name)) {
+            suggestMembers(node);
+        }
         if (const Outside outside = asOutside(&node); outside.isOutside) {
             return outside.symbol != nullptr ? symbolValue(*outside.symbol, node.name, &node, node.arguments)
                                              : errorExpr(range);
@@ -6096,6 +6391,7 @@ private:
             if (TypeInfo* info = infoOf(type)) {
                 const auto found = info->methods.find(name);
                 if (found != info->methods.end()) {
+                    noteMethod(node.name, *found->second);
                     checkAccess(found->second->isPublic, *info, node.name);
                     Function* function = withArguments(*found->second, node.arguments, range);
                     return function != nullptr ? functionValue(*function, range, calledNode == &node)
@@ -6134,6 +6430,7 @@ private:
             const List<Field> fields = type->structure->fields;
             for (size_t i = 0; i < fields.size(); ++i) {
                 if (fields[i].name == name) {
+                    noteField(node.name, fields[i], *type->structure);
                     if (fields[i].type->isError()) {
                         return errorExpr(range);
                     }
@@ -6153,6 +6450,7 @@ private:
             return errorExpr(range);
         }
         if (const TypeInfo* info = infoOf(type); info != nullptr && info->methods.contains(name)) {
+            noteMethod(node.name, *info->methods.at(name));
             error(rangeOf(node.name), "'{}' is a method and must be called", name);
             return errorExpr(range);
         }
@@ -6183,12 +6481,15 @@ private:
             return nullptr;
         }
         if (const GenericArgument* argument = findArgument(name->name.text)) {
+            noteArgument(name->name, *argument);
             return argument->type;
         }
         if (name->name.text == "Self" && currentType != nullptr) {
+            noteBuiltin(name->name, NameKind::Type, currentType->type);
             return currentType->type;
         }
         if (const Type* builtin = types.find(name->name.text)) {
+            noteBuiltin(name->name, NameKind::Type, builtin);
             return builtin;
         }
         const auto found = symbols().find(name->name.text);
@@ -6301,6 +6602,12 @@ private:
 
     Expr* checkCall(const CallExpr& node, const Type* wanted) {
         const SourceRange range = rangeOf(&node);
+        if (const auto* name = as<NameExpr>(node.callee); name != nullptr && isSuggested(name->name)) {
+            suggestNames(Suggestions::Place::Value, wanted);
+        }
+        if (const auto* member = as<MemberExpr>(node.callee); member != nullptr && isSuggested(member->name)) {
+            suggestMembers(*member);
+        }
         if (const auto* variant = as<VariantExpr>(node.callee)) {
             return checkVariant(variant->name, wanted, &node, range);
         }
@@ -6312,6 +6619,7 @@ private:
         }
         if (const auto* name = as<NameExpr>(node.callee);
             name != nullptr && isBuiltinFunction(name->name.text) && findLocal(name->name.text) == nullptr) {
+            noteBuiltin(name->name, NameKind::Builtin, nullptr);
             return checkBuiltinCall(node, *name);
         }
         if (const auto* member = as<MemberExpr>(node.callee); member != nullptr && member->name.text == "pointerIn") {
@@ -6332,6 +6640,7 @@ private:
                 const auto found = info->methods.find(member->name.text);
                 if (found != info->methods.end()) {
                     Function* method = found->second;
+                    noteMethod(member->name, *method);
                     checkAccess(method->isPublic, *info, member->name);
                     if (owner->is(TypeKind::InterfacePointer)) {
                         return checkMethodCall(node, *member, base, *method);
@@ -7538,6 +7847,9 @@ private:
         std::vector<Expr*> given(fields.size(), nullptr);
         bool good = true;
         for (const FieldValue& item : node.fields) {
+            if (isSuggested(item.name)) {
+                suggestFields(*type->structure, Suggestions::Place::Field);
+            }
             const auto found = std::ranges::find(fields, item.name.text, &Field::name);
             if (found == fields.end()) {
                 if (const auto hidden = type->structure->hidden.find(item.name.text);
@@ -7551,6 +7863,7 @@ private:
                 continue;
             }
             const auto index = static_cast<size_t>(found - fields.begin());
+            noteField(item.name, *found, *type->structure);
             checkAccess(found->isPublic, *type->structure, item.name);
             Expr* value = coerce(checkValue(item.value, found->type), found->type);
             if (given[index] != nullptr) {
@@ -7609,14 +7922,14 @@ private:
 
 } // namespace
 
-void check(ModuleSet& set, Headers& headers, Program& program) {
+void check(ModuleSet& set, Headers& headers, Program& program, Index* index) {
     // Code that runs while compiling may call functions much deeper than the
     // stack of the main thread allows. The rest is for the checker itself.
     constexpr unsigned size = 256u << 20;
     llvm::thread thread(std::optional<unsigned>(size), [&] {
         program.stackStart = stackAddress();
         program.stackSize = size / 4 * 3;
-        Checker(set, headers, program).run();
+        Checker(set, headers, program, index).run();
     });
     thread.join();
 }

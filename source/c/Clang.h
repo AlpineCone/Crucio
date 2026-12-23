@@ -23,6 +23,7 @@ struct COptions {
     /// Whether the C library is the one that the compiler brings along.
     bool isSelfContained = false;
     bool isLibraryItself = false; ///< Whether this is about files of that library.
+    bool keepsComments = false;   ///< Whether an editor wants to show those of the headers.
 };
 
 /// A folder that exists only inside this process. It has Clang's own headers
