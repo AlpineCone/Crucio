@@ -2057,7 +2057,7 @@ private:
             const Type* failure = resolveErrorType(result.error);
             return types.result(value, failure);
         }
-        case NodeKind::ErrorNode: return types.error;
+        case NodeKind::ErrorNode: ++errorsFound; return types.error;
         default: error(rangeOf(node), "expected a type"); return types.error;
         }
     }
@@ -3228,8 +3228,8 @@ private:
         if (value->kind == ExprKind::Error || value->type->isError()) {
             return errorExpr(range);
         }
-        if (!isConstant(value) && hasUnknown(value)) {
-            // Checked again when the arguments are known.
+        if (!isConstant(value) && (hasUnknown(value) || module->hasSyntaxErrors)) {
+            // Checked again when the arguments are known, or the code is complete.
             return make(ExprKind::Unknown, value->type, value->range);
         }
         if (!isConstant(value)) {
@@ -3258,7 +3258,7 @@ private:
 
     bool prepareToRun(Function& function) {
         checkBody(function);
-        return function.check == State::Done && !function.isBroken;
+        return function.check == State::Done && !function.isBroken && function.body != nullptr;
     }
 
     /// `comptime { ... }`
@@ -3506,7 +3506,7 @@ private:
     Stmt* checkStatement(const Node* node) {
         const SourceRange range = rangeOf(node);
         switch (node->kind) {
-        case NodeKind::ErrorNode: return nullptr;
+        case NodeKind::ErrorNode: ++errorsFound; return nullptr;
         case NodeKind::Block: return checkBlock(*as<Block>(node));
         case NodeKind::LocalStmt: return checkLocal(*as<LocalStmt>(node));
         case NodeKind::AssignStmt: return checkAssign(*as<AssignStmt>(node));
@@ -5074,7 +5074,7 @@ private:
             suggestNames(Suggestions::Place::Value, wanted);
         }
         switch (node->kind) {
-        case NodeKind::ErrorNode: return errorExpr(range);
+        case NodeKind::ErrorNode: ++errorsFound; return errorExpr(range);
         case NodeKind::LiteralExpr:
             if (wanted != nullptr && wanted == coreType("Format") && isText(*as<LiteralExpr>(node))) {
                 return checkFormat(*as<LiteralExpr>(node));
@@ -6203,6 +6203,7 @@ private:
         const SourceRange range = rangeOf(&node);
         const std::string_view name = node.name.text;
         if (name.empty()) {
+            ++errorsFound;
             return errorExpr(range);
         }
         if (name == "_") {
@@ -6374,6 +6375,7 @@ private:
         const SourceRange range = rangeOf(&node);
         const std::string_view name = node.name.text;
         if (name.empty()) {
+            ++errorsFound;
             checkValue(node.base, nullptr);
             return errorExpr(range);
         }

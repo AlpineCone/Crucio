@@ -336,8 +336,11 @@ def main():
     if options:
         # Makes the libraries for all others, which would all do that at once.
         with tempfile.TemporaryDirectory() as folder:
-            subprocess.run([compiler, "build", *options, "-o", os.path.join(folder, "first"), str(TESTS / "programs/basics.cru")],
-                           capture_output=True, timeout=600)
+            first = subprocess.run([compiler, "build", *options, "-o", os.path.join(folder, "first"), str(TESTS / "programs/basics.cru")],
+                                   capture_output=True, text=True, timeout=600)
+        if first.returncode != 0:
+            print(f"the first build failed with {first.returncode}: {first.stderr[-5000:]}")
+            return 1
     with concurrent.futures.ThreadPoolExecutor(os.cpu_count()) as pool:
         for path in sorted((TESTS / "programs").glob("*.cru")):
             text = path.read_text()
@@ -367,9 +370,13 @@ def main():
         chosen = {name: pool.submit(*job) for name, job in jobs.items() if wanted in name}
         failed = 0
         for name, job in chosen.items():
-            for problem in job.result():
+            try:
+                found = job.result()
+            except subprocess.TimeoutExpired as late:
+                found = [f"took too long and printed {late.stdout} {late.stderr}"]
+            for problem in found:
                 print(f"{name}: {problem}")
-            failed += bool(job.result())
+            failed += bool(found)
     print(f"{len(chosen)} tests, {failed} failed")
     return failed != 0 or not chosen
 
