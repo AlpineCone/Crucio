@@ -200,9 +200,7 @@ private:
                                                    lower(type->failure), builder.getInt1Ty()});
         case TypeKind::Struct: {
             if (const StructInfo& info = *type->structure; info.hasOwnLayout) {
-                // Units as large as the alignment give the whole that alignment.
-                llvm::Type* unit = builder.getIntNTy(static_cast<unsigned>(info.alignment * 8));
-                return llvm::StructType::create(context, {llvm::ArrayType::get(unit, info.size / info.alignment)},
+                return llvm::StructType::create(context, {room(info.size, info.alignment)},
                                                 std::string(type->name));
             }
             std::vector<llvm::Type*> fields;
@@ -228,9 +226,15 @@ private:
             align = std::max(align, layout.getABITypeAlign(data).value());
             bytes = std::max<uint64_t>(bytes, layout.getTypeAllocSize(data));
         }
-        // Units as large as the alignment give the room that alignment.
-        llvm::Type* unit = builder.getIntNTy(static_cast<unsigned>(align * 8));
-        return llvm::StructType::get(context, {tag, llvm::ArrayType::get(unit, (bytes + align - 1) / align)});
+        return llvm::StructType::get(context, {tag, room(bytes, align)});
+    }
+
+    /// Memory for at least this many bytes. Units as large as the alignment give
+    /// the whole that alignment, and only vectors can have more than 16 bytes.
+    llvm::Type* room(uint64_t bytes, uint64_t align) {
+        llvm::Type* unit = align > 16 ? static_cast<llvm::Type*>(llvm::FixedVectorType::get(builder.getInt8Ty(), static_cast<unsigned>(align)))
+                                      : builder.getIntNTy(static_cast<unsigned>(align * 8));
+        return llvm::ArrayType::get(unit, (bytes + align - 1) / align);
     }
 
     llvm::StructType* payloadType(const Variant& variant) {
@@ -1143,7 +1147,7 @@ private:
                     order.push_back(i);
                 }
             }
-            if (type->structure->isForeign && (order.size() < expr->items.size() || type->structure->hasOwnLayout)) {
+            if (order.size() < expr->items.size() || (type->structure->isForeign && type->structure->hasOwnLayout)) {
                 builder.CreateMemSet(to, builder.getInt8(0), type->structure->size, alignment(type));
             }
             std::ranges::stable_sort(order, {}, [&](unsigned i) { return expr->items[i]->range.begin; });

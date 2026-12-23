@@ -26,7 +26,7 @@ namespace crucio {
     X(Block) X(LocalStmt) X(AssignStmt) X(CallStmt) X(IfStmt) X(WhileStmt) X(ForStmt)              \
     X(DeferStmt) X(UnsafeStmt) X(ComptimeStmt) X(AsmStmt)                                          \
     /* declarations */                                                                             \
-    X(ImportDecl) X(HeaderImportDecl) X(FunctionDecl) X(StructDecl) X(EnumDecl) X(UnionDecl)       \
+    X(ImportDecl) X(HeaderImportDecl) X(FunctionDecl) X(StructDecl) X(EnumDecl)                    \
     X(InterfaceDecl) X(AliasDecl) X(GlobalDecl) X(FieldDecl) X(VariantDecl) X(TestDecl)            \
     X(ExternBlock) X(ComptimeDecl)
 
@@ -334,9 +334,11 @@ struct FunctionDecl : NodeOf<NodeKind::FunctionDecl> {
     List<Parameter> parameters;
     Block* body = nullptr; ///< Null for a declaration without a body.
 };
+/// A struct, or a union, which has only fields.
 struct StructDecl : NodeOf<NodeKind::StructDecl> {
     Modifiers modifiers;
     bool isResource = false;
+    bool isUnion = false;
     Name name;
     List<GenericParameter> generics;
     List<Node*> bases;
@@ -349,12 +351,6 @@ struct EnumDecl : NodeOf<NodeKind::EnumDecl> {
     List<GenericParameter> generics;
     List<Node*> bases;
     List<Node*> members; ///< VariantDecls, then FunctionDecls.
-};
-struct UnionDecl : NodeOf<NodeKind::UnionDecl> {
-    Modifiers modifiers;
-    Name name;
-    List<GenericParameter> generics;
-    List<Node*> members;
 };
 struct InterfaceDecl : NodeOf<NodeKind::InterfaceDecl> {
     Modifiers modifiers;

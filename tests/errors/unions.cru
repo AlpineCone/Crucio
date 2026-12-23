@@ -1,0 +1,48 @@
+// Unions, packed structs and alignment.
+resource struct File { int32 handle; }
+union Empty { }                                      // error: a union needs at least one field
+union Holder { File file; int32 number; }            // error: a union cannot hold 'File', because that may be a resource
+union Any<T> { T value; int32 number; }              // error: a union cannot hold 'T', because that may be a resource
+union Default { int32 a = 1; int64 b; }              // error: a field of a union has no default
+union Bits { uint32 whole; [4]uint8 bytes; }
+union Same { int32 a; int8 a; }                      // error: already has a field 'a'
+union Loop { int32 a; Loop next; }                   // error: 'Loop' would contain itself
+@packed union Tight { uint8 a; uint64 b; }
+@packed struct Header { uint8 kind; uint32 length; uint8 last; [2]uint16 rest; }
+@packed struct Pair<A, B> {
+    A a; B b;
+    *A first(*self) { return &self.a; }              // error: this place in a packed struct is not
+}
+@packed(1) struct Wrong { int32 a; }                 // error: '@packed' takes no arguments
+@align struct None { int32 a; }                      // error: write the number of bytes
+@align(3) struct Three { int32 a; }                  // error: an alignment is a power of two up to 4096
+@align(8192) struct Huge { int32 a; }                // error: an alignment is a power of two up to 4096
+@packed void work() { }                              // error: '@packed' has no meaning here
+@packed enum Color { Red }                           // error: '@packed' has no meaning here
+
+Bits both = Bits { whole = 1, bytes = [1, 2, 3, 4] };// error: 'whole' and 'bytes' share the same memory
+Bits right = Bits { whole = 1 };
+
+void change(*var uint32 number) { *number = 1; }
+
+union Pointer { *int32 place; usize number; }
+Pointer leak() {
+    val number = 1;
+    return Pointer { place = &number };              // error: may point to 'number'
+}
+void main() {
+    _ = Bits { };                                    // error: one of the fields of 'Bits' needs a value
+    var bits = Bits { bytes = [1; 4] };
+    bits.whole = 1;
+    _ = bits.whole;                                  // error: reading 'whole' is unsafe
+    bits.bytes[0] = 1;                               // error: reading 'bytes' is unsafe
+    _ = bits == bits;                                // error: '==' does not work on 'Bits'
+    var header = Header { kind = 1, length = 2, last = 3, rest = [1, 2] };
+    change(&var header.length);                      // error: this place in a packed struct is not
+    val place = &header.kind;
+    val rest = &header.rest[1];                      // error: this place in a packed struct is not
+    val slice = header.rest[..];                     // error: this place in a packed struct is not
+    val tight = Tight { b = 3 };
+    val inside = unsafe &tight.b;                    // error: this place in a packed struct is not
+}
+val computed = comptime right.whole;                 // error: reading 'whole' is unsafe // error: cannot be used while compiling

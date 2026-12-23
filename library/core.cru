@@ -84,6 +84,8 @@ pub enum TypeKind
     Optional,
     Function,
     Interface,
+    Union,
+    Vector,
     Other,
 }
 
@@ -94,7 +96,7 @@ pub struct TypeInfo
     pub string name;
     pub usize size;
     pub usize alignment;
-    pub []FieldInfo fields; // Of a struct.
+    pub []FieldInfo fields; // Of a struct or union.
     pub []VariantInfo variants; // Of an enum.
     pub bool isCopyable; // False for resources.
 }

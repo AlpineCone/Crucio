@@ -1893,7 +1893,8 @@ private:
 
     Node* parseUnion(const Modifiers& modifiers, uint32_t first) {
         advance();
-        auto* node = make<UnionDecl>();
+        auto* node = make<StructDecl>();
+        node->isUnion = true;
         node->modifiers = modifiers;
         node->name = parseName("a type name");
         node->generics = parseGenericParameters();

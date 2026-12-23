@@ -431,9 +431,8 @@ private:
         optional(n.body);
         close();
     }
-    void visit(const StructDecl& n) { typeDeclaration("struct", n); }
+    void visit(const StructDecl& n) { typeDeclaration(n.isUnion ? "union" : "struct", n); }
     void visit(const EnumDecl& n) { typeDeclaration("enum", n); }
-    void visit(const UnionDecl& n) { typeDeclaration("union", n); }
     void visit(const InterfaceDecl& n) { typeDeclaration("interface", n); }
     template <typename T>
     void typeDeclaration(std::string_view kind, const T& n) {

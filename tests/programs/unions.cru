@@ -1,0 +1,127 @@
+// Unions, packed structs and alignment.
+import std.console;
+import c "parts/aligned.h" as c;
+
+union Bits {
+    uint32 whole;
+    [4]uint8 bytes;
+    float32 real;
+}
+
+union Either<A : Copyable, B : Copyable> { A first; B second; }
+
+struct Tagged {
+    bool isReal;
+    Bits data;
+    uint8 last = 9;
+}
+
+@packed struct Header {
+    uint8 kind;
+    uint32 length;
+    uint16 check = 7;
+    [3]uint16 rest = [1, 2, 3];
+
+    uint32 total(*self) { return self.length + self.check; }
+}
+
+@packed @align(4) struct Both { uint8 a; uint32 b; }
+@align(64) struct CacheLine { uint32 value; }
+struct Lines { uint8 first; CacheLine line; uint8 last; }
+@align(size) struct Aligned<T, usize size> { T value; }
+@packed struct Pair<A, B> { A a; B b; }
+enum Choice { Line(CacheLine line), Small(uint8 value), Nothing }
+
+Bits global = Bits { bytes = [1, 2, 3, 4] };
+Header globalHeader = Header { kind = 1, length = 0x01020304 };
+var CacheLine globalLine = CacheLine { value = 5 };
+Lines globalLines = Lines { first = 1, line = CacheLine { value = 2 }, last = 3 };
+Choice globalChoice = .Line(CacheLine { value = 8 });
+
+var c.HasWide wideGlobal = c.HasWide { a = 1, wide = c.Wide { a = 2, b = 3 }, last = 4 };
+
+comptime {
+    comptime if (sizeOf<Bits>() != 4 || sizeOf<Header>() != 13 || alignOf<Header>() != 1) { compileError("layout"); }
+}
+
+bool isAt<T>(*T place) { return unsafe bitCast<usize>(place) % alignOf<T>() == 0; }
+CacheLine doubled(CacheLine line) { return CacheLine { value = line.value * 2 }; }
+!CacheLine perhaps(bool isGood) { if (!isGood) { fail E.Bad; } return CacheLine { value = 77 }; }
+enum E { Bad }
+
+void show(Header header) {
+    var copy = header;
+    copy.length += 1;
+    copy.rest[1] = 20;
+    [3]uint16 rest = copy.rest;
+    console.printLine("{copy.kind} {copy.length} {copy.check} {rest[0]} {rest[1]} {rest[2]} {copy.total()}");
+}
+
+void main() {
+    var bits = Bits { real = 1.0 };
+    unsafe { console.printLine("{bits.whole:x} {bits.bytes[3]}"); }
+    bits.whole = 0x0403_0201;
+    unsafe { console.printLine("{bits.bytes[0]} {bits.bytes[3]} {global.whole:x}"); }
+    bits.bytes = [0; 4];
+    unsafe { bits.bytes[1] = 1; }
+    val tagged = Tagged { isReal = false, data = bits };
+    unsafe { console.printLine("{tagged.data.whole} {tagged.last} {sizeOf<Tagged>()}"); }
+    val either = Either<uint64, uint8> { second = 200 };
+    unsafe { console.printLine("{either.first} {sizeOf<Either<uint64, uint8>>()} {alignOf<Either<uint8, uint16>>()}"); }
+
+    show(Header { kind = 3, length = 1000 });
+    show(globalHeader);
+    val headers = [globalHeader; 3];
+    show(headers[2]);
+    console.printLine("{headers[1].length:x} {sizeOf<[3]Header>()}");
+    console.printLine("{sizeOf<Both>()} {alignOf<Both>()} {sizeOf<CacheLine>()} {sizeOf<Lines>()} {alignOf<Lines>()} {sizeOf<Choice>()}");
+    console.printLine("{sizeOf<Aligned<uint8, 32>>()} {alignOf<Aligned<uint8, 256>>()} {sizeOf<Pair<uint8, uint64>>()}");
+
+    var lines = [CacheLine { value = 1 }, CacheLine { value = 2 }];
+    var count = 0;
+    for (*line in &lines) { if (isAt(line)) { count += 1; } }
+    val local = Lines { first = 1, line = doubled(lines[1]), last = 3 };
+    ?CacheLine maybe = local.line;
+    Choice choice = .Line(lines[0]);
+    switch (choice) {
+        .Line(line) => console.printLine("{line.value}"),
+        else => { }
+    }
+    switch (globalChoice) {
+        .Line(line) => console.printLine("{line.value}"),
+        else => { }
+    }
+    console.printLine("{count} {isAt(&local.line)} {isAt(&globalLine)} {isAt(&globalLines.line)} {globalLines.line.value} {globalLines.last}");
+    console.printLine("{(maybe ?? lines[0]).value} {local.last}");
+    val good = perhaps(true) catch (_) lines[0];
+    val bad = perhaps(false) catch (_) lines[0];
+    console.printLine("{good.value} {bad.value} {typeInfo<Bits>().kind} {typeInfo<Header>().kind}");
+    comptime for (field in typeInfo<Header>().fields) { console.print("{field.name} {field.offset}; "); }
+    comptime for (field in typeInfo<Lines>().fields) { console.print("{field.name} {field.offset}; "); }
+    comptime for (field in typeInfo<Bits>().fields) { console.print("{field.name} {field.offset}; "); }
+    console.printLine("");
+    val wideLocal = wideGlobal;
+    val wideArray = [wideLocal; 3];
+    console.printLine("{unsafe c.isRight(&wideGlobal)} {unsafe c.isRight(&wideArray[1])} {sizeOf<c.HasWide>()} {alignOf<c.HasWide>()}");
+    val small = Pair<uint8, uint64> { a = 1, b = 1 << 40 };
+    val same = Pair<uint8, uint64> { a = 1, b = 1 << 40 };
+    console.printLine("{small.b} {small == same}");
+}
+// prints: 3f800000 63
+// prints: 1 4 4030201
+// prints: 256 9 12
+// prints: 200 8 2
+// prints: 3 1001 7 1 20 3 1008
+// prints: 1 16909061 7 1 20 3 16909068
+// prints: 1 16909061 7 1 20 3 16909068
+// prints: 1020304 39
+// prints: 8 4 64 192 64 128
+// prints: 32 256 9
+// prints: 1
+// prints: 8
+// prints: 2 true true true 2 3
+// prints: 4 3
+// prints: 77 1 Union Struct
+// prints: kind 0; length 1; check 5; rest 7; first 0; line 64; last 128; whole 0; bytes 0; real 0;
+// prints: 1 1 192 64
+// prints: 1099511627776 true

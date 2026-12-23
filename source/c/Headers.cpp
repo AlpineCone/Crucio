@@ -302,6 +302,8 @@ private:
         info->type = types.structure(info->name, info);
         info->module = current;
         info->isForeign = true;
+        info->isUnion = declaration.isUnion();
+        info->isPlaced = true;
         if (declaration.getIdentifier() != nullptr) {
             info->nameInC = std::string(declaration.isUnion() ? "union " : "struct ") + declaration.getName().str();
         } else if (alias != nullptr) {
@@ -324,11 +326,6 @@ private:
         const clang::ASTRecordLayout& layout = ast().getASTRecordLayout(record);
         info.size = static_cast<uint64_t>(layout.getSize().getQuantity());
         info.alignment = static_cast<uint64_t>(layout.getAlignment().getQuantity());
-        if (info.alignment > 16) {
-            info.isOpaque = true;
-            info.hidden["it"] = "types with an alignment above 16 are not supported yet";
-            return;
-        }
         std::vector<Field> fields;
         addFields(info, *record, 0, false, fields);
         info.hasOwnLayout = !info.hidden.empty() || !isPlain(info, fields);

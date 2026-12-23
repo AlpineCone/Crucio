@@ -13,6 +13,8 @@
 #include <llvm/Support/thread.h>
 
 #include <algorithm>
+#include <array>
+#include <bit>
 #include <format>
 #include <optional>
 #include <set>
@@ -127,6 +129,11 @@ public:
         for (const auto& [place, block] : blocks) {
             const Visit visit(*this, place, nullptr);
             runBlock(*block);
+        }
+        for (StructInfo& info : program.structs) {
+            if (!info.isAbstract) {
+                layoutOf(info); // The rest of the compiler needs it.
+            }
         }
         module = &set.modules[0];
         checkMain();
@@ -421,12 +428,14 @@ private:
     void checkModifiers(const Modifiers& modifiers, std::initializer_list<std::string_view> known = {}) {
         for (const Attribute& attribute : modifiers.attributes) {
             if (std::ranges::contains(known, attribute.name.text)) {
-                if (attribute.name.text == "@escapes" && !attribute.arguments.empty()) {
-                    error(rangeOf(attribute.name), "'@escapes' takes no arguments");
+                constexpr std::array simple{"@escapes", "@packed"};
+                if (std::ranges::contains(simple, attribute.name.text) && !attribute.arguments.empty()) {
+                    error(rangeOf(attribute.name), "'{}' takes no arguments", attribute.name.text);
                 }
                 continue;
             }
-            if (attribute.name.text == "@escapes" || attribute.name.text == "@stepLimit") {
+            constexpr std::array elsewhere{"@escapes", "@stepLimit", "@packed", "@align"};
+            if (std::ranges::contains(elsewhere, attribute.name.text)) {
                 error(rangeOf(attribute.name), "'{}' has no meaning here", attribute.name.text);
                 continue;
             }
@@ -449,7 +458,7 @@ private:
         }
         case NodeKind::StructDecl: {
             const auto& declaration = *as<StructDecl>(item);
-            checkModifiers(declaration.modifiers);
+            checkModifiers(declaration.modifiers, {"@packed", "@align"});
             declareType(item, declaration);
             break;
         }
@@ -508,7 +517,6 @@ private:
             }
             break;
         }
-        case NodeKind::UnionDecl: unsupported(item, "unions are"); break;
         case NodeKind::InterfaceDecl: {
             const auto& declaration = *as<InterfaceDecl>(item);
             checkModifiers(declaration.modifiers);
@@ -751,6 +759,7 @@ private:
             StructInfo& info = program.structs.emplace_back();
             prepare(info, structure->name.text);
             info.declaration = structure;
+            info.isUnion = structure->isUnion;
             return info.type = types.structure(info.name, &info);
         }
         if (const auto* enumeration = as<EnumDecl>(node)) {
@@ -2312,9 +2321,24 @@ private:
             if (!isFinite(field.type, declaration->type)) {
                 field.type = types.error;
             }
-            checkResource(info, field.type, rangeOf(declaration->name));
+            field.isShared = info.isUnion;
+            if (!info.isUnion) {
+                checkResource(info, field.type, rangeOf(declaration->name));
+            } else if (!isCopyable(field.type)) {
+                // Nobody could tell whether there is something to release.
+                error(rangeOf(declaration->name), "a union cannot hold {}, because that may be a resource", quoted(field.type));
+            }
+            if (info.isUnion && declaration->defaultValue != nullptr) {
+                error(rangeOf(declaration->defaultValue), "a field of a union has no default, because only one field has a value");
+            }
             fields.push_back(field);
         }
+        if (info.isUnion && info.declaration->members.empty()) {
+            error(rangeOf(info.declaration->name), "a union needs at least one field");
+        }
+        info.isPacked = hasAttribute(info.declaration->modifiers, "@packed");
+        info.alignment = wantedAlignment(info.declaration->modifiers);
+        info.hasOwnLayout = info.isUnion || info.isPacked || info.alignment > 1;
         for (const Field& field : fields) {
             if (const auto method = info.methods.find(field.name); method != info.methods.end()) {
                 error(rangeOf(method->second->declaration->name),
@@ -2323,6 +2347,27 @@ private:
         }
         info.fields = program.arena.copy(fields);
         info.state = State::Done;
+    }
+
+    /// What '@align' says, or 1.
+    uint64_t wantedAlignment(const Modifiers& modifiers) {
+        for (const Attribute& attribute : modifiers.attributes) {
+            if (attribute.name.text != "@align") {
+                continue;
+            }
+            if (attribute.arguments.size() != 1) {
+                error(rangeOf(attribute.name), "write the number of bytes, as in '@align(16)'");
+                continue;
+            }
+            const Expr* value = checkConstant(attribute.arguments[0], types.usize, "an alignment");
+            const uint64_t bytes = value->kind == ExprKind::Integer ? value->integer->getZExtValue() : 1;
+            if (!std::has_single_bit(bytes) || bytes > 4096) {
+                error(rangeOf(attribute.arguments[0]), "an alignment is a power of two up to 4096");
+                continue;
+            }
+            return bytes;
+        }
+        return 1;
     }
 
     /// Makes sure that the size of a struct used by value is known, or reports
@@ -3169,16 +3214,12 @@ private:
             std::vector<Expr*> variants;
             infoOf(type);
             if (type->is(TypeKind::Struct)) {
-                Layout whole{0, 1};
+                layoutOf(type);
                 const List<Field> all = type->structure->fields;
                 for (size_t i = 0; i < all.size(); ++i) {
-                    const Layout one = layoutOf(all[i].type);
-                    const uint64_t offset = type->structure->isForeign ? all[i].offset
-                                                                       : (whole.size + one.alignment - 1) / one.alignment * one.alignment;
-                    whole.size = offset + one.size;
                     fields.push_back(structExpr(fieldType, {textExpr(std::string(all[i].name), types.string, {}),
                                                             textExpr(toString(all[i].type), types.string, {}),
-                                                            numberExpr(offset, types.usize),
+                                                            numberExpr(all[i].offset, types.usize),
                                                             booleanExpr(all[i].isPublic || type->structure->isForeign, {}),
                                                             numberExpr(reflected.size(), types.usize),
                                                             numberExpr(i, types.usize)}));
@@ -3214,7 +3255,7 @@ private:
         case TypeKind::Integer: return 1;
         case TypeKind::Float: return 2;
         case TypeKind::Character: return 3;
-        case TypeKind::Struct: return 4;
+        case TypeKind::Struct: return type->structure->isUnion ? 12 : 4;
         case TypeKind::Enum: return 5;
         case TypeKind::Pointer: return 6;
         case TypeKind::Slice: return 7;
@@ -3223,7 +3264,7 @@ private:
         case TypeKind::Capturing:
         case TypeKind::Function: return 10;
         case TypeKind::InterfacePointer: return 11;
-        default: return 12;
+        default: return 14;
         }
     }
 
@@ -4214,27 +4255,43 @@ private:
                                  !expr->a->type->isNullable() && hasAddress(expr->a));
     }
 
+    /// Whether a place is in a packed struct whose layout is not known yet.
+    static bool isInPacked(const Expr* place) {
+        for (; place->kind == ExprKind::Field || place->kind == ExprKind::Element; place = place->a) {
+            if (place->a->type->is(TypeKind::Struct) && place->a->type->structure->isPacked && isAbstract(place->a->type)) {
+                return true;
+            }
+        }
+        return false;
+    }
+
     /// The alignment that a place is sure to have.
     uint64_t alignmentOf(const Expr* place) {
         const uint64_t natural = isAbstract(place->type) ? 1 : layoutOf(place->type).alignment;
         if (place->kind == ExprKind::Element) {
             return std::min(natural, alignmentOf(place->a));
         }
-        if (place->kind != ExprKind::Field || !place->a->type->is(TypeKind::Struct) ||
-            !place->a->type->structure->isForeign) {
+        if (place->kind != ExprKind::Field || !place->a->type->is(TypeKind::Struct)) {
             return natural;
         }
+        if (isAbstract(place->a->type)) {
+            return isInPacked(place) ? 1 : natural;
+        }
+        layoutOf(place->a->type);
         const uint64_t offset = place->a->type->structure->fields[place->index].offset;
         const uint64_t ofOffset = offset == 0 ? natural : offset & (~offset + 1);
         return std::min({natural, ofOffset, alignmentOf(place->a)});
     }
 
     bool isAlignedPlace(const Expr* place) {
-        return isAbstract(place->type) || place->kind == ExprKind::Convert ||
+        if (isAbstract(place->type)) {
+            return !isInPacked(place); // It depends on what stands for the parameter.
+        }
+        return place->kind == ExprKind::Convert ||
                alignmentOf(place) >= layoutOf(place->type).alignment;
     }
 
-    /// Reports a pointer into a packed struct from C. All pointers are aligned.
+    /// Reports a pointer into a packed struct. All pointers are aligned.
     bool requireAligned(const Expr* place) {
         if (isAlignedPlace(place)) {
             return true;
@@ -6307,18 +6364,34 @@ private:
         case TypeKind::Never: return {0, 1};
         case TypeKind::Struct: {
             resolveStruct(*type->structure);
-            if (type->structure->isForeign) {
-                return {type->structure->size, type->structure->alignment};
-            }
-            sawUnfinished |= type->structure->state != State::Done;
-            std::vector<const Type*> fields;
-            for (const Field& field : type->structure->fields) {
-                fields.push_back(field.type);
-            }
-            return layoutOf(fields);
+            return layoutOf(*type->structure);
         }
         default: return {8, 8};
         }
+    }
+    Layout layoutOf(StructInfo& info) {
+        if (info.isPlaced) {
+            return {info.size, info.alignment};
+        }
+        const bool before = std::exchange(sawUnfinished, info.state != State::Done);
+        Layout whole{0, info.alignment};
+        for (Field& field : info.fields) {
+            Layout layout = layoutOf(field.type);
+            if (info.isPacked) {
+                layout.alignment = 1;
+            }
+            field.offset = info.isUnion ? 0 : std::min(padded(whole.size, layout.alignment), hugeSize);
+            whole.size = std::min(std::max(whole.size, field.offset + layout.size), hugeSize);
+            whole.alignment = std::max(whole.alignment, layout.alignment);
+        }
+        whole.size = padded(whole.size, whole.alignment);
+        if (!sawUnfinished && structsDone && !info.isAbstract) {
+            info.isPlaced = true;
+            info.size = whole.size;
+            info.alignment = whole.alignment;
+        }
+        sawUnfinished |= before;
+        return whole;
     }
     /// The layout of a struct with these fields.
     Layout layoutOf(std::span<const Type* const> fields) {
@@ -6996,6 +7069,13 @@ private:
         }
         for (size_t i = 0; i < fields.size(); ++i) {
             if (given[i] == nullptr) {
+                if (type->structure->isUnion && !type->structure->isForeign) {
+                    if (good && std::ranges::none_of(given, [](const Expr* each) { return each != nullptr; })) {
+                        error(range, "one of the fields of '{}' needs a value", type->name);
+                        good = false;
+                    }
+                    continue;
+                }
                 if (type->structure->isForeign && (fields[i].isShared || allowsZero(fields[i].type))) {
                     continue;
                 }

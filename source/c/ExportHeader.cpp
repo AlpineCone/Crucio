@@ -160,7 +160,8 @@ private:
     /// Whether C may see the fields of a struct: all of them are public, and C
     /// has their types.
     static bool isOpen(const StructInfo& info) {
-        return !info.fields.empty() && info.arguments.empty() && !info.declaration->isResource &&
+        const bool isUnusual = info.hasOwnLayout && !info.isUnion;
+        return !info.fields.empty() && !isUnusual && info.arguments.empty() && !info.declaration->isResource &&
                std::ranges::all_of(info.fields, [](const Field& field) { return field.isPublic && isKnown(field.type); });
     }
 
@@ -199,7 +200,7 @@ private:
                 if (showsFields) {
                     pending.push_back(type);
                 }
-                declarations += std::format("{0}typedef struct {1} {1};\n", showsFields ? "" : commentBefore(*infoOf(type)), known);
+                declarations += std::format("{0}typedef {2} {1} {1};\n", showsFields ? "" : commentBefore(*infoOf(type)), known, keywordOf(type));
             }
             return known;
         }
@@ -208,6 +209,10 @@ private:
 
     static const TypeInfo* infoOf(const Type* type) {
         return type->is(TypeKind::Struct) ? static_cast<const TypeInfo*>(type->structure) : type->enumeration;
+    }
+
+    static std::string_view keywordOf(const Type* type) {
+        return type->is(TypeKind::Struct) && type->structure->isUnion ? "union" : "struct";
     }
 
     /// The name of a type, with that of its module if another one has it too.
@@ -257,7 +262,7 @@ private:
                 define(*inner);
             }
         }
-        definitions += std::format("\n{}struct {} {{\n{}}};\n", commentBefore(*type.structure), names[&type], fields);
+        definitions += std::format("\n{}{} {} {{\n{}}};\n", commentBefore(*type.structure), keywordOf(&type), names[&type], fields);
     }
 
     void include(const Module& header) {

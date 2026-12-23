@@ -51,8 +51,8 @@ struct Field {
     Expr* defaultValue = nullptr; ///< May be null.
     bool isPublic = false;
     bool isEscaping = false; ///< Has `@escapes`: holds only pointers to what lives always.
-    uint64_t offset = 0;   ///< In a struct from C.
-    bool isShared = false; ///< In a union from C: other fields use the same memory.
+    uint64_t offset = 0;   ///< Known when `isPlaced` is set.
+    bool isShared = false; ///< In a union: other fields use the same memory.
 };
 
 /// What stands for a parameter of generic code. Exactly one of the two is set.
@@ -106,15 +106,19 @@ struct StructInfo : TypeInfo {
     List<Field> fields;
     State defaults = State::New; ///< Whether `defaultValue` of the fields is ready.
 
+    bool isUnion = false;
+    bool isPacked = false; ///< Has no space between its fields.
+    bool isPlaced = false; ///< Whether the size, alignment and offsets are known.
+    /// Whether the fields are not simply one after the other.
+    bool hasOwnLayout = false;
+    uint64_t size = 0;
+    uint64_t alignment = 1; ///< Before `isPlaced`, the lowest that it may be.
+
     // For structs and unions from C headers. A literal may leave out their
     // fields, which are then zero and null in `items`.
     bool isForeign = false;
     std::string nameInC{}; ///< With `struct` where C needs it. Empty if it has none.
     bool isOpaque = false; ///< Only declared, so nothing is known about it.
-    /// Whether the fields are not simply one after the other.
-    bool hasOwnLayout = false;
-    uint64_t size = 0;
-    uint64_t alignment = 1;
     std::map<std::string_view, std::string> hidden; ///< Unusable fields, and why.
     bool hidesPointer = false; ///< Whether one of those may be a pointer.
 };
