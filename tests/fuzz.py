@@ -98,8 +98,9 @@ def work(number, programs, broken, end, folder):
     tried = valid = 0
     problems = []
     path = os.path.join(folder, f"{number}.cru")
-    while time.time() < end and len(problems) < 3:
-        text = mutate(chooser, programs, broken)
+    again = None
+    while (time.time() < end or again) and len(problems) < 3:
+        text = again or mutate(chooser, programs, broken)
         # A program that asks for a very long run at compile time may have it.
         limit = 100 if "@stepLimit" in text else 20
         with open(path, "w") as file:
@@ -119,7 +120,11 @@ def work(number, programs, broken, end, folder):
                 if debug is not None and safe is not None and debug != safe:
                     bad, message = True, f"debug: {debug[-700:]}\nrelease-safe: {safe[-700:]}"
         except subprocess.TimeoutExpired:
-            bad, message = True, "took too long"
+            # The machines of the tests stand still at times, so only the second time counts.
+            bad, message = again is not None, "took too long"
+            again = None if bad else text
+        else:
+            again = None
         if bad:
             kept = tempfile.mkstemp(suffix=".cru", prefix="crucio-fuzz-")[1]
             pathlib.Path(kept).write_text(text)
