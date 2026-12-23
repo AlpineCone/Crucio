@@ -429,8 +429,6 @@ pub resource struct Workbench
                 val range = documents.Range { start = document.positionOf(change.location.start), end = document.positionOf(change.location.end) };
                 // Of a whole new text, only the part that is different counts.
                 val trimmed = differentPart(document.text()[range.start..range.end], change.text());
-                document.replace(documents.Range { start = range.start + trimmed.start, end = range.end - trimmed.sameAtEnd }, change.text()[trimmed.start..change.text().length - trimmed.sameAtEnd], joins);
-                joins = true;
                 // The cursor stays with the letters around it.
                 if (cursor > range.end)
                 {
@@ -438,8 +436,10 @@ pub resource struct Workbench
                 }
                 else if (cursor > range.start)
                 {
-                    cursor = if (cursor - range.start < trimmed.start + 1) cursor else if (range.end - cursor < trimmed.sameAtEnd + 1) range.start + change.text().length - (range.end - cursor) else range.start + trimmed.start;
+                    cursor = range.start + sameLetter(document.text()[range.start..range.end], change.text(), cursor - range.start);
                 }
+                document.replace(documents.Range { start = range.start + trimmed.start, end = range.end - trimmed.sameAtEnd }, change.text()[trimmed.start..change.text().length - trimmed.sameAtEnd], joins);
+                joins = true;
             }
             document.moveTo(cursor, false);
         }
@@ -1221,4 +1221,29 @@ pub void copyToClipboard(string text)
 bool isInside(string path, string folder)
 {
     return texts.startsWith(path, folder) && (path.length == folder.length || path[folder.length] == '/');
+}
+
+/// Where a position is in a text that replaces another one. Spaces do not count,
+/// because the style of code changes only those.
+usize sameLetter(string old, string new, usize position)
+{
+    var usize count = 0;
+    for (letter in old[..position])
+    {
+        count += if (texts.isSpace(letter)) 0 else 1;
+    }
+    var usize result = 0;
+    while (result < new.length && count > 0)
+    {
+        count -= if (texts.isSpace(new[result])) 0 else 1;
+        result += 1;
+    }
+    return result;
+}
+
+test "a cursor in code that gets another style"
+{
+    expect(sameLetter("a {b;}", "a\n{\n    b;\n}", 4) == 9);
+    expect(sameLetter("a", "bcd", 0) == 0);
+    expect(sameLetter("abc", "a", 3) == 1);
 }
