@@ -119,3 +119,7 @@ capturing bool(*Person) isWanted = f;
 ?(capturing void()) action = null;
 val f = capturing int32(int32)(int32 x) { return g; };
 List<capturing int32(int32)> functions = make();
+val n = f() catch (_) break;
+val n = f() ?? g() catch (e) fail .Wrong(e);
+f() catch (_) return a + b;
+return f() catch (_) return 1;

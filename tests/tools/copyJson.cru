@@ -1,0 +1,25 @@
+// Reads JSON lines from a file, and writes each again, or what is wrong with it.
+import std.console;
+import std.files;
+import std.json;
+import std.processes;
+import std.texts;
+
+!void main() {
+    val arguments = processes.programArguments();
+    defer arguments.release();
+    val input = try files.readTextFile(arguments.items()[0]);
+    defer input.release();
+    for (line in texts.split(input.text(), "\n")) {
+        val document = json.readJson(line) catch (_) {
+            console.printLine("wrong");
+            continue;
+        };
+        defer document.release();
+        var output = texts.TextBuilder.create();
+        defer output.release();
+        var writer = json.JsonWriter.into(&var output);
+        writer.writeValue(document.root());
+        console.printLine("{output.text()}");
+    }
+}

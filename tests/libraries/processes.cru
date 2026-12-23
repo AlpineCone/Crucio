@@ -1,6 +1,8 @@
 // Started by run.py with its own path first, and starts itself in turn.
 import std.console;
+import std.files;
 import std.processes;
+import std.texts;
 
 string nameOf(processes.ProcessError error) {
     return switch (error) { .NotFound => "not found", else => "something else" };
@@ -20,7 +22,23 @@ int32 run() {
         console.printLine("");
         return 7;
     }
+    if (given.length > 0 && given[0] == "echo") {
+        console.printErrorLine("ready");
+        while (true) {
+            val line = console.readLine() ?? return 9;
+            defer line.release();
+            console.print("<{line.text()}>\n");
+        }
+    }
+    if (given.length > 1 && given[0] == "endless") {
+        console.print("started\n");
+        // This one keeps the output open too.
+        _ = processes.runProgram([given[1], "echo"]);
+        while (true) {}
+    }
     val program = given[0];
+    talkTo(program);
+    stopAll(program);
     val command = [program, "child", "a b", "", "q\"\\", "\\\\\"x\" y\\", "hé 😀", "*"];
     val result = processes.runProgramForOutput(command[..]) catch (error) { console.printLine("{nameOf(error)}"); return 1; };
     defer result.release();
@@ -28,6 +46,50 @@ int32 run() {
     val missing = ["no-such-program-anywhere"];
     _ = processes.runProgram(missing[..]) catch (error) { console.printLine("{nameOf(error)}"); return after(); };
     return 1;
+}
+
+/// Reads what the program writes until it ends or there is no more room.
+string readAll(*var processes.RunningProgram program, []var uint8 buffer, usize wanted) {
+    var usize size = 0;
+    while (size < wanted) {
+        val more = program.output.readBytes(&var buffer[size..]) catch (_) break;
+        if (more == 0) { break; }
+        size += more;
+    }
+    return texts.textFromBytes(buffer[..size]);
+}
+
+void talkTo(string path) {
+    files.createFolder("inner folder") catch (_) {};
+    var program = processes.startProgram([path, "echo"], processes.StartOptions {
+        folder = "inner folder", connectsInput = true, connectsOutput = true, joinsErrors = true,
+    }) catch (error) { console.printLine("{nameOf(error)}"); return; };
+    var buffer = [cast<uint8>(0); 64];
+    console.print("{readAll(&var program, &var buffer[..], 6)}");
+    for (line in ["one\n", "two\n"]) {
+        program.input.writeText(line) catch (_) { console.printLine("cannot write"); };
+        console.print("{readAll(&var program, &var buffer[..], 6)}");
+    }
+    program.closeInput();
+    console.print("{readAll(&var program, &var buffer[..], 64)}");
+    console.printLine("{program.waitForEnd() catch (_) -1}");
+    val other = processes.startProgram([path, "echo"], processes.StartOptions { folder = "no such folder" }) catch (error) {
+        console.printLine("{nameOf(error)}");
+        return;
+    };
+    _ = other.waitForEnd();
+}
+
+/// The one that the program starts has to end as well, or reading would not.
+void stopAll(string path) {
+    var program = processes.startProgram([path, "endless", path], processes.StartOptions {
+        connectsInput = true, connectsOutput = true, joinsErrors = true, isSeparate = true,
+    }) catch (error) { console.printLine("{nameOf(error)}"); return; };
+    var buffer = [cast<uint8>(0); 64];
+    console.print("{readAll(&var program, &var buffer[..], 14)}");
+    program.stop();
+    console.print("{readAll(&var program, &var buffer[..], 64)}");
+    console.printLine("{program.waitForEnd() catch (_) -1}");
 }
 
 int32 after() {

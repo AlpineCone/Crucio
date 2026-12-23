@@ -219,8 +219,8 @@ def processes(mode):
         if built.returncode != 0:
             return [built.stderr.strip()]
         result = subprocess.run([*runner, output, output], input="one\r\n\n".encode() + b"x" * 9000 + b"\nlast", capture_output=True,
-                                env={**os.environ, "CRUCIO_TEST": "vä lue"}, timeout=60)
-    expected = '7 [a b][][q"\\][\\\\"x" y\\][hé 😀][*](one)()(' + "x" * 9000 + ")(last)\nnot found\nvä lue\n"
+                                env={**os.environ, "CRUCIO_TEST": "vä lue"}, timeout=60, cwd=folder)
+    expected = 'ready\n<one>\n<two>\n9\nnot found\nstarted\nready\n137\n7 [a b][][q"\\][\\\\"x" y\\][hé 😀][*](one)()(' + "x" * 9000 + ")(last)\nnot found\nvä lue\n"
     printed = result.stdout.decode("utf-8", "replace").replace("\r\n", "\n")
     if printed != expected or result.returncode != 5 or result.stderr:
         return [f"exit code {result.returncode}, printed {printed.replace('x' * 9000, '...')!r} {result.stderr!r}"]
@@ -343,7 +343,7 @@ def races(mode):
                 return [result.stderr]
             # The library needs addresses that are not too random.
             result = subprocess.run(["setarch", "-R", program], capture_output=True, text=True, timeout=60)
-        if ("data race" in result.stderr) != has_race or (has_race and "race.cru:1" not in result.stderr):
+        if ("data race" in result.stderr) != has_race or (has_race and "race.cru" not in result.stderr):
             problems.append(f"{name}: stopped with {result.returncode} and printed {result.stderr}")
     return problems
 

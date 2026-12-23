@@ -1,0 +1,731 @@
+// Reads and writes JSON.
+
+import std.collections;
+import std.texts;
+
+pub enum JsonKind
+{
+    Missing,
+    Null,
+    Boolean,
+    Number,
+    Text,
+    List,
+    Object,
+}
+
+/// What is wrong with a text, and at which byte of it.
+pub enum JsonError
+{
+    EndsTooEarly,
+    UnexpectedCharacter(usize position),
+    WrongText(usize position),
+    WrongNumber(usize position),
+    TooDeep(usize position),
+}
+
+/// Everything about one value. The values inside of a list or an object follow
+/// it, up to 'end'.
+struct Node
+{
+    JsonKind kind;
+    float64 number = 0;
+    usize textStart = 0;
+    usize textEnd = 0;
+    usize nameStart = 0;
+    usize nameEnd = 0;
+    usize end = 0;
+}
+
+uint32 deepestLevel = 512;
+
+/// What was read from a JSON text. It must be released, and its values cannot be
+/// used after that. Numbers that are too large for a 'float64' are errors.
+///
+/// ```crucio
+/// val document = try json.readJson("{\"name\": \"Ada\", \"years\": [1815, 1852]}");
+/// defer document.release();
+/// expect(document.root().member("name").text() == "Ada");
+/// expect(document.root().member("years").item(1).integer() == 1852);
+/// expect(document.root().member("address").member("city").isMissing());
+/// ```
+pub JsonError!JsonDocument readJson(string text)
+{
+    var document = JsonDocument
+    {
+        nodes = collections.List<Node>.create(),
+        texts = texts.TextBuilder.create(),
+    };
+    errdefer document.release();
+    var reader = JsonReader { text = text };
+    try reader.readValue(&var document, 0);
+    reader.skipSpaces();
+    if (reader.position < text.length)
+    {
+        fail .UnexpectedCharacter(reader.position);
+    }
+    return document;
+}
+
+pub resource struct JsonDocument
+{
+    collections.List<Node> nodes;
+    texts.TextBuilder texts;
+
+    pub JsonValue root(*self)
+    {
+        return JsonValue { nodes = self.nodes.items(), texts = self.texts.text(), index = 0 };
+    }
+
+    pub void release(self)
+    {
+        self.nodes.release();
+        self.texts.release();
+    }
+}
+
+/// A value in a document. Asking for something that is not there gives a value
+/// that is missing, so a whole path can be written without checks.
+pub struct JsonValue
+{
+    []Node nodes;
+    string texts;
+    usize index;
+
+    pub JsonKind kind(*self)
+    {
+        return if (self.index < self.nodes.length) self.nodes[self.index].kind else .Missing;
+    }
+
+    pub bool isMissing(*self)
+    {
+        return self.kind() == .Missing;
+    }
+
+    /// The text, or null if this is no text.
+    pub ?string text(*self)
+    {
+        if (self.kind() != .Text)
+        {
+            return null;
+        }
+        val node = &self.nodes[self.index];
+        return self.texts[node.textStart..node.textEnd];
+    }
+
+    pub ?float64 number(*self)
+    {
+        return if (self.kind() == .Number) self.nodes[self.index].number else null;
+    }
+
+    /// The number if it has no fraction and is small enough to be exact.
+    pub ?int64 integer(*self)
+    {
+        val value = self.number() ?? return null;
+        if (value < -9007199254740992.0 || value > 9007199254740992.0)
+        {
+            return null;
+        }
+        val whole = cast<int64>(value);
+        return if (cast<float64>(whole) == value) whole else null;
+    }
+
+    pub ?bool boolean(*self)
+    {
+        return if (self.kind() == .Boolean) self.nodes[self.index].number != 0 else null;
+    }
+
+    /// The value with this name in an object.
+    pub JsonValue member(*self, string name)
+    {
+        for (found in self.members())
+        {
+            if (found.name == name)
+            {
+                return found.value;
+            }
+        }
+        return self.missing();
+    }
+
+    /// The value at this place of a list, which is found by counting from the start.
+    pub JsonValue item(*self, usize place)
+    {
+        var usize count = 0;
+        for (found in self.items())
+        {
+            if (count == place)
+            {
+                return found;
+            }
+            count += 1;
+        }
+        return self.missing();
+    }
+
+    /// The values of a list, for a loop. Anything else has none.
+    pub JsonItems items(*self)
+    {
+        val isList = self.kind() == .List;
+        return JsonItems
+        {
+            nodes = self.nodes,
+            texts = self.texts,
+            position = self.index + 1,
+            end = if (isList) self.nodes[self.index].end else 0,
+        };
+    }
+
+    /// The names and values of an object, for a loop. Anything else has none.
+    pub JsonMembers members(*self)
+    {
+        val isObject = self.kind() == .Object;
+        return JsonMembers
+        {
+            nodes = self.nodes,
+            texts = self.texts,
+            position = self.index + 1,
+            end = if (isObject) self.nodes[self.index].end else 0,
+        };
+    }
+
+    JsonValue missing(*self)
+    {
+        return JsonValue { nodes = self.nodes, texts = self.texts, index = self.nodes.length };
+    }
+}
+
+pub struct JsonItems : Iterable<JsonValue>
+{
+    []Node nodes;
+    string texts;
+    usize position;
+    usize end;
+
+    pub ?JsonValue next(*var self)
+    {
+        if (self.position >= self.end)
+        {
+            return null;
+        }
+        val index = self.position;
+        self.position = self.nodes[index].end;
+        return JsonValue { nodes = self.nodes, texts = self.texts, index = index };
+    }
+}
+
+pub struct JsonMember
+{
+    pub string name;
+    pub JsonValue value;
+}
+
+pub struct JsonMembers : Iterable<JsonMember>
+{
+    []Node nodes;
+    string texts;
+    usize position;
+    usize end;
+
+    pub ?JsonMember next(*var self)
+    {
+        if (self.position >= self.end)
+        {
+            return null;
+        }
+        val index = self.position;
+        val node = &self.nodes[index];
+        self.position = node.end;
+        return JsonMember
+        {
+            name = self.texts[node.nameStart..node.nameEnd],
+            value = JsonValue { nodes = self.nodes, texts = self.texts, index = index },
+        };
+    }
+}
+
+// ------------------------------------------------------------ reading
+
+struct JsonReader
+{
+    string text;
+    usize position = 0;
+
+    void skipSpaces(*var self)
+    {
+        while (self.position < self.text.length)
+        {
+            val letter = self.text[self.position];
+            if (letter != ' ' && letter != '\n' && letter != '\r' && letter != '\t')
+            {
+                return;
+            }
+            self.position += 1;
+        }
+    }
+
+    JsonError!char8 nextLetter(*var self)
+    {
+        self.skipSpaces();
+        if (self.position == self.text.length)
+        {
+            fail .EndsTooEarly;
+        }
+        return self.text[self.position];
+    }
+
+    JsonError!void expectLetter(*var self, char8 wanted)
+    {
+        if (try self.nextLetter() != wanted)
+        {
+            fail .UnexpectedCharacter(self.position);
+        }
+        self.position += 1;
+    }
+
+    JsonError!void expectWord(*var self, string word)
+    {
+        val rest = self.text[self.position..];
+        if (!texts.startsWith(rest, word))
+        {
+            fail .UnexpectedCharacter(self.position);
+        }
+        self.position += word.length;
+    }
+
+    /// Adds a value and all that is in it to the document.
+    JsonError!void readValue(*var self, *var JsonDocument document, uint32 level)
+    {
+        val letter = try self.nextLetter();
+        if (level > deepestLevel)
+        {
+            fail .TooDeep(self.position);
+        }
+        val index = document.nodes.count();
+        var node = Node { kind = .Null };
+        switch (letter)
+        {
+            '{' =>
+            {
+                node.kind = .Object;
+                document.nodes.append(node);
+                try self.readMembers(document, level);
+            }
+            '[' =>
+            {
+                node.kind = .List;
+                document.nodes.append(node);
+                try self.readItems(document, level);
+            }
+            '"' =>
+            {
+                node.kind = .Text;
+                node.textStart = document.texts.length();
+                try self.readText(&var document.texts);
+                node.textEnd = document.texts.length();
+                document.nodes.append(node);
+            }
+            't' =>
+            {
+                try self.expectWord("true");
+                node.kind = .Boolean;
+                node.number = 1;
+                document.nodes.append(node);
+            }
+            'f' =>
+            {
+                try self.expectWord("false");
+                node.kind = .Boolean;
+                document.nodes.append(node);
+            }
+            'n' =>
+            {
+                try self.expectWord("null");
+                document.nodes.append(node);
+            }
+            else =>
+            {
+                node.kind = .Number;
+                node.number = try self.readNumber();
+                document.nodes.append(node);
+            }
+        }
+        document.nodes.mutableItems()[index].end = document.nodes.count();
+    }
+
+    JsonError!void readItems(*var self, *var JsonDocument document, uint32 level)
+    {
+        self.position += 1;
+        if (try self.nextLetter() == ']')
+        {
+            self.position += 1;
+            return;
+        }
+        while (true)
+        {
+            try self.readValue(document, level + 1);
+            if (try self.nextLetter() == ',')
+            {
+                self.position += 1;
+                continue;
+            }
+            return try self.expectLetter(']');
+        }
+    }
+
+    JsonError!void readMembers(*var self, *var JsonDocument document, uint32 level)
+    {
+        self.position += 1;
+        if (try self.nextLetter() == '}')
+        {
+            self.position += 1;
+            return;
+        }
+        while (true)
+        {
+            if (try self.nextLetter() != '"')
+            {
+                fail .UnexpectedCharacter(self.position);
+            }
+            val nameStart = document.texts.length();
+            try self.readText(&var document.texts);
+            val nameEnd = document.texts.length();
+            try self.expectLetter(':');
+            val index = document.nodes.count();
+            try self.readValue(document, level + 1);
+            val node = &var document.nodes.mutableItems()[index];
+            node.nameStart = nameStart;
+            node.nameEnd = nameEnd;
+            if (try self.nextLetter() == ',')
+            {
+                self.position += 1;
+                continue;
+            }
+            return try self.expectLetter('}');
+        }
+    }
+
+    /// Skips the digits here, of which there has to be one.
+    JsonError!void skipDigits(*var self, usize start)
+    {
+        val first = self.position;
+        while (self.position < self.text.length && texts.isAsciiDigit(self.text[self.position]))
+        {
+            self.position += 1;
+        }
+        if (self.position == first)
+        {
+            fail .WrongNumber(start);
+        }
+    }
+
+    bool skipLetter(*var self, char8 letter)
+    {
+        if (self.position < self.text.length && self.text[self.position] == letter)
+        {
+            self.position += 1;
+            return true;
+        }
+        return false;
+    }
+
+    JsonError!float64 readNumber(*var self)
+    {
+        val start = self.position;
+        val isNegative = self.skipLetter('-');
+        if (self.position == self.text.length || !texts.isAsciiDigit(self.text[self.position]))
+        {
+            fail if (isNegative) .WrongNumber(start) else .UnexpectedCharacter(start);
+        }
+        // Nothing can follow a zero at the start.
+        if (!self.skipLetter('0'))
+        {
+            try self.skipDigits(start);
+        }
+        if (self.skipLetter('.'))
+        {
+            try self.skipDigits(start);
+        }
+        if (self.skipLetter('e') || self.skipLetter('E'))
+        {
+            if (!self.skipLetter('+'))
+            {
+                _ = self.skipLetter('-');
+            }
+            try self.skipDigits(start);
+        }
+        return texts.readReal<float64>(self.text[start..self.position]) catch (_) { fail .WrongNumber(start); };
+    }
+
+    JsonError!uint32 readCodeUnit(*var self)
+    {
+        if (self.text.length - self.position < 4)
+        {
+            fail .EndsTooEarly;
+        }
+        val digits = self.text[self.position..self.position + 4];
+        for (digit in digits)
+        {
+            val letter = texts.toAsciiLowercase(digit);
+            if (!texts.isAsciiDigit(letter) && (letter < 'a' || letter > 'f'))
+            {
+                fail .WrongText(self.position);
+            }
+        }
+        val unit = texts.readIntegerWithBase<uint32>(digits, 16) catch (_) { fail .WrongText(self.position); };
+        self.position += 4;
+        return unit;
+    }
+
+    /// Reads a text in quotes, and adds it without them.
+    JsonError!void readText(*var self, *var texts.TextBuilder result)
+    {
+        self.position += 1;
+        while (true)
+        {
+            val start = self.position;
+            while (self.position < self.text.length && self.text[self.position] >= ' ' && self.text[self.position] != '"' && self.text[self.position] != '\\')
+            {
+                self.position += 1;
+            }
+            result.writeText(self.text[start..self.position]);
+            if (self.position == self.text.length)
+            {
+                fail .EndsTooEarly;
+            }
+            if (self.skipLetter('"'))
+            {
+                return;
+            }
+            if (!self.skipLetter('\\'))
+            {
+                fail .WrongText(self.position);
+            }
+            if (self.position == self.text.length)
+            {
+                fail .EndsTooEarly;
+            }
+            val letter = self.text[self.position];
+            self.position += 1;
+            switch (letter)
+            {
+                '"' => result.writeText("\""),
+                '\\' => result.writeText("\\"),
+                '/' => result.writeText("/"),
+                'b' => result.appendCharacter(cast<char32>(8)),
+                'f' => result.appendCharacter(cast<char32>(12)),
+                'n' => result.writeText("\n"),
+                'r' => result.writeText("\r"),
+                't' => result.writeText("\t"),
+                'u' =>
+                {
+                    result.appendCharacter(try self.readEscapedCharacter());
+                }
+                else =>
+                {
+                    fail .WrongText(self.position - 1);
+                }
+            }
+        }
+    }
+
+    /// Reads the digits after '\u'. Characters above U+FFFF are two of these.
+    JsonError!char32 readEscapedCharacter(*var self)
+    {
+        val unit = try self.readCodeUnit();
+        if (unit < 0xD800 || unit > 0xDFFF)
+        {
+            return cast<char32>(unit);
+        }
+        if (unit < 0xDC00 && texts.startsWith(self.text[self.position..], "\\u"))
+        {
+            val here = self.position;
+            self.position += 2;
+            val second = try self.readCodeUnit();
+            if (second >= 0xDC00 && second <= 0xDFFF)
+            {
+                return cast<char32>(0x10000 + ((unit & 0x3FF) << 10) + (second & 0x3FF));
+            }
+            self.position = here;
+        }
+        // Half of a character means nothing.
+        return cast<char32>(0xFFFD);
+    }
+}
+
+// ------------------------------------------------------------ writing
+
+/// Writes JSON into a text, with the commas where they belong. The one who calls
+/// it has to end everything that was started, and to write a name before each
+/// value in an object.
+///
+/// ```crucio
+/// import std.texts;
+///
+/// var output = texts.TextBuilder.create();
+/// defer output.release();
+/// var writer = json.JsonWriter.into(&var output);
+/// writer.startObject();
+/// writer.writeName("name");
+/// writer.writeText("Ada");
+/// writer.writeName("years");
+/// writer.startList();
+/// writer.writeInteger(1815);
+/// writer.writeInteger(1852);
+/// writer.endList();
+/// writer.endObject();
+/// expect(output.text() == "{\"name\":\"Ada\",\"years\":[1815,1852]}");
+/// ```
+pub struct JsonWriter
+{
+    *var texts.TextBuilder output;
+    bool needsComma = false;
+
+    pub Self into(*var texts.TextBuilder output)
+    {
+        return Self { output = output };
+    }
+
+    void startValue(*var self)
+    {
+        if (self.needsComma)
+        {
+            self.output.writeText(",");
+        }
+        self.needsComma = true;
+    }
+
+    pub void startObject(*var self)
+    {
+        self.startValue();
+        self.output.writeText("{");
+        self.needsComma = false;
+    }
+
+    pub void endObject(*var self)
+    {
+        self.output.writeText("}");
+        self.needsComma = true;
+    }
+
+    pub void startList(*var self)
+    {
+        self.startValue();
+        self.output.writeText("[");
+        self.needsComma = false;
+    }
+
+    pub void endList(*var self)
+    {
+        self.output.writeText("]");
+        self.needsComma = true;
+    }
+
+    /// Writes the name of the next value in an object.
+    pub void writeName(*var self, string name)
+    {
+        self.writeText(name);
+        self.output.writeText(":");
+        self.needsComma = false;
+    }
+
+    /// Bytes that are no UTF-8 stay as they are.
+    pub void writeText(*var self, string text)
+    {
+        self.startValue();
+        self.output.writeText("\"");
+        var usize start = 0;
+        for (i, letter in text)
+        {
+            if (letter >= ' ' && letter != '"' && letter != '\\')
+            {
+                continue;
+            }
+            self.output.writeText(text[start..i]);
+            start = i + 1;
+            switch (letter)
+            {
+                '"' => self.output.writeText("\\\""),
+                '\\' => self.output.writeText("\\\\"),
+                '\n' => self.output.writeText("\\n"),
+                '\r' => self.output.writeText("\\r"),
+                '\t' => self.output.writeText("\\t"),
+                else => self.output.append("\\u00{cast<uint8>(letter) >> 4:x}{cast<uint8>(letter) & 15:x}"),
+            }
+        }
+        self.output.writeText(text[start..]);
+        self.output.writeText("\"");
+    }
+
+    pub void writeInteger(*var self, int64 value)
+    {
+        self.startValue();
+        self.output.append("{value}");
+    }
+
+    /// JSON has no infinite numbers, so those become null.
+    pub void writeNumber(*var self, float64 value)
+    {
+        if (value - value != 0)
+        {
+            self.writeNull();
+            return;
+        }
+        self.startValue();
+        self.output.append("{value}");
+    }
+
+    pub void writeBoolean(*var self, bool value)
+    {
+        self.startValue();
+        self.output.writeText(if (value) "true" else "false");
+    }
+
+    pub void writeNull(*var self)
+    {
+        self.startValue();
+        self.output.writeText("null");
+    }
+
+    /// Copies a value from a document, with everything in it.
+    pub void writeValue(*var self, JsonValue value)
+    {
+        switch (value.kind())
+        {
+            .Missing, .Null => self.writeNull(),
+            .Boolean => self.writeBoolean(value.boolean() ?? false),
+            .Text => self.writeText(value.text() ?? ""),
+            .Number =>
+            {
+                val whole = value.integer();
+                if (whole != null)
+                {
+                    self.writeInteger(whole);
+                }
+                else
+                {
+                    self.writeNumber(value.number() ?? 0);
+                }
+            }
+            .List =>
+            {
+                self.startList();
+                for (item in value.items())
+                {
+                    self.writeValue(item);
+                }
+                self.endList();
+            }
+            .Object =>
+            {
+                self.startObject();
+                for (member in value.members())
+                {
+                    self.writeName(member.name);
+                    self.writeValue(member.value);
+                }
+                self.endObject();
+            }
+        }
+    }
+}

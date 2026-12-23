@@ -478,7 +478,7 @@ ParseError!int32 parseNumber(string text) {
 
 - Any enum can be an error type. `fail` leaves the function with an error, and `return` with a value.
 - `try x` gives the value of `x`, or leaves the function with its error.
-- `x catch (e) y` gives `y` on an error, and `e` is the error. `y` may be a block that leaves the function or loop.
+- `x catch (e) y` gives `y` on an error, and `e` is the error. `y` may also leave the function or loop, as in `x catch (_) return` or `x catch (e) fail .Broken(e)`, or be a block that does.
 - An error must be handled: a call that can fail is not a statement of its own. `_ = f();` ignores its error on purpose.
 - `!T` collects the errors the function can produce. If they come from several enums, `e` has the values of all of them, so one `switch` handles them all. A name that two of the enums share needs `else`.
 - A function type, interface method or recursive function must name its error type.
@@ -832,6 +832,18 @@ Times and durations are `int64` numbers of nanoseconds, so `5 * time.second` is 
 | `exitProgram(code)` | Ends the program without running what `defer` says |
 | `runProgram(command)` | Runs another program and gives its exit code. `command` has its name and its arguments as separate texts, and no shell reads them |
 | `runProgramForOutput(command)` | The same, and keeps what it writes as `output()` |
+| `startProgram(command, options)` | Starts a program and does not wait for it. The options connect its input and output to this program, and say in which folder it works. It has `input`, `output`, `closeInput()`, `stop()` and `waitForEnd()` |
+
+### JSON
+
+```crucio-statements
+val document = try json.readJson(text);
+defer document.release();
+val city = document.root().member("address").member("city").text() ?? "unknown";
+for (year in document.root().member("years").items()) { use(year.integer() ?? 0); }
+```
+
+`std.json` reads a text into a `JsonDocument`. Asking a value for something that it does not have gives one that is missing, and `text()`, `integer()`, `number()` and `boolean()` give `null` if a value is something else. `JsonWriter` writes JSON into a `TextBuilder`.
 
 ### Mathematics
 

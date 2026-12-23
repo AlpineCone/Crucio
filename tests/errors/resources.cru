@@ -124,4 +124,12 @@ void nullable(?File a) {
 void both(?File a) { if (a != null && a.id == 3) { a.close(); } }          // error: 'a' is a resource and is not used up on every path
 T twin<T>(T a) { _ = a; return a; }                        // error: this resource is not used up // error: 'a' has already been used up
 T largest<T>(T a, T b) { return a; }                       // error: the resource 'b' is not used up when this leaves
+enum Trouble { Any }
+Trouble!int32 risky() { fail .Any; }
+int32 leavesAfterCatch() {
+    val file = make();
+    val x = risky() catch (_) return 2;                    // error: the resource 'file' is not used up when this leaves
+    file.close();
+    return x;
+}
 int32 main() { return 0; }

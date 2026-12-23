@@ -89,6 +89,9 @@ jobs:
       - name: Lists and maps against those of Python
         if: "!cancelled() && steps.build.outcome == 'success'"
         run: $PYTHON tests/containers.py $CRUCIO 24
+      - name: JSON against that of Python
+        if: "!cancelled() && steps.build.outcome == 'success'"
+        run: $PYTHON tests/jsonTexts.py $CRUCIO
       - name: Mathematics and texts against Python
         if: "!cancelled() && steps.build.outcome == 'success'"
         run: $PYTHON tests/mathematics.py $CRUCIO 120

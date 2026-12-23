@@ -22,7 +22,7 @@ The compiler builds and runs programs. What works so far:
 - `crucio format` for the usual style, and `crucio doc` for web pages from the comments, with samples that `crucio test` runs
 - Projects with several outputs and targets, and packages from folders and Git repositories. `crucio create hello` makes a project
 - Threads, locks and atomics in `std.threads` and `std.atomics`
-- `std.files`, `std.time` and `std.processes` on Linux, macOS and Windows
+- `std.files`, `std.time` and `std.processes` on Linux, macOS and Windows, and `std.json`
 - `std.mathematics` and `std.texts`, loops over iterators, and generic code for numbers
 - Lists, maps and sets in `std.collections`, and allocators in `std.memory`. Debug builds find memory that is released twice, never released, or written to after its end
 - `import c` for C headers, read by the built-in Clang, and C and C++ files in the same program: `crucio run table.cpp main.cru`
@@ -77,6 +77,7 @@ python tests/documentation.py build/crucio   # crucio doc
 python tests/languageServer.py build/crucio  # crucio language-server, also with broken code
 python tests/arithmetic.py build/crucio      # integer arithmetic against exact results
 python tests/formatting.py build/crucio      # numbers as text against exact results
+python tests/jsonTexts.py build/crucio      # JSON against that of Python
 python tests/containers.py build/crucio     # lists, maps and sets against those of Python
 python tests/mathematics.py build/crucio    # std.mathematics and std.texts against Python
 python tests/interop.py build/crucio         # random structs between C and Crucio

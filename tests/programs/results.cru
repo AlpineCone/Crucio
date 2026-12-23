@@ -22,6 +22,10 @@ FileError!void open(int32 n) {
     if (n == 0) { fail .Missing; }
     if (n == 1) { fail FileError.Denied; }
 }
+int32 orReturn(string text) {
+    val n = parse(text) catch (e) return if (e == .Empty) 1000 else 20;
+    return n - 1;
+}
 !Pair both(string a, int32 n) {
     try open(n);
     val x = try sum(a, "1");
@@ -91,6 +95,11 @@ ParseError!Pair pairs(int32 n) {
     number(kept catch (e) 0);                    // output: 77
     var ParseError!int32 later = 5;
     later = parse("");
+    for (text in ["1", "2", "x", "3"]) {
+        val n = parse(text) catch (_) break;
+        number(n); // output: 1 2
+    }
+    number(orReturn("5") + orReturn("") + orReturn("y")); // output: 1024
     number(later catch (e) if (e == .Empty) 1 else 2); // output: 1
     try nothing();
 }

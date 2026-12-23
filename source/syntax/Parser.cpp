@@ -636,7 +636,7 @@ private:
             auto* node = make<CatchExpr>();
             node->value = value;
             node->error = parseErrorName();
-            node->fallback = at(TokenKind::LeftBrace) ? parseBlock() : parseExpr();
+            node->fallback = at(TokenKind::LeftBrace) ? parseBlock() : startsJump() ? parseJump() : parseExpr();
             return finish(node, first);
         }
         return value;
@@ -1274,10 +1274,14 @@ private:
             auto* node = make<CatchExpr>();
             node->value = value;
             node->error = parseErrorName();
-            if (!at(TokenKind::LeftBrace)) {
-                errorExpected("'{'", "the result of this call is not used, so handle the error in a block");
+            if (startsJump()) {
+                node->fallback = parseJump();
+            } else {
+                if (!at(TokenKind::LeftBrace)) {
+                    errorExpected("'{'", "the result of this call is not used, so handle the error in a block");
+                }
+                node->fallback = parseBlock();
             }
-            node->fallback = parseBlock();
             value = finish(node, first);
         }
         auto* node = make<CallStmt>();
