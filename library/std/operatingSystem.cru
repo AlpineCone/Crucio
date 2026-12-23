@@ -6,7 +6,7 @@ import std.texts;
 extern "C"
 {
     isize write(int32 file, *void data, usize size);
-    int32 _write(int32 file, *void data, uint32 size);
+    int32 WriteFile(isize handle, *void data, uint32 size, *var uint32 doneSize, ?*void overlapped);
 
     *var int32 __errno_location();
     *var int32 __error();
@@ -86,7 +86,8 @@ pub bool readFromWindowsConsole(*var texts.TextBuilder line)
 
 var bool isConsolePrepared = false;
 
-/// Writes all of the text to a file that is open. Returns false if that fails.
+/// Writes all of the text to the output or the error output, exactly as it is.
+/// Returns false if that fails.
 pub bool writeTextToFile(int32 fileNumber, string text)
 {
     comptime if (target.operatingSystem == .Windows)
@@ -106,7 +107,13 @@ pub bool writeTextToFile(int32 fileNumber, string text)
         var isize writtenSize = 0;
         comptime if (target.operatingSystem == .Windows)
         {
-            writtenSize = unsafe _write(fileNumber, remainingText.pointer, cast<uint32>(chunkSize));
+            // The C library would turn every '\n' into two characters.
+            val handle = GetStdHandle(if (fileNumber == standardErrorOutput) 0xFFFF_FFF4 else 0xFFFF_FFF5);
+            var uint32 doneSize = 0;
+            if (unsafe WriteFile(handle, remainingText.pointer, cast<uint32>(chunkSize), &var doneSize, null) != 0)
+            {
+                writtenSize = cast<isize>(doneSize);
+            }
         }
         else
         {

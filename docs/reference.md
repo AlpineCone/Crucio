@@ -727,7 +727,7 @@ Names in the standard library are whole words that say what something does.
 
 | In `std.console` | |
 | --- | --- |
-| `printLine(text)` | Writes a line to the output of the program |
+| `printLine(text)` | Writes a line to the output of the program. A line ends with `\n` on every system |
 | `print(text)` | Writes without starting a new line after it |
 | `printErrorLine(text)` | Writes a line where programs report problems |
 | `readLine()` | The next line of the input as a `TextBuilder`, or `null` at the end |
