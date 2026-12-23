@@ -18,6 +18,7 @@ The compiler builds and runs programs. What works so far:
 - Text with values, such as `"{name} is {age}"`, written exactly and without allocating, and the first modules of the standard library: `std.console`, `std.textBuffers` and `std.operatingSystem`
 - `test` blocks and `crucio test`
 - `crucio language-server` for editors: errors while writing, suggestions, documentation, definitions, uses and renaming, also across C headers
+- `--find-races` to find data races, on Linux
 - `crucio format` for the usual style, and `crucio doc` for web pages from the comments, with samples that `crucio test` runs
 - Projects with several outputs and targets, and packages from folders and Git repositories. `crucio create hello` makes a project
 - Threads, locks and atomics in `std.threads` and `std.atomics`
@@ -38,8 +39,6 @@ The compiler builds and runs programs. What works so far:
 - Structs, unions and vectors by value between C and Crucio, also in callbacks, and the bit-fields of C
 - Programs without an operating system, with `--linker-script`
 - Debug information with types and variables, for GDB, LLDB and Visual Studio
-
-One part of the reference is still missing: thread sanitizer builds.
 
 From C headers, `long double` on x86-64, atomic types and function pointers with `...` cannot be used yet.
 

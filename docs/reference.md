@@ -1,6 +1,6 @@
 # Crucio language reference
 
-The compiler does everything in this document except for thread sanitizer builds. The [README](../README.md) lists smaller gaps.
+The compiler does everything in this document. The [README](../README.md) lists smaller gaps.
 
 [grammar.lark](grammar.lark) is the formal grammar. It decides what parses, and this document decides what a program that parses means. `tools/check_grammar.py` checks that every sample here parses in exactly one way.
 
@@ -546,7 +546,7 @@ A `switch` that gives the data of a variant a name moves it out of the enum. In 
 | Index out of range, overflow, bad cast, division by zero | Trap |
 | Use after free through another pointer or slice | **Not prevented.** The debug allocator catches most cases |
 | Enum given another value through a second pointer, while a `switch` arm holds a pointer into it | **Not prevented** |
-| Data race | **Not prevented.** Thread sanitizer builds find them |
+| Data race | **Not prevented.** [`--find-races`](#178-finding-data-races) finds them |
 | Leaked memory held through a plain pointer | **Not prevented.** The debug allocator reports it |
 
 ### 9.2 Scoped pointers
@@ -1219,6 +1219,16 @@ pub struct Plant {
 - It also gives colors, outlines, folding, signatures of functions, and the style of `crucio format`.
 
 Code that the compiler leaves out, such as the other branch of a `comptime if`, is not looked at. So names in it are not found or changed.
+
+### 17.8 Finding data races
+
+`--find-races` makes a program that watches its memory while it runs, and reports when two threads use the same place at the same time and at least one of them writes. It shows both places in the code, and where the thread was started.
+
+```
+crucio run --find-races main.cru
+```
+
+Such a program is several times slower. This works on Linux only, with the library `libtsan` that comes with GCC, and also watches the C and C++ files of the program.
 
 ## 18. Hardware access
 

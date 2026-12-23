@@ -18,6 +18,7 @@
 #include <llvm/Linker/Linker.h>
 #include <llvm/MC/TargetRegistry.h>
 #include <llvm/Passes/PassBuilder.h>
+#include <llvm/Transforms/Instrumentation/ThreadSanitizer.h>
 #include <llvm/Support/FileSystem.h>
 #include <llvm/Support/Path.h>
 #include <llvm/Support/TargetSelect.h>
@@ -3180,7 +3181,8 @@ private:
     Value* allocateSize() { return llvm::IRBuilder<>(allocations).CreateAlloca(sizeType); }
 };
 
-void optimize(llvm::Module& module, llvm::TargetMachine& target, BuildMode mode) {
+void optimize(llvm::Module& module, llvm::TargetMachine& target, const TargetOptions& options) {
+    const BuildMode mode = options.mode;
     llvm::LoopAnalysisManager loops;
     llvm::FunctionAnalysisManager functions;
     llvm::CGSCCAnalysisManager components;
@@ -3195,6 +3197,15 @@ void optimize(llvm::Module& module, llvm::TargetMachine& target, BuildMode mode)
     llvm::ModulePassManager pipeline = mode == BuildMode::Debug ? passes.buildO0DefaultPipeline(Level::O0)
                                        : passes.buildPerModuleDefaultPipeline(
                                              mode == BuildMode::ReleaseFast ? Level::O3 : Level::O2);
+    if (options.findsRaces) {
+        for (llvm::Function& function : module) {
+            if (!function.isDeclaration() && !function.hasFnAttribute(llvm::Attribute::Naked)) {
+                function.addFnAttr(llvm::Attribute::SanitizeThread);
+            }
+        }
+        pipeline.addPass(llvm::ModuleThreadSanitizerPass());
+        pipeline.addPass(llvm::createModuleToFunctionPassAdaptor(llvm::ThreadSanitizerPass()));
+    }
     pipeline.run(module, modules);
 }
 
@@ -3268,6 +3279,7 @@ std::unique_ptr<llvm::TargetMachine> createTarget(const TargetOptions& options, 
     // The oldest processors that systems still support.
     const char* processor = triple.isX86() ? "x86-64" : triple.isOSDarwin() ? "apple-m1" : "generic";
     llvm::TargetOptions machineOptions;
+    machineOptions.UseInitArray = true; // Systems do not run the older `.ctors` any more.
     machineOptions.FunctionSections = true;
     machineOptions.DataSections = true;
     return std::unique_ptr<llvm::TargetMachine>(target->createTargetMachine(
@@ -3311,7 +3323,7 @@ std::unique_ptr<llvm::Module> generate(const Program& program, llvm::LLVMContext
         }
         generator.finishCalls(*module);
     }
-    optimize(*module, target, options.mode);
+    optimize(*module, target, options);
     return module;
 }
 

@@ -12,6 +12,7 @@ build of another kind are left out then.
 """
 
 import concurrent.futures
+import glob
 import os
 import pathlib
 import platform
@@ -331,6 +332,22 @@ def header():
     return problems
 
 
+def races(mode):
+    """`--find-races` reports a race, and nothing in a program that has none."""
+    problems = []
+    for name, has_race in (("races/race.cru", True), ("programs/threads.cru", False)):
+        with tempfile.TemporaryDirectory() as folder:
+            program = os.path.join(folder, "program")
+            result = crucio("build", "--find-races", "--mode", mode, "-o", program, TESTS / name)
+            if result.returncode != 0:
+                return [result.stderr]
+            # The library needs addresses that are not too random.
+            result = subprocess.run(["setarch", "-R", program], capture_output=True, text=True, timeout=60)
+        if ("data race" in result.stderr) != has_race or (has_race and "race.cru:1" not in result.stderr):
+            problems.append(f"{name}: stopped with {result.returncode} and printed {result.stderr}")
+    return problems
+
+
 def main():
     jobs = {}
     if options:
@@ -366,6 +383,9 @@ def main():
             for mode in MODES[:2]:
                 jobs[f"without a system ({mode})"] = (bare, mode)
             jobs["debugger"] = (debugger,)
+            if system == "Linux" and glob.glob("/usr/lib/gcc/*/*/libtsan.so"):
+                for mode in MODES[:2]:
+                    jobs[f"races ({mode})"] = (races, mode)
             jobs["libraries (header)"] = (header,)
         chosen = {name: pool.submit(*job) for name, job in jobs.items() if wanted in name}
         failed = 0

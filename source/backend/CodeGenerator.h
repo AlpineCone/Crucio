@@ -26,6 +26,7 @@ struct TargetOptions {
     BuildMode mode = BuildMode::Debug;
     OutputKind kind = OutputKind::Executable;
     bool hasDebugInfo = false; ///< Also in the release modes. Debug builds always have it.
+    bool findsRaces = false; ///< Every access to memory is watched while the program runs.
     bool runsTests = false; ///< The program runs its tests instead of `main`.
 };
 

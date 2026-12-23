@@ -234,6 +234,9 @@ bool link(const LinkOptions& options, const llvm::Triple& triple, std::string& p
     if (!options.script.empty()) {
         arguments.insert(arguments.end(), {"-Xlinker", "-T", "-Xlinker", options.script});
     }
+    if (options.findsRaces) {
+        arguments.push_back("-ltsan"); // Comes with GCC. It has to be the first library.
+    }
     arguments.insert(arguments.end(), options.objects.begin(), options.objects.end());
     for (const std::string& library : options.libraries) {
         arguments.push_back("-l" + library);

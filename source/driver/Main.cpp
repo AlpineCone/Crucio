@@ -52,6 +52,8 @@ constexpr std::string_view usage =
     "options for build, run and test:\n"
     "  --mode <mode>    debug (the default), release-safe or release-fast\n"
     "  --debug-info     let debuggers show the code of release modes too\n"
+    "  --find-races     watch the memory of the program, and report when threads use it at the\n"
+    "                   same time. Only on Linux, with 'libtsan', which comes with GCC\n"
     "  -l<name>         link with a C library\n"
     "  -I<folder>       look for C headers here too\n"
     "  -D<name>=<value> define a macro for C\n"

@@ -146,6 +146,9 @@ bool compileC(const std::string& source, const COptions& options, const TargetOp
     if (target.hasDebugInfo) {
         flags.push_back("-g");
     }
+    if (target.findsRaces) {
+        flags.push_back("-fsanitize=thread");
+    }
     if (target.kind != OutputKind::Executable && llvm::Triple(options.triple).getOS() != llvm::Triple::UnknownOS && !llvm::StringRef(options.triple).contains("windows")) {
         flags.push_back("-fPIC");
     }

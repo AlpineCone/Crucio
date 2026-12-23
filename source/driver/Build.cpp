@@ -70,6 +70,11 @@ bool parseOptions(const std::vector<std::string>& arguments, bool runs, Options&
             options.target.hasDebugInfo = true;
             continue;
         }
+        if (argument == "--find-races") {
+            options.target.findsRaces = true;
+            options.target.hasDebugInfo = true; // The report shows places in the code.
+            continue;
+        }
         if (argument == "--self-contained") {
             options.isSelfContained = true;
             continue;
@@ -292,6 +297,9 @@ bool compile(Options& options) {
         module->print(stream, nullptr);
         return true;
     }
+    if (options.target.findsRaces && (!target->getTargetTriple().isOSLinux() || options.isSelfContained)) {
+        return fail("'--find-races' works only on Linux, and together with the C library of the system");
+    }
     if (options.target.kind == OutputKind::Object) {
         return writeObject(*module, *target, options.output, problem) || fail(problem);
     }
@@ -346,6 +354,7 @@ bool compile(Options& options) {
                fail("cannot write '" + options.output + "': " + problem);
     }
     linking.isSelfContained = options.isSelfContained;
+    linking.findsRaces = options.target.findsRaces;
     linking.isShared = options.target.kind == OutputKind::SharedLibrary;
     linking.libraries = options.libraries;
     if (!target->getTargetTriple().isOSWindows() && program.target.hasSystem()) {

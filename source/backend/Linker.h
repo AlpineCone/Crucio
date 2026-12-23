@@ -16,6 +16,7 @@ struct LinkOptions {
     bool keepsDebugInfo = false;
     bool usesCpp = false; ///< Whether the C++ library is needed.
     bool isShared = false; ///< Whether this makes a shared library.
+    bool findsRaces = false; ///< Whether the program needs the library that watches its memory.
     bool isSelfContained = false; ///< Whether nothing comes from the system.
 };
 
