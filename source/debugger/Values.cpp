@@ -933,7 +933,9 @@ private:
     /// `list.count()` and the like, which the debugger answers itself.
     std::optional<DebugValue> count(const MemberExpr& callee) {
         const std::string_view name = callee.name.text;
-        std::optional<DebugValue> base = name == "count" || name == "length" || name == "isEmpty" ? compute(callee.base) : std::nullopt;
+        const bool isContent = name == "text" || name == "items";
+        const bool isKnown = isContent || name == "count" || name == "length" || name == "isEmpty";
+        std::optional<DebugValue> base = isKnown ? compute(callee.base) : std::nullopt;
         base = base ? behind(std::move(*base)) : base;
         const std::string_view library = base ? libraryName(base->type) : "";
         if (library.empty()) {
@@ -944,6 +946,9 @@ private:
                                                                                        : *base);
         if (!row) {
             return fail("the debugger cannot call functions");
+        }
+        if (isContent) {
+            return base; // It looks the same.
         }
         return name == "isEmpty" ? std::optional(truth(row->count == 0)) : make(whole(static_cast<int64_t>(row->count)), values.program.types.usize);
     }

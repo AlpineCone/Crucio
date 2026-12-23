@@ -2,11 +2,14 @@
 
 import std.collections;
 import std.files;
+import std.mathematics;
 import std.processes;
 import std.texts;
 import assistant;
+import breakpoints;
 import commands;
 import connections;
+import debugging;
 import documents;
 import editor;
 import fileTree;
@@ -30,6 +33,7 @@ pub enum BottomPage
     Output,
     Uses,
     Search,
+    Debugger,
 }
 
 /// A window in the middle that asks for something.
@@ -49,6 +53,8 @@ pub enum Dialog
     LeaveChanged, // Another project, or none, comes next.
     Settings,
     GoTo,
+    BreakpointCondition,
+    BreakpointMessage,
     About,
 }
 
@@ -60,7 +66,7 @@ pub enum BuildMode
 
     pub string title(*self)
     {
-        return switch (*self) { .Debug => "Debug", .ReleaseSafe => "Release, safe", .ReleaseFast => "Release, fast" };
+        return switch (*self) { .Debug => "Debug build", .ReleaseSafe => "Safe release", .ReleaseFast => "Fast release" };
     }
 
     pub string option(*self)
@@ -85,6 +91,16 @@ pub resource struct Workbench
     // One or none of each.
     collections.List<assistant.Assistant> assistants;
     collections.List<connections.Connection> running;
+    collections.List<debugging.Session> debuggers;
+    pub breakpoints.Breakpoints breakpoints;
+    /// The line that the menu or the dialog is about.
+    pub usize chosenLine = 0;
+    /// Expressions whose values are shown.
+    pub texts.TextList watched;
+    /// The keys of the rows with variables whose parts are shown.
+    texts.TextList openedRows;
+    /// Whether the window should come to the front.
+    pub bool wantsAttention = false;
     pub texts.TextBuilder output;
     pub BottomPage bottomPage = .Problems;
     pub bool showsFiles = true;
@@ -134,6 +150,10 @@ pub resource struct Workbench
             openFiles = collections.List<editor.OpenFile>.create(),
             assistants = collections.List<assistant.Assistant>.create(),
             running = collections.List<connections.Connection>.create(),
+            debuggers = collections.List<debugging.Session>.create(),
+            breakpoints = breakpoints.Breakpoints.create(),
+            watched = texts.TextList.create(),
+            openedRows = texts.TextList.create(),
             output = texts.TextBuilder.create(),
             dialogText = documents.Document.create("", ""),
             dialogPath = texts.TextBuilder.create(),
@@ -168,6 +188,10 @@ pub resource struct Workbench
             program.stop();
             _ = program.finish();
         });
+        self.debuggers.releaseEach(void(debugging.Session each) { each.release(); });
+        self.breakpoints.release();
+        self.watched.release();
+        self.openedRows.release();
         self.output.release();
         self.dialogText.release();
         self.dialogPath.release();
@@ -198,6 +222,12 @@ pub resource struct Workbench
         return if (self.assistants.isEmpty()) [] else self.assistants.items()[0].problems.items();
     }
 
+    /// The program that is debugged, if there is one.
+    pub ?*var debugging.Session debugger(*var self)
+    {
+        return if (self.debuggers.isEmpty()) null else &var self.debuggers.mutableItems()[0];
+    }
+
     /// How much of the window the panel at the bottom takes.
     pub float32 shownBottomHeight(*self)
     {
@@ -206,7 +236,7 @@ pub resource struct Workbench
 
     pub bool isRunning(*self)
     {
-        return !self.running.isEmpty();
+        return !self.running.isEmpty() || !self.debuggers.isEmpty();
     }
 
     pub void say(*var self, string text)
@@ -244,7 +274,7 @@ pub resource struct Workbench
     /// Without a path, the page with all projects comes back.
     void openFolder(*var self, string path)
     {
-        val copy = withSlashes(path);
+        val copy = assistant.withSlashes(path);
         defer copy.release();
         self.folderText.clear();
         self.folderText.writeText(copy.text());
@@ -567,6 +597,12 @@ pub resource struct Workbench
 
     pub void stopProgram(*var self)
     {
+        val session = self.debuggers.removeLast();
+        if (session != null)
+        {
+            session.release();
+            self.output.writeText("\n> stopped\n");
+        }
         if (self.running.isEmpty())
         {
             return;
@@ -598,11 +634,142 @@ pub resource struct Workbench
 
     pub void writeToProgram(*var self, string text)
     {
+        val session = self.debugger();
+        if (session != null)
+        {
+            self.output.writeText(text);
+            session.typeText(text);
+        }
         if (!self.running.isEmpty())
         {
             self.output.writeText(text);
             _ = self.running.mutableItems()[0].write(text);
         }
+    }
+
+    // -------------------------------------------------------- debugging
+
+    void startDebugger(*var self)
+    {
+        self.stopProgram();
+        self.saveAll();
+        self.output.clear();
+        self.bottomPage = .Debugger;
+        self.showsBottom = true;
+        // There is more to see than in the other pages.
+        self.settings.bottomHeight = mathematics.maximumOf<float32>(self.settings.bottomHeight, 280);
+        var program = assistant.copyOf(self.folder());
+        defer program.release();
+        program.writeText("/project.cru");
+        if (!files.isFile(program.text()))
+        {
+            val file = self.currentFile() ?? return;
+            program.clear();
+            program.writeText(file.document.path());
+        }
+        self.output.writeText("> crucio run, with the debugger\n");
+        val started = debugging.Session.start(self.compiler.text(), self.folder(), program.text(), self.onChange) catch (_)
+        {
+            self.output.writeText("The compiler cannot be started.\n");
+            return;
+        };
+        self.debuggers.append(started);
+    }
+
+    /// Reads what the debugger says, and shows where the program stopped.
+    pub void talkToDebugger(*var self)
+    {
+        for (*var file in &var self.openFiles.mutableItems()[..])
+        {
+            self.breakpoints.follow(file.document.path(), file.document.lineChanges.items());
+            file.document.lineChanges.clear();
+        }
+        val session = self.debugger() ?? return;
+        val length = self.output.length();
+        session.receive(&var self.breakpoints, self.watched.items(), self.openedRows.items(), &var self.output);
+        if (session.message.length() > 0)
+        {
+            self.say(session.message.text());
+            session.message.clear();
+        }
+        if (session.hasStopped)
+        {
+            session.hasStopped = false;
+            self.bottomPage = .Debugger;
+            self.showsBottom = true;
+            self.wantsAttention = true;
+            self.chooseCall(0);
+        }
+        if (session.state == .Ended)
+        {
+            val code = session.result();
+            val ended = self.debuggers.removeLast() ?? return;
+            ended.release();
+            self.bottomPage = .Output;
+            if (code == 0)
+            {
+                self.output.writeText("\n> done\n");
+            }
+            else
+            {
+                self.output.append("\n> ended with {code}\n");
+            }
+        }
+        else if (session.state == .Running && self.output.length() != length && self.bottomPage == .Debugger)
+        {
+            self.bottomPage = .Output;
+        }
+    }
+
+    /// Shows a call of the program that stands still, and its variables.
+    pub void chooseCall(*var self, usize index)
+    {
+        val session = self.debugger() ?? return;
+        if (session.currentCall != index)
+        {
+            session.chooseCall(index, self.watched.items(), self.openedRows.items());
+        }
+        val call = session.shownCall() ?? return;
+        val path = assistant.copyOf(call.path());
+        defer path.release();
+        self.goTo(path.text(), call.place, call.place);
+    }
+
+    /// Shows or hides the parts of a variable.
+    pub void toggleRow(*var self, string key)
+    {
+        val place = collections.positionOfItem(self.openedRows.items(), key);
+        if (place != null)
+        {
+            self.openedRows.removeAt(place);
+        }
+        else
+        {
+            self.openedRows.append(key);
+        }
+        self.refreshVariables();
+    }
+
+    pub void refreshVariables(*var self)
+    {
+        val session = self.debugger() ?? return;
+        session.refresh(self.watched.items(), self.openedRows.items());
+    }
+
+    /// Tells the debugger about the breakpoints of a file, after they have changed.
+    pub void sendBreakpoints(*var self, string path)
+    {
+        val session = self.debugger() ?? return;
+        if (session.state != .Starting)
+        {
+            session.sendBreakpoints(path, &self.breakpoints);
+        }
+    }
+
+    pub void toggleBreakpoint(*var self, string path, usize line)
+    {
+        self.breakpoints.toggle(path, line);
+        self.sendBreakpoints(path);
     }
 
     // -------------------------------------------------------- commands
@@ -633,7 +800,11 @@ pub resource struct Workbench
             .SaveAll => self.hasChanges(),
             .Undo => self.canUndoOrRedo(true),
             .Redo => self.canUndoOrRedo(false),
-            .Run, .Test, .Build => self.currentFile() != null || self.folder().length > 0,
+            .Continue, .StepOver, .StepInto, .StepOut => self.isStopped(),
+            .Pause => self.isDebugging() && !self.isStopped(),
+            .ToggleBreakpoint, .BreakpointCondition, .BreakpointMessage => self.canHaveBreakpoints(),
+            .RemoveBreakpoints => !self.breakpoints.all.isEmpty(),
+            .Run, .Debug, .Test, .Build => self.currentFile() != null || self.folder().length > 0,
             .Stop => self.isRunning(),
             else => true,
         };
@@ -649,6 +820,23 @@ pub resource struct Workbench
             .ToggleColors => theme.isLight,
             else => false,
         };
+    }
+
+    pub bool isDebugging(*self)
+    {
+        return !self.debuggers.isEmpty();
+    }
+
+    /// Whether a program is debugged and stands still now.
+    pub bool isStopped(*self)
+    {
+        return self.isDebugging() && self.debuggers.items()[0].state == .Stopped;
+    }
+
+    bool canHaveBreakpoints(*var self)
+    {
+        val file = self.currentFile() ?? return false;
+        return isCrucio(file.document.path());
     }
 
     bool canChangeFile(*var self)
@@ -727,7 +915,40 @@ pub resource struct Workbench
                 theme.choosePalette(if (theme.isLight) .Dark else .Light);
                 self.settings.save();
             }
-            .Run => self.runCompiler("run", ""),
+            // The key that starts a program also lets it go on.
+            .Run =>
+            {
+                if (self.isStopped())
+                {
+                    self.stepOn("continue");
+                }
+                else
+                {
+                    self.runCompiler("run", "");
+                }
+            }
+            .Debug =>
+            {
+                if (self.isStopped())
+                {
+                    self.stepOn("continue");
+                }
+                else
+                {
+                    self.startDebugger();
+                }
+            }
+            .Continue => self.stepOn("continue"),
+            .StepOver => self.stepOn("next"),
+            .StepInto => self.stepOn("stepIn"),
+            .StepOut => self.stepOn("stepOut"),
+            .Pause =>
+            {
+                val session = self.debugger() ?? return;
+                session.pause();
+                self.say("The program stops at the next line that it runs.");
+            }
+            .RemoveBreakpoints => self.removeBreakpoints(),
             .Test => self.runCompiler("test", ""),
             .Build => self.runCompiler("build", ""),
             .Stop => self.stopProgram(),
@@ -764,6 +985,23 @@ pub resource struct Workbench
         }
     }
 
+    void stepOn(*var self, string way)
+    {
+        val session = self.debugger() ?? return;
+        session.go(way);
+    }
+
+    void removeBreakpoints(*var self)
+    {
+        while (!self.breakpoints.all.isEmpty())
+        {
+            val path = assistant.copyOf(self.breakpoints.all.items()[0].path());
+            defer path.release();
+            self.breakpoints.movePath(path.text(), "");
+            self.sendBreakpoints(path.text());
+        }
+    }
+
     /// Shows the page that searches in all files, for what is selected.
     void findEverywhere(*var self)
     {
@@ -786,7 +1024,7 @@ pub resource struct Workbench
         val document = &var file.document;
         val place = document.placeOf(document.cursor);
         val helper = self.helper();
-        file.showsCursor = true;
+        file.showsCursor = command != .BreakpointCondition && command != .BreakpointMessage && command != .ToggleBreakpoint;
         switch (command)
         {
             .Undo => document.undo(),
@@ -821,6 +1059,15 @@ pub resource struct Workbench
                 self.findText.selectAll();
             }
             .ToggleComment => document.toggleComments(),
+            .ToggleBreakpoint => self.toggleBreakpoint(document.path(), place.line),
+            .BreakpointCondition, .BreakpointMessage =>
+            {
+                val isCondition = command == .BreakpointCondition;
+                val known = self.breakpoints.find(document.path(), self.chosenLine);
+                val text = assistant.copyOf(if (known == null) "" else if (isCondition) known.condition.text() else known.message.text());
+                defer text.release();
+                self.ask(if (isCondition) .BreakpointCondition else .BreakpointMessage, document.path(), text.text());
+            }
             .FormatFile =>
             {
                 if (helper != null)
@@ -1108,6 +1355,15 @@ pub resource struct Workbench
                 val helper = self.helper() ?? return;
                 helper.rename(path.text(), file.document.placeOf(file.document.cursor), name);
             }
+            .BreakpointCondition, .BreakpointMessage =>
+            {
+                val breakpoint = self.breakpoints.add(path.text(), self.chosenLine);
+                val changed = if (dialog == .BreakpointCondition) &var breakpoint.condition else &var breakpoint.message;
+                changed.clear();
+                changed.writeText(name);
+                breakpoint.isEnabled = true;
+                self.sendBreakpoints(path.text());
+            }
             .OpenFolder => self.changeFolder(self.browsedFolder.text()),
             .NewProject => self.createProject(name),
             .CloseChanged =>
@@ -1178,6 +1434,7 @@ pub resource struct Workbench
                 self.moveOpenFile(file, path, newPath.text());
             }
         }
+        self.breakpoints.movePath(path, newPath.text());
         self.noticeFiles(path);
         self.tree.refresh();
         return true;
@@ -1202,6 +1459,7 @@ pub resource struct Workbench
                     self.closeFile(i);
                 }
             }
+            self.breakpoints.movePath(path, "");
             self.noticeFiles(path);
         }
         self.tree.refresh();
@@ -1301,18 +1559,7 @@ pub bool isCrucio(string path)
 {
     val found = processes.environmentVariable("HOME") ?? processes.environmentVariable("USERPROFILE") ?? return assistant.copyOf("/");
     defer found.release();
-    return withSlashes(found.text());
-}
-
-/// Windows knows two ways to write a path. Here it always has slashes.
-@escapes pub texts.TextBuilder withSlashes(string path)
-{
-    var copy = texts.TextBuilder.create();
-    for (i, letter in path)
-    {
-        copy.writeText(if (target.operatingSystem == .Windows && letter == '\\') "/" else path[i..i + 1]);
-    }
-    return copy;
+    return assistant.withSlashes(found.text());
 }
 
 /// The letters of the drives that Windows has, such as "CD".

@@ -848,7 +848,7 @@ for (line in texts.splitLines(settings))
 }
 ```
 
-`TextList` holds copies of any number of texts. `bytesOf(text)` and `textFromBytes(bytes)` use the same memory as `[]uint8` and as `string`.
+`TextList` holds copies of any number of texts, with `append`, `removeAt`, `items` and `count`. `bytesOf(text)` and `textFromBytes(bytes)` use the same memory as `[]uint8` and as `string`.
 
 ### Files and folders
 

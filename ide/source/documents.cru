@@ -41,6 +41,14 @@ pub struct Place
     pub usize column;
 }
 
+/// How the number of lines changed. What was at 'first' and behind it moved.
+pub struct LineChange
+{
+    pub usize first;
+    pub usize removed;
+    pub usize added;
+}
+
 pub resource struct Document
 {
     texts.TextBuilder pathText;
@@ -60,6 +68,8 @@ pub resource struct Document
     pub int64 version = 1;
     /// Files that belong to others can only be looked at.
     pub bool isReadOnly = false;
+    /// Since somebody has cleared them.
+    pub collections.List<LineChange> lineChanges;
 
     @escapes pub Self create(string path, string text)
     {
@@ -69,6 +79,7 @@ pub resource struct Document
             letters = collections.List<char8>.create(),
             lineStarts = collections.List<usize>.create(),
             edits = collections.List<Edit>.create(),
+            lineChanges = collections.List<LineChange>.create(),
         };
         result.pathText.writeText(path);
         // Windows ends lines with two characters. Only the second one is kept.
@@ -96,6 +107,7 @@ pub resource struct Document
     pub void release(self)
     {
         self.pathText.release();
+        self.lineChanges.release();
         self.letters.release();
         self.lineStarts.release();
         self.edits.releaseEach(void(Edit edit) { edit.release(); });
@@ -395,6 +407,8 @@ pub resource struct Document
     {
         val firstLine = self.lineOf(range.start);
         val lastLine = self.lineOf(range.end);
+        // Whole lines that come before this one leave it as it is.
+        val isBefore = range.start == self.lineRange(firstLine).start && (newText.length == 0 || newText[newText.length - 1] == '\n');
         self.letters.replaceRange(range.start, range.end, newText);
         var starts = collections.List<usize>.create();
         defer starts.release();
@@ -404,6 +418,10 @@ pub resource struct Document
             {
                 starts.append(range.start + i + 1);
             }
+        }
+        if (lastLine > firstLine || !starts.isEmpty())
+        {
+            self.lineChanges.append(LineChange { first = if (isBefore) firstLine else firstLine + 1, removed = lastLine - firstLine, added = starts.count() });
         }
         self.lineStarts.replaceRange(firstLine + 1, lastLine + 1, starts.items());
         for (*var start in &var self.lineStarts.mutableItems()[firstLine + 1 + starts.count()..])

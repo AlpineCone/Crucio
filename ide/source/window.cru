@@ -8,6 +8,7 @@ import std.texts;
 import areas;
 import assistant;
 import commands;
+import debuggerPage;
 import documents;
 import editor;
 import explanations;
@@ -49,6 +50,7 @@ pub resource struct Window
     settingsPage.SettingsPage settings;
     goToPage.GoToPage goTo;
     folderBrowser.FolderBrowser browser;
+    debuggerPage.DebuggerPage debugger;
     int64 searchedVersion = 0;
     // Where the call was asked about the last time.
     usize callCursor = 0;
@@ -56,7 +58,7 @@ pub resource struct Window
 
     pub Self create()
     {
-        return Self { input = documents.Document.create("", ""), problem = explanations.Explanation.create(), settings = settingsPage.SettingsPage.create(), goTo = goToPage.GoToPage.create(), browser = folderBrowser.FolderBrowser.create() };
+        return Self { input = documents.Document.create("", ""), problem = explanations.Explanation.create(), settings = settingsPage.SettingsPage.create(), goTo = goToPage.GoToPage.create(), browser = folderBrowser.FolderBrowser.create(), debugger = debuggerPage.DebuggerPage.create() };
     }
 
     pub void release(self)
@@ -66,6 +68,7 @@ pub resource struct Window
         self.settings.release();
         self.goTo.release();
         self.browser.release();
+        self.debugger.release();
     }
 }
 
@@ -207,6 +210,14 @@ void useShortcuts(*var Window window, *var widgets.Interface ui, *var workbench.
     {
         return &var window.settings.number;
     }
+    if (ui.focused == widgets.widgetNumber("watch"))
+    {
+        return &var window.debugger.watch;
+    }
+    if (ui.focused == widgets.widgetNumber("newValue"))
+    {
+        return &var window.debugger.newValue;
+    }
     return if (ui.focused == widgets.widgetNumber("input")) &var window.input else null;
 }
 
@@ -255,7 +266,7 @@ void showTopBar(*var Window window, *var widgets.Interface ui, *var workbench.Wo
         }
         val isClicked = ui.button(number, place, null, title, look);
         // With one menu open, the mouse only has to move to the next one.
-        val isBar = window.menu != null && window.menu != .InCode && window.menu != .InFiles && window.menu != .InFolder;
+        val isBar = window.menu != null && window.menu != .InCode && window.menu != .InFiles && window.menu != .InFolder && window.menu != .InMargin;
         if (isClicked && !isOpen || isBar && !isOpen && place.contains(ui.mouseX, ui.mouseY))
         {
             window.menu = kind;
@@ -282,6 +293,15 @@ void showTopBar(*var Window window, *var widgets.Interface ui, *var workbench.Wo
     }
     else
     {
+        var debugLook = widgets.ButtonLook.solid();
+        debugLook.isEnabled = bench.canDo(.Debug);
+        debugLook.hint = "Run the program step by step, and look inside of it";
+        val debugArea = areas.inMiddle(bar.cutRight(ui.buttonWidth("Debug", true)), 28);
+        if (ui.button(widgets.widgetNumber("debug"), debugArea, .Bug, "Debug", debugLook))
+        {
+            bench.execute(.Debug);
+        }
+        _ = bar.cutRight(6);
         var look = widgets.ButtonLook.strong();
         look.isEnabled = bench.canDo(.Run);
         look.hint = "Save everything, build the program and start it";
@@ -289,6 +309,12 @@ void showTopBar(*var Window window, *var widgets.Interface ui, *var workbench.Wo
         {
             bench.execute(.Run);
         }
+    }
+    if (bench.isDebugging())
+    {
+        showSteps(ui, bench, &var bar);
+        showGoToButton(ui, bench, bar);
+        return;
     }
     _ = bar.cutRight(6);
     var look = widgets.ButtonLook.solid();
@@ -324,6 +350,36 @@ void showTopBar(*var Window window, *var widgets.Interface ui, *var workbench.Wo
         }
     }
     showGoToButton(ui, bench, bar);
+}
+
+/// The buttons that move the program forward.
+void showSteps(*var widgets.Interface ui, *var workbench.Workbench bench, *var areas.Area bar)
+{
+    for (command in [commands.Command.StepOut, .StepInto, .StepOver])
+    {
+        _ = bar.cutRight(6);
+        var look = widgets.ButtonLook.solid();
+        look.isEnabled = bench.canDo(command);
+        look.hint = switch (command)
+        {
+            .StepOut => "Finish this function, and stop where it was called (Shift+F11)",
+            .StepInto => "Go into the function that this line calls (F11)",
+            else => "Run this line, and stop at the next one (F10)",
+        };
+        if (ui.button(widgets.widgetNumber("step", cast<usize>(command)), areas.inMiddle(bar.cutRight(38), 28), command.icon(), "", look))
+        {
+            bench.execute(command);
+        }
+    }
+    _ = bar.cutRight(6);
+    commands.Command command = if (bench.isStopped()) .Continue else .Pause;
+    var look = if (bench.isStopped()) widgets.ButtonLook.strong() else widgets.ButtonLook.solid();
+    look.isEnabled = bench.canDo(command);
+    look.hint = if (bench.isStopped()) "Run to the next place where it should stop" else "Stop wherever the program is now";
+    if (ui.button(widgets.widgetNumber("continue"), areas.inMiddle(bar.cutRight(ui.buttonWidth("Continue", true)), 28), command.icon(), command.title(), look))
+    {
+        bench.execute(command);
+    }
 }
 
 /// The box in the middle of the bar, which leads to every file and every name.
@@ -685,7 +741,7 @@ void showCode(*var Window window, *var widgets.Interface ui, *var workbench.Work
         typed = '\0';
     }
     val version = file.document.version;
-    val request = editor.showEditor(ui, file, rest, bench.problems(), if (bench.showsFind) bench.findText.text() else "");
+    val request = editor.showEditor(ui, file, rest, bench.problems(), if (bench.showsFind) bench.findText.text() else "", marksOf(bench, file.document.path()));
     if (file.document.version != version)
     {
         window.restingOn = null;
@@ -722,6 +778,17 @@ void showCode(*var Window window, *var widgets.Interface ui, *var workbench.Work
         .Menu => openMenuAtMouse(window, ui, .InCode),
         .RunProgram => bench.execute(.Run),
         .GoToDefinition => bench.execute(.GoToDefinition),
+        .ToggleBreakpoint(line) =>
+        {
+            val path = assistant.copyOf(file.document.path());
+            defer path.release();
+            bench.toggleBreakpoint(path.text(), line);
+        }
+        .BreakpointMenu(line) =>
+        {
+            bench.chosenLine = line;
+            openMenuAtMouse(window, ui, .InMargin);
+        }
         .RunTest(line) =>
         {
             val quoted = texts.splitAtFirst(file.document.lineText(line), "\"") ?? return;
@@ -731,6 +798,21 @@ void showCode(*var Window window, *var widgets.Interface ui, *var workbench.Work
         }
     }
     watchMouse(window, ui, bench, rest);
+}
+
+/// What the debugger has to say about a file.
+editor.Marks marksOf(*var workbench.Workbench bench, string path)
+{
+    var marks = editor.Marks { breakpoints = bench.breakpoints.all.items() };
+    val session = bench.debugger() ?? return marks;
+    val call = session.shownCall() ?? return marks;
+    if (call.path() == path)
+    {
+        marks.line = call.place.line;
+        marks.isCaller = session.currentCall > 0;
+        marks.mistake = if (session.currentCall == 0) session.mistake.text() else "";
+    }
+    return marks;
 }
 
 /// Whether the word before the cursor is one after which only a few others can come.
@@ -914,9 +996,9 @@ void showBottom(*var Window window, *var widgets.Interface ui, *var workbench.Wo
     {
         bench.showsBottom = false;
     }
-    for (page in [workbench.BottomPage.Problems, .Output, .Uses, .Search])
+    for (page in [workbench.BottomPage.Problems, .Output, .Debugger, .Uses, .Search])
     {
-        val title = switch (page) { .Problems => "Problems", .Output => "Output", .Uses => "Uses", .Search => "Search" };
+        val title = switch (page) { .Problems => "Problems", .Output => "Output", .Uses => "Uses", .Search => "Search", .Debugger => "Debugger" };
         val place = head.cutLeft(ui.canvas.widthOf(title, .Text, theme.textSize) + 24);
         val isCurrent = bench.bottomPage == page;
         if (ui.button(widgets.widgetNumber("page", cast<usize>(page)), areas.inMiddle(place, 24), null, title, widgets.ButtonLook { color = if (isCurrent) theme.text else theme.weakText }))
@@ -936,6 +1018,7 @@ void showBottom(*var Window window, *var widgets.Interface ui, *var workbench.Wo
         .Output => showOutput(window, ui, bench, rest),
         .Uses => showUses(window, ui, bench, rest),
         .Search => showSearch(window, ui, bench, rest),
+        .Debugger => window.debugger.show(ui, bench, rest),
     }
 }
 
@@ -1270,7 +1353,7 @@ void showMenu(*var Window window, *var widgets.Interface ui, *var workbench.Work
         }
     }
     val screen = areas.Area { x = 0, y = 0, width = window.codeArea.right(), height = window.codeArea.bottom() };
-    val isAtMouse = menu == .InCode || menu == .InFiles || menu == .InFolder;
+    val isAtMouse = menu == .InCode || menu == .InFiles || menu == .InFolder || menu == .InMargin;
     val area = areas.Area
     {
         x = window.menuX,
@@ -1715,6 +1798,11 @@ void watchMouse(*var Window window, *var widgets.Interface ui, *var workbench.Wo
             return;
         }
         window.wasAsked = true;
+        val session = bench.debugger();
+        if (session != null)
+        {
+            session.askForValue(editor.expressionAt(&file.document, position));
+        }
         val helper = bench.helper() ?? return;
         if (workbench.isCrucio(file.document.path()))
         {
@@ -1745,6 +1833,11 @@ void showCard(*var Window window, *var widgets.Interface ui, *var workbench.Work
     val place = file.document.placeOf(resting.start);
     var text = texts.TextBuilder.create();
     defer text.release();
+    val session = bench.debugger();
+    if (session != null && session.hoveredValue.length() > 0 && session.hovered.text() == editor.expressionAt(&file.document, resting.start))
+    {
+        text.append("```\n{session.hovered.text()} = {session.hoveredValue.text()}\n```\n\n");
+    }
     for (*problem in bench.problems())
     {
         if (problem.path() == file.document.path() && isInside(place, problem.start, problem.end))
@@ -1886,7 +1979,7 @@ void showDialog(*var Window window, *var widgets.Interface ui, *var workbench.Wo
     }
     ui.canvas.fill(areas.Area { x = 0, y = 0, width = width, height = height }, areas.Color { red = 0, green = 0, blue = 0, alpha = 110 });
     val isBrowser = dialog == .OpenFolder || dialog == .NewProject;
-    val hasField = switch (dialog) { .NewFile, .NewFolder, .RenameFile, .RenameSymbol, .NewProject => true, else => false };
+    val hasField = switch (dialog) { .NewFile, .NewFolder, .RenameFile, .RenameSymbol, .NewProject, .BreakpointCondition, .BreakpointMessage => true, else => false };
     val title = switch (dialog)
     {
         .NewFile => "New file",
@@ -1897,6 +1990,8 @@ void showDialog(*var Window window, *var widgets.Interface ui, *var workbench.Wo
         .RenameSymbol => "Rename everywhere",
         .OpenFolder => "Open a folder",
         .NewProject => "New project",
+        .BreakpointCondition => "Stop only if this is true",
+        .BreakpointMessage => "Print a message instead of stopping",
         .CloseChanged, .QuitChanged, .LeaveChanged => "Save your changes?",
         .About, .Settings, .GoTo, .None => name,
     };
@@ -1904,6 +1999,7 @@ void showDialog(*var Window window, *var widgets.Interface ui, *var workbench.Wo
     {
         .NewFile, .NewFolder, .NewProject => "Create",
         .RenameFile, .RenameSymbol => "Rename",
+        .BreakpointCondition, .BreakpointMessage => "Set",
         .DeleteFile => "Move to the trash",
         .DeleteForGood => "Delete for good",
         .OpenFolder => "Open this folder",
@@ -1916,6 +2012,8 @@ void showDialog(*var Window window, *var widgets.Interface ui, *var workbench.Wo
         .RenameFile, .DeleteFile => files.fileNameOf(bench.dialogPath.text()),
         .DeleteForGood => "The trash cannot take it, so nobody can bring it back.",
         .RenameSymbol => "Changes the name in all files of the project.",
+        .BreakpointCondition => "Such as: count > 10 && name == \"Ada\"",
+        .BreakpointMessage => "Values go between braces, as in: count is {{count}}",
         .NewProject => "It gets a folder of its own in the one below.",
         .CloseChanged => "This file has changes that are not on the disk.",
         .QuitChanged, .LeaveChanged => "Some files have changes that are not on the disk.",
@@ -1947,7 +2045,7 @@ void showDialog(*var Window window, *var widgets.Interface ui, *var workbench.Wo
             ui.focused = number;
             bench.wantsDialogFocus = false;
         }
-        isDone = ui.textField(number, rest.cutTop(30), &var bench.dialogText, "Name");
+        isDone = ui.textField(number, rest.cutTop(30), &var bench.dialogText, if (dialog == .BreakpointCondition) "Condition" else if (dialog == .BreakpointMessage) "Message" else "Name");
         _ = rest.cutTop(12);
     }
     var buttons = rest.cutBottom(30);

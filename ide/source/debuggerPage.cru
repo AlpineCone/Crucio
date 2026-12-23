@@ -1,0 +1,377 @@
+// The page at the bottom that shows the inside of the program that is debugged.
+
+import std.collections;
+import std.files;
+import std.mathematics;
+import std.textBuffers;
+import std.texts;
+import areas;
+import assistant;
+import debugging;
+import documents;
+import editor;
+import theme;
+import widgets;
+import workbench;
+
+pub resource struct DebuggerPage
+{
+    pub documents.Document watch; // An expression that is typed.
+    pub documents.Document newValue;
+    /// The key of the variable that gets another value, or nothing.
+    texts.TextBuilder changedKey;
+    float32 variablesScroll = 0;
+    float32 callsScroll = 0;
+    float32 breakpointsScroll = 0;
+
+    pub Self create()
+    {
+        return Self { watch = documents.Document.create("", ""), newValue = documents.Document.create("", ""), changedKey = texts.TextBuilder.create() };
+    }
+
+    pub void release(self)
+    {
+        self.watch.release();
+        self.newValue.release();
+        self.changedKey.release();
+    }
+
+    pub void show(*var self, *var widgets.Interface ui, *var workbench.Workbench bench, areas.Area area)
+    {
+        var rest = area;
+        val session = bench.debugger();
+        if (session == null)
+        {
+            var head = rest.cutTop(34);
+            _ = head.cutLeft(14);
+            val about = if (bench.breakpoints.all.isEmpty()) "Click next to a line number to choose where the program stops. Then press Debug." else "Press Debug, and the program stops at these places.";
+            _ = ui.canvas.write(head, about, .Text, theme.textSize, theme.weakText);
+            self.showBreakpoints(ui, bench, rest);
+            return;
+        }
+        if (session.state != .Stopped)
+        {
+            var head = rest.cutTop(34);
+            _ = head.cutLeft(14);
+            _ = ui.canvas.write(head, if (session.state == .Starting) "The program is being built…" else "The program is running.", .Text, theme.textSize, theme.weakText);
+            self.showBreakpoints(ui, bench, rest);
+            // What the program writes, and what it reads, is on another page.
+            if (session.state == .Running && session.runsSince == 0)
+            {
+                session.runsSince = ui.now;
+                ui.drawAgainAt(ui.now + 500);
+            }
+            else if (session.state == .Running && session.runsSince != 1 && ui.now >= session.runsSince + 500)
+            {
+                session.runsSince = 1; // Only once, so that people can come back here.
+                bench.bottomPage = .Output;
+                ui.drawAgainAt(ui.now);
+            }
+            else if (session.state == .Running && session.runsSince != 1)
+            {
+                ui.drawAgainAt(session.runsSince + 500);
+            }
+            return;
+        }
+        if (area.width > 900)
+        {
+            var side = rest.cutRight(mathematics.minimumOf<float32>(area.width * 0.25, 300));
+            ui.canvas.fill(side.cutLeft(1), theme.border);
+            self.showTitle(ui, side.cutTop(28), "Breakpoints");
+            self.showBreakpoints(ui, bench, side);
+        }
+        var side = rest.cutLeft(mathematics.limitToRange<float32>(area.width * 0.25, 170, 300));
+        ui.canvas.fill(side.cutRight(1), theme.border);
+        self.showTitle(ui, side.cutTop(28), "Calls");
+        self.showCalls(ui, bench, session, side);
+        self.showVariables(ui, bench, rest);
+    }
+
+    void showTitle(*self, *var widgets.Interface ui, areas.Area area, string title)
+    {
+        _ = ui.canvas.write(widgets.textIn(area, 14), title, .Bold, theme.smallSize, theme.weakText);
+    }
+
+    void showCalls(*var self, *var widgets.Interface ui, *var workbench.Workbench bench, *var debugging.Session session, areas.Area area)
+    {
+        val count = session.calls.count();
+        var list = area;
+        self.callsScroll = scrollList(ui, "callsScroll", &var list, self.callsScroll, count);
+        var ?usize chosen = null;
+        ui.canvas.limitTo(list);
+        for (i, *call in session.calls.items())
+        {
+            var row = rowOf(list, i, self.callsScroll);
+            if (row.bottom() < list.y || row.y > list.bottom())
+            {
+                continue;
+            }
+            if (i == session.currentCall)
+            {
+                ui.canvas.fill(row, theme.selected);
+            }
+            if (isRowClicked(ui, widgets.widgetNumber("call", i), row, list))
+            {
+                chosen = i;
+            }
+            _ = row.cutLeft(14);
+            _ = row.cutRight(8);
+            var buffer = ['\0'; 200];
+            val place = textBuffers.formatIntoBuffer(&var buffer[..], "{files.fileNameOf(call.path())}:{call.place.line + 1}") ?? "";
+            val name = row.cutLeft(ui.canvas.widthOf(call.name(), .Code, theme.textSize) + 12);
+            _ = ui.canvas.write(name, call.name(), .Code, theme.textSize, theme.text);
+            _ = ui.canvas.write(row, place, .Text, theme.smallSize, theme.faintText);
+        }
+        ui.canvas.limitTo(null);
+        val index = chosen;
+        if (index != null)
+        {
+            ui.focused = 0;
+            bench.chooseCall(index);
+        }
+    }
+
+    void showVariables(*var self, *var widgets.Interface ui, *var workbench.Workbench bench, areas.Area area)
+    {
+        val session = bench.debugger() ?? return;
+        var list = area;
+        // What the program waits for with everything that it writes goes to the page with the output.
+        var field = list.cutBottom(34);
+        _ = field.cutLeft(10);
+        _ = field.cutRight(10);
+        if (ui.textField(widgets.widgetNumber("watch"), areas.inMiddle(field, 26), &var self.watch, "Watch a value, such as: total / count") && texts.trimSpaces(self.watch.text()).length > 0)
+        {
+            bench.watched.append(texts.trimSpaces(self.watch.text()));
+            replaceValue(&var self.watch, documents.Document.create("", "")).release();
+            bench.refreshVariables();
+        }
+
+        if (session.mistake.length() > 0)
+        {
+            var row = list.cutTop(28);
+            _ = row.cutLeft(12);
+            ui.canvas.drawIcon(row.cutLeft(18), .Error, 14, theme.bad);
+            _ = row.cutLeft(6);
+            _ = ui.canvas.write(row, session.mistake.text(), .Text, theme.textSize, theme.bad);
+        }
+        val rows = session.rows.items();
+        self.variablesScroll = scrollList(ui, "variablesScroll", &var list, self.variablesScroll, rows.length);
+        val names = mathematics.limitToRange<float32>(list.width * 0.34, 120, 320);
+        var ?usize toggled = null;
+        var ?usize forgotten = null;
+        var ?usize changed = null;
+        ui.canvas.limitTo(list);
+        for (i, *item in rows)
+        {
+            var row = rowOf(list, i, self.variablesScroll);
+            if (row.bottom() < list.y || row.y > list.bottom())
+            {
+                continue;
+            }
+            val whole = row;
+            val isOver = ui.isOver(whole.sharedWith(list));
+            if (isOver)
+            {
+                ui.canvas.fill(whole, theme.bar);
+            }
+            val isChanged = self.changedKey.length() > 0 && self.changedKey.text() == item.key();
+            if (isOver && !isChanged)
+            {
+                val place = areas.inMiddle(row.cutRight(28), 22);
+                if (item.isWatched)
+                {
+                    if (ui.button(widgets.widgetNumber("forgetWatch", i), place, .Close, "", widgets.ButtonLook { iconSize = 11, color = theme.weakText, hint = "Do not watch this any more" }))
+                    {
+                        forgotten = i;
+                    }
+                }
+                else if (item.canChange())
+                {
+                    if (ui.button(widgets.widgetNumber("changeValue", i), place, .Rename, "", widgets.ButtonLook { iconSize = 12, color = theme.weakText, hint = "Give it another value" }))
+                    {
+                        changed = i;
+                    }
+                }
+            }
+            if (!isChanged)
+            {
+                val touch = ui.touch(widgets.widgetNumber("variable", i), row.sharedWith(list));
+                if (touch.isOver && item.hasParts())
+                {
+                    ui.mouseShape = .Hand;
+                }
+                if (touch.isClicked && ui.clickCount == 2 && item.canChange() && !item.hasParts())
+                {
+                    changed = i;
+                }
+                else if (touch.isClicked && item.hasParts())
+                {
+                    toggled = i;
+                }
+            }
+            _ = row.cutLeft(6 + 14 * cast<float32>(item.depth));
+            val arrow = row.cutLeft(18);
+            if (item.hasParts())
+            {
+                ui.canvas.drawIcon(arrow, if (item.isOpen) .ChevronDown else .ChevronRight, 12, theme.weakText);
+            }
+            if (item.depth == 0)
+            {
+                _ = ui.canvas.write(row, item.name(), .Bold, theme.smallSize, theme.weakText);
+                continue;
+            }
+            val name = row.cutLeft(mathematics.maximumOf<float32>(names - 14 * cast<float32>(item.depth), 60));
+            ui.canvas.limitTo(name.sharedWith(list));
+            _ = ui.canvas.write(name, item.name(), .Code, theme.textSize, theme.ofWord(.Number));
+            ui.canvas.limitTo(list);
+            _ = row.cutLeft(10);
+            if (isChanged)
+            {
+                self.showNewValue(ui, bench, row, i);
+                continue;
+            }
+            val typeWidth = ui.canvas.widthOf(item.typeName.text(), .Text, theme.smallSize) + 14;
+            if (typeWidth < row.width * 0.4)
+            {
+                val place = row.cutRight(typeWidth);
+                _ = ui.canvas.write(place, item.typeName.text(), .Text, theme.smallSize, theme.faintText);
+            }
+            ui.canvas.limitTo(row.sharedWith(list));
+            // What is new since the last stop stands out.
+            _ = ui.canvas.write(row, item.value.text(), .Code, theme.textSize, if (item.hasFailed) theme.faintText else if (item.hasChanged) theme.warning else theme.text);
+            ui.canvas.limitTo(list);
+        }
+        ui.canvas.limitTo(null);
+        val index = toggled ?? forgotten ?? changed ?? return;
+        ui.focused = 0;
+        val item = &rows[index];
+        if (toggled != null)
+        {
+            val key = assistant.copyOf(item.key());
+            defer key.release();
+            bench.toggleRow(key.text());
+        }
+        else if (forgotten != null)
+        {
+            val place = collections.positionOfItem(bench.watched.items(), item.name()) ?? return;
+            bench.watched.removeAt(place);
+            bench.refreshVariables();
+        }
+        else
+        {
+            self.changedKey.clear();
+            self.changedKey.writeText(item.key());
+            replaceValue(&var self.newValue, documents.Document.create("", item.value.text())).release();
+            self.newValue.selectAll();
+            ui.focused = widgets.widgetNumber("newValue");
+        }
+    }
+
+    void showNewValue(*var self, *var widgets.Interface ui, *var workbench.Workbench bench, areas.Area area, usize index)
+    {
+        val number = widgets.widgetNumber("newValue");
+        val isDone = ui.textField(number, areas.inMiddle(area, 23), &var self.newValue, "Value");
+        if (!isDone && ui.focused == number)
+        {
+            return;
+        }
+        self.changedKey.clear();
+        val session = bench.debugger() ?? return;
+        if (isDone)
+        {
+            ui.focused = 0;
+            val row = &session.rows.items()[index];
+            session.change(row, self.newValue.text());
+        }
+    }
+
+    void showBreakpoints(*var self, *var widgets.Interface ui, *var workbench.Workbench bench, areas.Area area)
+    {
+        val count = bench.breakpoints.all.count();
+        var list = area;
+        self.breakpointsScroll = scrollList(ui, "breakpointsScroll", &var list, self.breakpointsScroll, count);
+        var ?usize chosen = null;
+        var ?usize removed = null;
+        var ?usize switched = null;
+        ui.canvas.limitTo(list);
+        for (i, *point in bench.breakpoints.all.items())
+        {
+            var row = rowOf(list, i, self.breakpointsScroll);
+            if (row.bottom() < list.y || row.y > list.bottom())
+            {
+                continue;
+            }
+            val isOver = ui.isOver(row.sharedWith(list));
+            if (isOver)
+            {
+                ui.canvas.fill(row, theme.bar);
+            }
+            if (isOver && ui.button(widgets.widgetNumber("removeBreakpoint", i), areas.inMiddle(row.cutRight(28), 22), .Close, "", widgets.ButtonLook { iconSize = 11, color = theme.weakText, hint = "Remove it" }))
+            {
+                removed = i;
+            }
+            _ = row.cutLeft(6);
+            val dot = widgets.ButtonLook { iconColor = editor.colorOfBreakpoint(point), iconSize = 16, hint = if (point.isEnabled) "Leave it out for now" else "Use it again" };
+            if (ui.button(widgets.widgetNumber("switchBreakpoint", i), areas.inMiddle(row.cutLeft(24), 22), .Dot, "", dot))
+            {
+                switched = i;
+            }
+            if (isRowClicked(ui, widgets.widgetNumber("breakpoint", i), row, list))
+            {
+                chosen = i;
+            }
+            _ = row.cutLeft(4);
+            var buffer = ['\0'; 200];
+            val place = textBuffers.formatIntoBuffer(&var buffer[..], "{files.fileNameOf(point.path())}, line {point.line + 1}") ?? "";
+            _ = ui.canvas.write(row.cutLeft(ui.canvas.widthOf(place, .Text, theme.textSize) + 12), place, .Text, theme.textSize, if (point.isEnabled) theme.text else theme.faintText);
+            val about = if (point.message.length() > 0) point.message.text() else point.condition.text();
+            _ = ui.canvas.write(row, about, .Code, theme.smallSize, theme.weakText);
+        }
+        ui.canvas.limitTo(null);
+        val index = chosen ?? removed ?? switched ?? return;
+        ui.focused = 0;
+        val point = &var bench.breakpoints.all.mutableItems()[index];
+        val path = assistant.copyOf(point.path());
+        defer path.release();
+        if (chosen != null)
+        {
+            val place = documents.Place { line = point.line, column = 0 };
+            bench.goTo(path.text(), place, place);
+            return;
+        }
+        if (removed != null)
+        {
+            bench.breakpoints.removeAt(index);
+        }
+        else
+        {
+            point.isEnabled = !point.isEnabled;
+        }
+        bench.sendBreakpoints(path.text());
+    }
+}
+
+areas.Area rowOf(areas.Area list, usize index, float32 scroll)
+{
+    return areas.Area { x = list.x, y = list.y + cast<float32>(index) * theme.rowHeight - scroll, width = list.width, height = theme.rowHeight };
+}
+
+/// Takes the scroll bar off a list, and returns how far it is scrolled now.
+float32 scrollList(*var widgets.Interface ui, string name, *var areas.Area area, float32 scroll, usize count)
+{
+    val whole = cast<float32>(count) * theme.rowHeight + 8;
+    val wanted = scroll - (if (ui.isOver(*area)) ui.wheel * 3 * theme.rowHeight else 0);
+    val limited = mathematics.limitToRange(wanted, 0, areas.positive(whole - area.height));
+    val bar = area.cutRight(12);
+    return ui.scrollBar(widgets.widgetNumber(name), bar, limited, area.height, whole);
+}
+
+bool isRowClicked(*var widgets.Interface ui, uint64 number, areas.Area row, areas.Area list)
+{
+    val touch = ui.touch(number, row.sharedWith(list));
+    if (touch.isOver)
+    {
+        ui.mouseShape = .Hand;
+    }
+    return touch.isClicked;
+}

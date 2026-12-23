@@ -207,6 +207,7 @@ def test_breakpoints():
     session.ask("continue", threadId=1)
     session.ask("crucio/input", text="one\n")
     check("after input", session.stop(), "breakpoint main 62")
+    check("a text that grows", [session.evaluate(one) for one in ["line", 'line.text() == "one"', "line.length()"]], ['"one"', "true", "3"])
     session.ask("continue", threadId=1)
     session.ask("crucio/input", text="two\n", isLast=True)
     session.stop()

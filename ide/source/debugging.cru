@@ -1,0 +1,720 @@
+// Runs a program step by step, with the debugger of the compiler.
+
+import std.collections;
+import std.json;
+import std.processes;
+import std.texts;
+import areas;
+import assistant;
+import breakpoints;
+import connections;
+import documents;
+
+enum Purpose
+{
+    Launch,
+    Breakpoints, // The text is the path of the file.
+    Calls,
+    Scopes,
+    Parts, // The text is the key of the row they belong to.
+    Watch, // The text is the expression.
+    Hover,
+    Change,
+    Other,
+}
+
+resource struct Question
+{
+    int64 number;
+    Purpose purpose;
+    texts.TextBuilder about;
+
+    void release(self)
+    {
+        self.about.release();
+    }
+}
+
+pub enum State
+{
+    Starting, // The compiler builds the program.
+    Running,
+    Stopped,
+    Ended,
+}
+
+/// A call of a function that is not over.
+pub resource struct Call
+{
+    texts.TextBuilder nameText;
+    texts.TextBuilder pathText;
+    int64 number;
+    pub documents.Place place;
+
+    pub string name(*self)
+    {
+        return self.nameText.text();
+    }
+
+    pub string path(*self)
+    {
+        return self.pathText.text();
+    }
+
+    pub void release(self)
+    {
+        self.nameText.release();
+        self.pathText.release();
+    }
+}
+
+/// A line in the list of variables.
+pub resource struct Row
+{
+    /// The names from the outside to this one, which stay the same from one stop
+    /// to the next.
+    texts.TextBuilder keyText;
+    texts.TextBuilder nameText;
+    pub texts.TextBuilder value;
+    pub texts.TextBuilder typeName;
+    /// The number for asking after its parts, or 0 if it has none.
+    int64 parts;
+    /// The number of what it is a part of, or 0.
+    int64 owner;
+    pub usize depth;
+    pub bool isOpen = false;
+    pub bool isWatched = false;
+    /// Whether the value is only a reason why there is none.
+    pub bool hasFailed = false;
+    /// Whether the value is another one than at the last stop.
+    pub bool hasChanged = false;
+
+    pub string key(*self)
+    {
+        return self.keyText.text();
+    }
+
+    pub string name(*self)
+    {
+        return self.nameText.text();
+    }
+
+    pub bool hasParts(*self)
+    {
+        return self.parts != 0;
+    }
+
+    /// Whether it can get another value.
+    pub bool canChange(*self)
+    {
+        return self.owner != 0 && self.depth > 0;
+    }
+
+    pub void release(self)
+    {
+        self.keyText.release();
+        self.nameText.release();
+        self.value.release();
+        self.typeName.release();
+    }
+}
+
+string watchedKey = "Watched";
+
+pub resource struct Session
+{
+    connections.Connection connection;
+    texts.TextBuilder received;
+    int64 lastQuestion = 0;
+    collections.List<Question> open;
+    pub State state = .Starting;
+    int64 thread = 1;
+    int32 exitCode = 0;
+
+    /// Why the program stopped, if something is wrong with it.
+    pub texts.TextBuilder mistake;
+    pub bool stoppedAtBreakpoint = false;
+    pub collections.List<Call> calls;
+    /// The call whose variables are shown.
+    pub usize currentCall = 0;
+    /// Whether the program has just stopped, so that its place should be shown.
+    pub bool hasStopped = false;
+    /// When the program went on, or 0 if nobody has looked yet.
+    pub uint64 runsSince = 0;
+
+    pub collections.List<Row> rows;
+    /// The rows of the next list. They take the place of the others when all are there.
+    collections.List<Row> incoming;
+    usize missingAnswers = 0;
+    bool isNewStop = false;
+    /// How many calls there were around the one whose rows are shown, and its name.
+    usize shownDepth = 0;
+    texts.TextBuilder shownName;
+
+    /// What is known about the expression below the mouse.
+    pub texts.TextBuilder hovered;
+    pub texts.TextBuilder hoveredValue;
+    /// Why the last change of a value did not work, or nothing.
+    pub texts.TextBuilder message;
+
+    /// Builds a program and starts it. That is a file, or the folder of a project.
+    @escapes pub processes.ProcessError!Self start(string compiler, string folder, string program, void() onChange)
+    {
+        val connection = try connections.Connection.start([compiler, "debug-adapter"], folder, false, onChange);
+        var result = Self
+        {
+            connection = connection,
+            received = texts.TextBuilder.create(),
+            open = collections.List<Question>.create(),
+            mistake = texts.TextBuilder.create(),
+            calls = collections.List<Call>.create(),
+            rows = collections.List<Row>.create(),
+            incoming = collections.List<Row>.create(),
+            hovered = texts.TextBuilder.create(),
+            hoveredValue = texts.TextBuilder.create(),
+            message = texts.TextBuilder.create(),
+            shownName = texts.TextBuilder.create(),
+        };
+        result.ask("initialize", .Other, "", void(*var json.JsonWriter writer) { writeMember(writer, "adapterID", "crucio"); });
+        result.ask("launch", .Launch, "", void(*var json.JsonWriter writer)
+        {
+            writeMember(writer, "program", program);
+            writeMember(writer, "cwd", folder);
+        });
+        return result;
+    }
+
+    /// Ends the program as well, if it still runs.
+    pub void release(self)
+    {
+        var connection = self.connection;
+        if (self.state == .Starting)
+        {
+            connection.stop();
+        }
+        else
+        {
+            // This also removes what was built only for this.
+            connection.write("Content-Length: 52\r\n\r\n{\"seq\":0,\"type\":\"request\",\"command\":\"disconnect\"}   ") catch (_)
+            {
+                connection.stop();
+            };
+        }
+        _ = connection.finish();
+        self.received.release();
+        self.open.releaseEach(void(Question each) { each.release(); });
+        self.mistake.release();
+        self.calls.releaseEach(void(Call each) { each.release(); });
+        self.rows.releaseEach(void(Row each) { each.release(); });
+        self.incoming.releaseEach(void(Row each) { each.release(); });
+        self.hovered.release();
+        self.hoveredValue.release();
+        self.message.release();
+        self.shownName.release();
+    }
+
+    /// The call whose variables are shown, or null while the program runs.
+    pub ?*Call shownCall(*self)
+    {
+        return if (self.state == .Stopped && self.currentCall < self.calls.count()) &self.calls.items()[self.currentCall] else null;
+    }
+
+    pub int32 result(*self)
+    {
+        return self.exitCode;
+    }
+
+    // -------------------------------------------------------- asking
+
+    void ask(*var self, string command, Purpose purpose, string about, capturing void(*var json.JsonWriter) writeArguments)
+    {
+        self.lastQuestion += 1;
+        var content = texts.TextBuilder.create();
+        defer content.release();
+        var writer = json.JsonWriter.into(&var content);
+        writer.startObject();
+        writer.writeName("seq");
+        writer.writeInteger(self.lastQuestion);
+        writeMember(&var writer, "type", "request");
+        writeMember(&var writer, "command", command);
+        writer.writeName("arguments");
+        writer.startObject();
+        writeArguments(&var writer);
+        writer.endObject();
+        writer.endObject();
+        var whole = texts.TextBuilder.create();
+        defer whole.release();
+        whole.append("Content-Length: {content.length()}\r\n\r\n");
+        whole.writeText(content.text());
+        self.open.append(Question { number = self.lastQuestion, purpose = purpose, about = assistant.copyOf(about) });
+        self.connection.write(whole.text()) catch (_)
+        {
+            self.state = .Ended;
+        };
+    }
+
+    /// Goes on in one of the ways that the protocol has, such as "next".
+    pub void go(*var self, string command)
+    {
+        if (self.state != .Stopped)
+        {
+            return;
+        }
+        val thread = self.thread;
+        self.ask(command, .Other, "", void(*var json.JsonWriter writer) { writeNumber(writer, "threadId", thread); });
+        self.state = .Running;
+        self.runsSince = 0;
+        self.mistake.clear();
+        self.hovered.clear();
+        self.hoveredValue.clear();
+        self.calls.clearEach(void(Call each) { each.release(); });
+    }
+
+    pub void pause(*var self)
+    {
+        if (self.state == .Running)
+        {
+            self.ask("pause", .Other, "", void(*var json.JsonWriter writer) { writeNumber(writer, "threadId", 1); });
+        }
+    }
+
+    /// Gives a text to the program as if it was typed.
+    pub void typeText(*var self, string text)
+    {
+        self.ask("crucio/input", .Other, "", void(*var json.JsonWriter writer) { writeMember(writer, "text", text); });
+    }
+
+    pub void sendBreakpoints(*var self, string path, *breakpoints.Breakpoints all)
+    {
+        self.ask("setBreakpoints", .Breakpoints, path, void(*var json.JsonWriter writer)
+        {
+            writer.writeName("source");
+            writer.startObject();
+            writeMember(writer, "path", path);
+            writer.endObject();
+            writer.writeName("breakpoints");
+            writer.startList();
+            for (*each in all.all.items())
+            {
+                if (each.path() != path || !each.isEnabled)
+                {
+                    continue;
+                }
+                writer.startObject();
+                writeNumber(writer, "line", cast<int64>(each.line) + 1);
+                if (each.condition.length() > 0)
+                {
+                    writeMember(writer, "condition", each.condition.text());
+                }
+                if (each.message.length() > 0)
+                {
+                    writeMember(writer, "logMessage", each.message.text());
+                }
+                writer.endObject();
+            }
+            writer.endList();
+        });
+    }
+
+    /// Shows the variables of another call.
+    pub void chooseCall(*var self, usize index, []string watched, []string opened)
+    {
+        self.currentCall = index;
+        self.refresh(watched, opened);
+    }
+
+    /// Asks for all variables. 'opened' has the keys of the rows whose parts are shown.
+    pub void refresh(*var self, []string watched, []string opened)
+    {
+        val call = self.shownCall() ?? return;
+        val number = call.number;
+        self.incoming.clearEach(void(Row each) { each.release(); });
+        self.forgetQuestions();
+        if (watched.length > 0)
+        {
+            var row = newRow("", watchedKey, 0);
+            row.isOpen = collections.positionOfItem(opened, watchedKey) == null; // This one is open at first.
+            val isOpen = row.isOpen;
+            row.parts = 1;
+            self.incoming.append(row);
+            for (expression in watched)
+            {
+                if (!isOpen)
+                {
+                    break;
+                }
+                var watch = newRow(watchedKey, expression, 1);
+                watch.isWatched = true;
+                self.incoming.append(watch);
+                self.missingAnswers += 1;
+                self.ask("evaluate", .Watch, expression, void(*var json.JsonWriter writer)
+                {
+                    writeMember(writer, "expression", expression);
+                    writeNumber(writer, "frameId", number);
+                    writeMember(writer, "context", "watch");
+                });
+            }
+        }
+        self.missingAnswers += 1;
+        self.ask("scopes", .Scopes, "", void(*var json.JsonWriter writer) { writeNumber(writer, "frameId", number); });
+    }
+
+    /// The answers to older questions about variables do not matter any more.
+    void forgetQuestions(*var self)
+    {
+        for (*var question in &var self.open.mutableItems()[..])
+        {
+            if (question.purpose == .Scopes || question.purpose == .Parts || question.purpose == .Watch)
+            {
+                question.purpose = .Other;
+            }
+        }
+        self.missingAnswers = 0;
+    }
+
+    /// Asks for the value of an expression that the mouse is on.
+    pub void askForValue(*var self, string expression)
+    {
+        val call = self.shownCall() ?? return;
+        val number = call.number;
+        self.hovered.clear();
+        self.hoveredValue.clear();
+        self.ask("evaluate", .Hover, expression, void(*var json.JsonWriter writer)
+        {
+            writeMember(writer, "expression", expression);
+            writeNumber(writer, "frameId", number);
+            writeMember(writer, "context", "hover");
+        });
+    }
+
+    pub void change(*var self, *Row row, string value)
+    {
+        val owner = row.owner;
+        val name = assistant.copyOf(row.name());
+        defer name.release();
+        self.ask("setVariable", .Change, "", void(*var json.JsonWriter writer)
+        {
+            writeNumber(writer, "variablesReference", owner);
+            writeMember(writer, "name", name.text());
+            writeMember(writer, "value", value);
+        });
+    }
+
+    // -------------------------------------------------------- answers
+
+    /// Reads what the debugger says. The output of the program goes to 'output'.
+    pub void receive(*var self, *var breakpoints.Breakpoints points, []string watched, []string opened, *var texts.TextBuilder output)
+    {
+        val isOpen = self.connection.takeOutput(&var self.received);
+        while (true)
+        {
+            val message = assistant.takeMessage(&var self.received) ?? break;
+            defer message.release();
+            val document = json.readJson(message.text()) catch (_) continue;
+            defer document.release();
+            val root = document.root();
+            if ((root.member("type").text() ?? "") == "event")
+            {
+                self.receiveEvent(root.member("event").text() ?? "", root.member("body"), points, output);
+            }
+            else
+            {
+                self.receiveAnswer(root, points, watched, opened, output);
+            }
+        }
+        if (!isOpen)
+        {
+            self.state = .Ended;
+        }
+    }
+
+    void receiveEvent(*var self, string name, json.JsonValue body, *var breakpoints.Breakpoints points, *var texts.TextBuilder output)
+    {
+        if (name == "output")
+        {
+            output.writeText(body.member("output").text() ?? "");
+        }
+        else if (name == "initialized")
+        {
+            var last = "";
+            for (*each in points.all.items())
+            {
+                if (each.path() != last)
+                {
+                    last = each.path();
+                    self.sendBreakpoints(last, points);
+                }
+            }
+            self.ask("configurationDone", .Other, "", void(*var json.JsonWriter _) {});
+            self.state = .Running;
+        }
+        else if (name == "stopped")
+        {
+            self.state = .Stopped;
+            self.thread = body.member("threadId").integer() ?? 1;
+            val reason = body.member("reason").text() ?? "";
+            self.stoppedAtBreakpoint = reason == "breakpoint";
+            self.mistake.clear();
+            if (reason == "exception")
+            {
+                self.mistake.writeText(body.member("text").text() ?? "Something is wrong");
+            }
+            val thread = self.thread;
+            self.ask("stackTrace", .Calls, "", void(*var json.JsonWriter writer)
+            {
+                writeNumber(writer, "threadId", thread);
+                writeNumber(writer, "levels", 500);
+            });
+        }
+        else if (name == "exited")
+        {
+            self.exitCode = cast<int32>(body.member("exitCode").integer() ?? 0);
+        }
+        else if (name == "terminated")
+        {
+            self.state = .Ended;
+        }
+    }
+
+    void receiveAnswer(*var self, json.JsonValue root, *var breakpoints.Breakpoints points, []string watched, []string opened, *var texts.TextBuilder output)
+    {
+        val number = root.member("request_seq").integer() ?? return;
+        var ?usize place = null;
+        for (i, *question in self.open.items())
+        {
+            if (question.number == number)
+            {
+                place = i;
+            }
+        }
+        val question = unsafe self.open.removeAt(place ?? return);
+        defer question.release();
+        val isGood = root.member("success").boolean() ?? false;
+        val body = root.member("body");
+        val problem = root.member("message").text() ?? "";
+        switch (question.purpose)
+        {
+            .Launch =>
+            {
+                if (!isGood)
+                {
+                    output.append("{problem}\n");
+                    self.exitCode = 1;
+                    self.state = .Ended;
+                }
+            }
+            .Breakpoints => moveBreakpoints(points, question.about.text(), body.member("breakpoints")),
+            .Calls =>
+            {
+                self.receiveCalls(body.member("stackFrames"));
+                self.isNewStop = true;
+                self.hasStopped = true;
+                self.refresh(watched, opened);
+            }
+            .Scopes =>
+            {
+                for (scope in body.member("scopes").items())
+                {
+                    val name = scope.member("name").text() ?? "";
+                    var row = newRow("", name, 0);
+                    row.parts = scope.member("variablesReference").integer() ?? 0;
+                    // The variables of the function are open at first, and all others are not.
+                    row.isOpen = (collections.positionOfItem(opened, name) == null) == (name == "Variables");
+                    if (row.isOpen)
+                    {
+                        self.askForParts(row.key(), row.parts);
+                    }
+                    self.incoming.append(row);
+                }
+                self.finishAnswer();
+            }
+            .Parts =>
+            {
+                self.receiveParts(question.about.text(), body.member("variables"), opened);
+                self.finishAnswer();
+            }
+            .Watch =>
+            {
+                self.receiveWatch(question.about.text(), body, problem, opened);
+                self.finishAnswer();
+            }
+            .Hover =>
+            {
+                self.hovered.clear();
+                self.hovered.writeText(question.about.text());
+                self.hoveredValue.clear();
+                self.hoveredValue.writeText(body.member("result").text() ?? "");
+            }
+            .Change =>
+            {
+                self.message.clear();
+                self.message.writeText(problem);
+                self.refresh(watched, opened);
+            }
+            .Other => {}
+        }
+    }
+
+    void receiveCalls(*var self, json.JsonValue list)
+    {
+        self.calls.clearEach(void(Call each) { each.release(); });
+        self.currentCall = 0;
+        for (each in list.items())
+        {
+            val line = cast<usize>(each.member("line").integer() ?? 1);
+            val column = cast<usize>(each.member("column").integer() ?? 1);
+            self.calls.append(Call
+            {
+                nameText = assistant.copyOf(each.member("name").text() ?? ""),
+                pathText = assistant.withSlashes(each.member("source").member("path").text() ?? ""),
+                number = each.member("id").integer() ?? 0,
+                place = documents.Place { line = areas.positiveDifference(line, 1), column = areas.positiveDifference(column, 1) },
+            });
+        }
+    }
+
+    void askForParts(*var self, string key, int64 parts)
+    {
+        self.missingAnswers += 1;
+        self.ask("variables", .Parts, key, void(*var json.JsonWriter writer) { writeNumber(writer, "variablesReference", parts); });
+    }
+
+    void receiveParts(*var self, string key, json.JsonValue list, []string opened)
+    {
+        val place = self.positionOfRow(self.incoming.items(), key) ?? return;
+        val depth = self.incoming.items()[place].depth + 1;
+        val owner = self.incoming.items()[place].parts;
+        var next = place + 1;
+        for (each in list.items())
+        {
+            var row = newRow(key, each.member("name").text() ?? "", depth);
+            row.owner = owner;
+            self.fillRow(&var row, each, "value", opened);
+            self.incoming.insertAt(next, row);
+            next += 1;
+        }
+    }
+
+    void fillRow(*var self, *var Row row, json.JsonValue from, string valueName, []string opened)
+    {
+        row.value.writeText(from.member(valueName).text() ?? "");
+        row.typeName.writeText(from.member("type").text() ?? "");
+        row.parts = from.member("variablesReference").integer() ?? 0;
+        row.isOpen = row.parts != 0 && collections.positionOfItem(opened, row.key()) != null;
+        if (row.isOpen)
+        {
+            self.askForParts(row.key(), row.parts);
+        }
+    }
+
+    void receiveWatch(*var self, string expression, json.JsonValue body, string problem, []string opened)
+    {
+        val key = newRow(watchedKey, expression, 1);
+        defer key.release();
+        val place = self.positionOfRow(self.incoming.items(), key.key()) ?? return;
+        val row = unsafe self.incoming.removeAt(place);
+        var changed = row;
+        self.fillRow(&var changed, body, "result", opened);
+        if (problem.length > 0)
+        {
+            changed.value.writeText(problem);
+            changed.hasFailed = true;
+        }
+        self.incoming.insertAt(place, changed);
+    }
+
+    ?usize positionOfRow(*self, []Row rows, string key)
+    {
+        for (i, *row in rows)
+        {
+            if (row.key() == key)
+            {
+                return i;
+            }
+        }
+        return null;
+    }
+
+    /// Shows the new rows if nothing is missing any more.
+    void finishAnswer(*var self)
+    {
+        self.missingAnswers -= 1;
+        if (self.missingAnswers > 0)
+        {
+            return;
+        }
+        val depth = self.calls.count() - self.currentCall;
+        val name = if (self.currentCall < self.calls.count()) self.calls.items()[self.currentCall].name() else "";
+        val isSameCall = depth == self.shownDepth && name == self.shownName.text();
+        self.shownDepth = depth;
+        val nameCopy = assistant.copyOf(name);
+        replaceValue(&var self.shownName, nameCopy).release();
+        for (*var row in &var self.incoming.mutableItems()[..])
+        {
+            val before = self.positionOfRow(self.rows.items(), row.key());
+            if (before != null && isSameCall && !row.hasFailed)
+            {
+                val old = &self.rows.items()[before];
+                row.hasChanged = if (self.isNewStop) old.value.text() != row.value.text() && old.value.length() > 0 else old.hasChanged || old.value.text() != row.value.text();
+            }
+        }
+        self.isNewStop = false;
+        val rows = replaceValue(&var self.incoming, collections.List<Row>.create());
+        // The rows have copies of all texts, and depend on nothing else.
+        val old = unsafe replaceValue(&var self.rows, rows);
+        old.releaseEach(void(Row each) { each.release(); });
+    }
+}
+
+/// A row without a value. Its key has the key of the outer one in front.
+@escapes Row newRow(string outer, string name, usize depth)
+{
+    var key = assistant.copyOf(outer);
+    if (outer.length > 0)
+    {
+        key.writeText("\n");
+    }
+    key.writeText(name);
+    return Row
+    {
+        keyText = key,
+        nameText = assistant.copyOf(name),
+        value = texts.TextBuilder.create(),
+        typeName = texts.TextBuilder.create(),
+        parts = 0,
+        owner = 0,
+        depth = depth,
+    };
+}
+
+/// Lines without code cannot be stopped at, so the debugger takes the next ones.
+void moveBreakpoints(*var breakpoints.Breakpoints points, string path, json.JsonValue answers)
+{
+    var usize next = 0;
+    for (*var each in &var points.all.mutableItems()[..])
+    {
+        if (each.path() != path || !each.isEnabled)
+        {
+            continue;
+        }
+        val answer = answers.item(next);
+        next += 1;
+        val line = answer.member("line").integer() ?? continue;
+        if ((answer.member("verified").boolean() ?? false) && line > 0)
+        {
+            each.line = cast<usize>(line) - 1;
+        }
+    }
+}
+
+void writeMember(*var json.JsonWriter writer, string name, string value)
+{
+    writer.writeName(name);
+    writer.writeText(value);
+}
+
+void writeNumber(*var json.JsonWriter writer, string name, int64 value)
+{
+    writer.writeName(name);
+    writer.writeInteger(value);
+}

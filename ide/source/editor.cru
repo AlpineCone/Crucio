@@ -5,6 +5,7 @@ import std.mathematics;
 import std.textBuffers;
 import std.texts;
 import areas;
+import breakpoints;
 import documents;
 import highlighting;
 import icons;
@@ -100,7 +101,21 @@ pub enum EditorRequest
     Menu, // At the mouse.
     RunProgram,
     RunTest(usize line),
+    ToggleBreakpoint(usize line),
+    BreakpointMenu(usize line), // At the mouse.
     GoToDefinition,
+}
+
+/// What the debugger adds to a file.
+pub struct Marks
+{
+    pub []breakpoints.Breakpoint breakpoints;
+    /// Where the program stands, if that is in this file.
+    pub ?usize line = null;
+    /// Whether that is a place that called another function.
+    pub bool isCaller = false;
+    /// What is wrong there, or nothing.
+    pub string mistake = "";
 }
 
 float32 markWidth = 22;
@@ -220,7 +235,7 @@ float32 gutterWidth(*OpenFile file, float32 cellWidth)
         count /= 10;
         digits += 1;
     }
-    return markWidth + (if (options.showsLineNumbers) digits * cellWidth else -8) + 16;
+    return markWidth + (if (options.showsLineNumbers) digits * cellWidth else 2) + 16;
 }
 
 View viewOf(*OpenFile file, areas.Area area, float32 cellWidth)
@@ -262,7 +277,7 @@ void scrollToCursor(*var OpenFile file, *View view)
 }
 
 /// Shows a file in this area, and changes it with everything that was typed.
-pub EditorRequest showEditor(*var widgets.Interface ui, *var OpenFile file, areas.Area area, []problems.Problem found, string wanted)
+pub EditorRequest showEditor(*var widgets.Interface ui, *var OpenFile file, areas.Area area, []problems.Problem found, string wanted, Marks marks)
 {
     val document = &var file.document;
     val cellWidth = ui.canvas.codeWidth(theme.codeSize);
@@ -378,6 +393,12 @@ pub EditorRequest showEditor(*var widgets.Interface ui, *var OpenFile file, area
     {
         ui.canvas.fill(areas.Area { x = area.x, y = view.lineTop(cursorLine), width = area.width, height = theme.lineHeight }, theme.currentLine);
     }
+    val stoppedLine = marks.line;
+    val stopColor = if (marks.mistake.length > 0) theme.bad else if (marks.isCaller) theme.good else theme.warning;
+    if (stoppedLine != null)
+    {
+        ui.canvas.fill(areas.Area { x = area.x, y = view.lineTop(stoppedLine), width = area.width, height = theme.lineHeight }, stopColor.withAlpha(50));
+    }
     ui.canvas.limitTo(view.code);
     for (line in firstLine..lastLine)
     {
@@ -400,6 +421,12 @@ pub EditorRequest showEditor(*var widgets.Interface ui, *var OpenFile file, area
         }
     }
     showText(ui, file, &view, firstLine, lastLine);
+    if (stoppedLine != null && stoppedLine < document.lineCount() && marks.mistake.length > 0)
+    {
+        val text = document.lineText(stoppedLine);
+        val place = areas.Area { x = view.cellLeft(cellOf(text, text.length) + 3), y = view.lineTop(stoppedLine), width = area.width, height = theme.lineHeight };
+        _ = ui.canvas.write(place, marks.mistake, .Text, theme.textSize, theme.bad);
+    }
     for (*problem in found)
     {
         if (problem.path() == document.path())
@@ -440,15 +467,50 @@ pub EditorRequest showEditor(*var widgets.Interface ui, *var OpenFile file, area
         val top = view.lineTop(line);
         var row = areas.Area { x = gutter.x, y = top, width = gutter.width, height = theme.lineHeight };
         val mark = row.cutLeft(markWidth);
-        var digits = ['\0'; 20];
-        val number = textBuffers.formatIntoBuffer(&var digits[..], "{line + 1}") ?? "";
-        _ = row.cutRight(16);
-        _ = row.cutLeft(row.width - cellWidth * cast<float32>(number.length));
-        if (options.showsLineNumbers)
+        // A click next to the number lets the program stop here.
+        val point = breakpointAt(marks.breakpoints, document.path(), line);
+        val number = areas.Area { x = row.x, y = top, width = row.width - 6, height = theme.lineHeight };
+        val visible = number.sharedWith(area);
+        var isOverNumber = false;
+        if (texts.endsWith(document.path(), ".cru") && visible.height > 0)
         {
-            _ = ui.canvas.write(row, number, .Code, theme.codeSize, if (line == cursorLine) theme.text else theme.faintText);
+            val touched = widgets.widgetNumber("lineNumber", line);
+            val numberTouch = ui.touch(touched, visible);
+            isOverNumber = numberTouch.isOver;
+            if (isOverNumber)
+            {
+                ui.mouseShape = .Hand;
+                ui.explain(touched, visible, if (point == null) "Stop here when the program is debugged" else if (point.message.length() > 0) point.message.text() else if (point.condition.length() > 0) point.condition.text() else "Do not stop here any more");
+            }
+            if (numberTouch.isClicked)
+            {
+                request = .ToggleBreakpoint(line);
+            }
+            if (numberTouch.isRightClicked)
+            {
+                request = .BreakpointMenu(line);
+            }
+        }
+        if (point != null || isOverNumber)
+        {
+            val color = if (point == null) theme.bad.withAlpha(90) else colorOfBreakpoint(point);
+            val size = mathematics.minimumOf<float32>(theme.lineHeight - 7, 14);
+            ui.canvas.fillRound(areas.Area { x = number.right() - size - 6, y = top + (theme.lineHeight - size) / 2, width = size, height = size }, size / 2, color);
+        }
+        var digits = ['\0'; 20];
+        val numberText = textBuffers.formatIntoBuffer(&var digits[..], "{line + 1}") ?? "";
+        _ = row.cutRight(16);
+        _ = row.cutLeft(row.width - cellWidth * cast<float32>(numberText.length));
+        if (options.showsLineNumbers && point == null && !isOverNumber)
+        {
+            _ = ui.canvas.write(row, numberText, .Code, theme.codeSize, if (line == cursorLine) theme.text else theme.faintText);
         }
 
+        if (stoppedLine != null && stoppedLine == line)
+        {
+            ui.canvas.drawIcon(mark, .Arrow, 14, stopColor);
+            continue;
+        }
         val text = document.lineText(line);
         val isTest = texts.startsWith(text, "test \"");
         if (startsProgram(text) || isTest)
@@ -462,7 +524,7 @@ pub EditorRequest showEditor(*var widgets.Interface ui, *var OpenFile file, area
     }
     for (*problem in found)
     {
-        if (problem.path() == document.path() && problem.start.line >= firstLine && problem.start.line < lastLine)
+        if (problem.path() == document.path() && problem.start.line >= firstLine && problem.start.line < lastLine && (stoppedLine == null || stoppedLine != problem.start.line))
         {
             val mark = areas.Area { x = gutter.x, y = view.lineTop(problem.start.line), width = markWidth, height = theme.lineHeight };
             ui.canvas.fill(mark, if (problem.start.line == cursorLine && options.marksCurrentLine) theme.currentLine else theme.background);
@@ -482,6 +544,38 @@ pub EditorRequest showEditor(*var widgets.Interface ui, *var OpenFile file, area
     }
     ui.canvas.limitTo(null);
     return request;
+}
+
+?*breakpoints.Breakpoint breakpointAt([]breakpoints.Breakpoint all, string path, usize line)
+{
+    for (*each in all)
+    {
+        if (each.line == line && each.path() == path)
+        {
+            return each;
+        }
+    }
+    return null;
+}
+
+/// Red always stops, yellow has a condition, and blue only prints a message.
+pub areas.Color colorOfBreakpoint(*breakpoints.Breakpoint point)
+{
+    val color = if (point.message.length() > 0) theme.accent else if (point.condition.length() > 0) theme.warning else theme.bad;
+    return if (point.isEnabled) color else color.withAlpha(90);
+}
+
+/// The names with dots between them that end at a position, such as "point.x".
+pub string expressionAt(*documents.Document document, usize position)
+{
+    val word = document.wordAt(position);
+    val text = document.text();
+    var start = word.start;
+    while (start > 1 && text[start - 1] == '.' && documents.isWordLetter(text[start - 2]))
+    {
+        start = document.wordAt(start - 2).start;
+    }
+    return text[start..word.end];
 }
 
 pub icons.Icon iconOf(problems.Severity severity)
@@ -607,4 +701,13 @@ test "columns and cells"
     expect(cellOf("äb", 2) == 1);
     expect(columnAt("äb", 1.2) == 2);
     expect(columnAt("\ta", 1) == 0 && columnAt("\ta", 3) == 1 && columnAt("ab", 9) == 2);
+}
+
+test "expressions below the mouse"
+{
+    val document = documents.Document.create("", "a = point.place.x + 1;");
+    defer document.release();
+    expect(expressionAt(&document, 11) == "point.place");
+    expect(expressionAt(&document, 16) == "point.place.x");
+    expect(expressionAt(&document, 0) == "a");
 }

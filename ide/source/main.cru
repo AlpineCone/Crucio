@@ -131,6 +131,13 @@ void runWindow(@escapes *var sdl.SDL_Window handle, @escapes *var sdl.SDL_Render
     {
         bench.talkToCompiler();
         bench.readProgram();
+        bench.talkToDebugger();
+        if (bench.wantsAttention)
+        {
+            // The program that has stopped may be in front of it.
+            bench.wantsAttention = false;
+            _ = unsafe sdl.SDL_RaiseWindow(handle);
+        }
         var width = 0;
         var height = 0;
         unsafe
@@ -228,7 +235,7 @@ void openArgument(*var workbench.Workbench bench, string argument)
     {
         path.writeText(texts.trimSpaces(argument));
     }
-    val clean = workbench.withSlashes(path.text());
+    val clean = assistant.withSlashes(path.text());
     replaceValue(&var path, clean).release();
     while (path.length() > 1 && texts.endsWith(path.text(), "/"))
     {

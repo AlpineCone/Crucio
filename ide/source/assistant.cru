@@ -536,35 +536,11 @@ pub resource struct Assistant
         {
             self.isRunning = false;
         }
-        var usize start = 0;
         while (true)
         {
-            val rest = self.received.text()[start..];
-            val headEnd = texts.positionOf(rest, "\r\n\r\n") ?? break;
-            val name = "Content-Length: ";
-            val head = rest[..headEnd];
-            if (!texts.startsWith(head, name))
-            {
-                self.isRunning = false;
-                break;
-            }
-            val length = texts.readInteger<usize>(texts.trimSpaces(head[name.length..])) catch (_) break;
-            if (rest.length < headEnd + 4 + length)
-            {
-                break;
-            }
-            var message = texts.TextBuilder.create();
+            val message = takeMessage(&var self.received) ?? break;
             defer message.release();
-            message.writeText(rest[headEnd + 4..][..length]);
-            start += headEnd + 4 + length;
             self.receiveMessage(message.text());
-        }
-        // Keeps the part of a message that has not come as a whole.
-        if (start > 0)
-        {
-            var rest = texts.TextBuilder.create();
-            rest.writeText(self.received.text()[start..]);
-            replaceValue(&var self.received, rest).release();
         }
     }
 
@@ -975,4 +951,46 @@ test "addresses of files"
     val windowsPath = pathFromAddress("file:///C%3A/x.cru");
     defer windowsPath.release();
     expect(windowsPath.text() == "C:/x.cru");
+}
+
+/// Windows knows two ways to write a path. Here it always has slashes.
+@escapes pub texts.TextBuilder withSlashes(string path)
+{
+    var copy = texts.TextBuilder.create();
+    for (i, letter in path)
+    {
+        copy.writeText(if (target.operatingSystem == .Windows && letter == '\\') "/" else path[i..i + 1]);
+    }
+    return copy;
+}
+
+/// Takes the first message out of what came from a server, or null if it is not complete yet.
+@escapes pub ?texts.TextBuilder takeMessage(*var texts.TextBuilder received)
+{
+    val all = received.text();
+    val headEnd = texts.positionOf(all, "\r\n\r\n") ?? return null;
+    val name = "Content-Length: ";
+    if (!texts.startsWith(all, name))
+    {
+        return null;
+    }
+    val length = texts.readInteger<usize>(texts.trimSpaces(all[name.length..headEnd])) catch (_) return null;
+    val start = headEnd + 4;
+    if (all.length - start < length)
+    {
+        return null;
+    }
+    val message = copyOf(all[start..][..length]);
+    val rest = copyOf(all[start + length..]);
+    replaceValue(received, rest).release();
+    return message;
+}
+
+test "messages of a server"
+{
+    var received = copyOf("Content-Length: 2\r\n\r\nabContent-Length: 3\r\n\r\nx");
+    defer received.release();
+    val message = takeMessage(&var received) ?? return;
+    defer message.release();
+    expect(message.text() == "ab" && takeMessage(&var received) == null && texts.endsWith(received.text(), "x"));
 }

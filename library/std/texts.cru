@@ -982,6 +982,8 @@ pub resource struct TextBuilder : TextWriter
 /// defer names.release();
 /// names.append("Ada");
 /// expect(names.items()[0] == "Ada");
+/// names.removeAt(0);
+/// expect(names.count() == 0);
 /// ```
 pub resource struct TextList
 {
@@ -1014,6 +1016,13 @@ pub resource struct TextList
     pub usize count(*self)
     {
         return self.copies.count();
+    }
+
+    /// Takes a text out of the list. The ones behind it move up.
+    pub void removeAt(*var self, usize index)
+    {
+        val copy = self.copies.removeAt(index);
+        unsafe releaseText(sliceFrom(bitCast<*var char8>(copy.pointer), copy.length));
     }
 
     pub void release(self)

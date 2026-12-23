@@ -1,0 +1,185 @@
+// The lines at which people want the program to stop.
+
+import std.collections;
+import std.mathematics;
+import std.texts;
+import documents;
+
+pub resource struct Breakpoint
+{
+    texts.TextBuilder pathText;
+    pub usize line; // Counted from 0.
+    /// The program stops only if this is true, or always if it is empty.
+    pub texts.TextBuilder condition;
+    /// What is printed instead of stopping, or nothing.
+    pub texts.TextBuilder message;
+    pub bool isEnabled = true;
+
+    pub string path(*self)
+    {
+        return self.pathText.text();
+    }
+
+    pub void release(self)
+    {
+        self.pathText.release();
+        self.condition.release();
+        self.message.release();
+    }
+}
+
+pub resource struct Breakpoints
+{
+    pub collections.List<Breakpoint> all;
+
+    pub Self create()
+    {
+        return Self { all = collections.List<Breakpoint>.create() };
+    }
+
+    pub void release(self)
+    {
+        self.all.releaseEach(void(Breakpoint each) { each.release(); });
+    }
+
+    pub ?*var Breakpoint find(*var self, string path, usize line)
+    {
+        for (*var each in &var self.all.mutableItems()[..])
+        {
+            if (each.line == line && each.path() == path)
+            {
+                return each;
+            }
+        }
+        return null;
+    }
+
+    /// The one in a line, which is made if it is not there yet.
+    pub *var Breakpoint add(*var self, string path, usize line)
+    {
+        // They stay in the order of their files and lines.
+        var usize place = 0;
+        for (*each in self.all.items())
+        {
+            if (each.path() == path && each.line == line)
+            {
+                return &var self.all.mutableItems()[place];
+            }
+            if (isBehind(each.path(), path) || each.path() == path && each.line > line)
+            {
+                break;
+            }
+            place += 1;
+        }
+        var made = Breakpoint { pathText = texts.TextBuilder.create(), line = line, condition = texts.TextBuilder.create(), message = texts.TextBuilder.create() };
+        made.pathText.writeText(path);
+        self.all.insertAt(place, made);
+        return &var self.all.mutableItems()[place];
+    }
+
+    pub void removeAt(*var self, usize index)
+    {
+        val removed = unsafe self.all.removeAt(index);
+        removed.release();
+    }
+
+    pub void toggle(*var self, string path, usize line)
+    {
+        for (i, *each in self.all.items())
+        {
+            if (each.line == line && each.path() == path)
+            {
+                self.removeAt(i);
+                return;
+            }
+        }
+        _ = self.add(path, line);
+    }
+
+    /// Lets the breakpoints of a file follow their code when its text changes.
+    pub void follow(*var self, string path, []documents.LineChange changes)
+    {
+        for (change in changes)
+        {
+            var i = self.all.count();
+            while (i > 0)
+            {
+                i -= 1;
+                val each = &var self.all.mutableItems()[i];
+                if (each.path() != path)
+                {
+                    continue;
+                }
+                if (each.line >= change.first + change.removed)
+                {
+                    each.line = each.line - change.removed + change.added;
+                }
+                else if (each.line >= change.first + change.added)
+                {
+                    self.removeAt(i); // Its line is gone.
+                }
+            }
+        }
+    }
+
+    /// After a file or folder got another name, or was deleted if that is empty.
+    pub void movePath(*var self, string oldPath, string newPath)
+    {
+        var i = self.all.count();
+        while (i > 0)
+        {
+            i -= 1;
+            val each = &var self.all.mutableItems()[i];
+            if (!texts.startsWith(each.path(), oldPath))
+            {
+                continue;
+            }
+            val rest = each.path()[oldPath.length..];
+            if (rest.length > 0 && rest[0] != '/')
+            {
+                continue;
+            }
+            if (newPath.length == 0)
+            {
+                self.removeAt(i);
+                continue;
+            }
+            var path = texts.TextBuilder.create();
+            path.writeText(newPath);
+            path.writeText(rest);
+            replaceValue(&var each.pathText, path).release();
+        }
+    }
+}
+
+bool isBehind(string first, string second)
+{
+    for (i in 0..mathematics.minimumOf(first.length, second.length))
+    {
+        if (first[i] != second[i])
+        {
+            return first[i] > second[i];
+        }
+    }
+    return first.length > second.length;
+}
+
+test "breakpoints follow their lines"
+{
+    var points = Breakpoints.create();
+    defer points.release();
+    points.toggle("a", 5);
+    points.toggle("a", 9);
+    points.toggle("b", 5);
+    points.toggle("a", 7);
+    points.toggle("a", 7);
+    expect(points.all.count() == 3);
+    points.follow("a", [documents.LineChange { first = 2, removed = 0, added = 3 }]);
+    expect(points.find("a", 8) != null && points.find("a", 12) != null && points.find("b", 5) != null);
+    points.follow("a", [documents.LineChange { first = 7, removed = 2, added = 0 }]);
+    expect(points.all.count() == 2 && points.find("a", 10) != null);
+    points.movePath("a", "c/d");
+    expect(points.find("c/d", 10) != null);
+    points.movePath("c", "");
+    expect(points.all.count() == 1);
+}

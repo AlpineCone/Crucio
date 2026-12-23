@@ -7,7 +7,7 @@ pub enum Icon
 {
     NewFile, Open, Save, Undo, Redo, Run, Stop, Test, Check, File, Folder, OpenFolder,
     ChevronRight, ChevronDown, Close, Search, Error, Warning, Information, Menu, Plus, Bulb,
-    Function, Type, Field, Variable, Module, Word, Clean, Copy, Cut, Paste, Refresh, Settings, Dot, NewFolder, Rename, Trash,
+    Function, Type, Field, Variable, Module, Word, Clean, Copy, Cut, Paste, Refresh, Settings, Dot, NewFolder, Rename, Trash, Bug, Pause, StepOver, StepInto, StepOut, Arrow,
 }
 
 struct Drawing
@@ -57,6 +57,12 @@ Drawing drawingOf(Icon icon)
         .NewFolder => Drawing { path = "M2 13L2 3.5L6 3.5L7.5 5.5L14 5.5L14 8M2 13L8 13M11.5 9.5L11.5 14.5M9 12L14 12" },
         .Rename => Drawing { path = "M3 13L3.6 10.2L11 2.8L13.2 5L5.8 12.4ZM9.5 4.3L11.7 6.5" },
         .Trash => Drawing { path = "M2.5 4L13.5 4M6 4L6 2L10 2L10 4M4 4L4.7 14L11.3 14L12 4M6.6 6.5L6.8 11.5M9.4 6.5L9.2 11.5" },
+        .Bug => Drawing { path = "M8 5Q11.5 5 11.5 9.5Q11.5 14 8 14Q4.5 14 4.5 9.5Q4.5 5 8 5ZM8 5L8 14M5.6 5.4Q5.6 2.6 8 2.6Q10.4 2.6 10.4 5.4M4.6 7.5L2 5.8M4.5 10L1.5 10M4.9 12L2.4 13.8M11.4 7.5L14 5.8M11.5 10L14.5 10M11.1 12L13.6 13.8" },
+        .Pause => Drawing { path = "M4 3L6.8 3L6.8 13L4 13ZM9.2 3L12 3L12 13L9.2 13Z", isFilled = true },
+        .StepOver => Drawing { path = "M2 9Q3 4 8 4Q12 4 13.2 8M13.8 4.4L13.3 8.2L9.6 7.4M6.5 12.5L9.5 12.5" },
+        .StepInto => Drawing { path = "M8 2L8 10M4.8 7L8 10.2L11.2 7M4 13.5L12 13.5" },
+        .StepOut => Drawing { path = "M8 10.5L8 2.5M4.8 5.7L8 2.5L11.2 5.7M4 13.5L12 13.5" },
+        .Arrow => Drawing { path = "M2.5 6L8 6L8 3L13.5 8L8 13L8 10L2.5 10Z", isFilled = true },
         .Dot => Drawing { path = "M11.5 8Q11.5 11.5 8 11.5Q4.5 11.5 4.5 8Q4.5 4.5 8 4.5Q11.5 4.5 11.5 8Z", isFilled = true },
     };
 }

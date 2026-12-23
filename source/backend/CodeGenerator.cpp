@@ -1319,7 +1319,7 @@ private:
         std::vector<llvm::Constant*> places;
         for (const Global& global : program.globals) {
             const auto known = globals.find(&global);
-            if (known != globals.end() && global.module != nullptr && !global.module->isLibrary && !global.isExtern && !global.isThreadLocal) {
+            if (known != globals.end() && global.declaration != nullptr && global.module != nullptr && !global.module->isLibrary && !global.isExtern && !global.isThreadLocal) {
                 debugMap->globals.push_back(&global);
                 places.push_back(known->second);
             }

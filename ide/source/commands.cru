@@ -40,7 +40,17 @@ pub enum Command
     LargerText,
     SmallerText,
     Run,
+    Debug,
     Stop,
+    Continue,
+    Pause,
+    StepOver,
+    StepInto,
+    StepOut,
+    ToggleBreakpoint,
+    BreakpointCondition,
+    BreakpointMessage,
+    RemoveBreakpoints,
     Test,
     Build,
     RenameFile,
@@ -84,7 +94,17 @@ pub enum Command
             .LargerText => "Larger text",
             .SmallerText => "Smaller text",
             .Run => "Run",
+            .Debug => "Debug",
             .Stop => "Stop",
+            .Continue => "Continue",
+            .Pause => "Pause",
+            .StepOver => "Next line",
+            .StepInto => "Into the function",
+            .StepOut => "Out of the function",
+            .ToggleBreakpoint => "Stop at this line",
+            .BreakpointCondition => "Stop only if…",
+            .BreakpointMessage => "Print a message here…",
+            .RemoveBreakpoints => "Remove all breakpoints",
             .Test => "Run all tests",
             .Build => "Build",
             .RenameFile => "Rename…",
@@ -112,6 +132,13 @@ pub enum Command
             .FormatFile => .Clean,
             .ShowFixes => .Bulb,
             .Run => .Run,
+            .Debug => .Bug,
+            .Continue => .Run,
+            .Pause => .Pause,
+            .StepOver => .StepOver,
+            .StepInto => .StepInto,
+            .StepOut => .StepOut,
+            .ToggleBreakpoint => .Dot,
             .Stop => .Stop,
             .Test => .Test,
             .Build => .Check,
@@ -154,6 +181,11 @@ pub enum Command
             .LargerText => Shortcut { code = sdl.SDLK_EQUALS, name = "Ctrl+=" },
             .SmallerText => Shortcut { code = sdl.SDLK_MINUS, name = "Ctrl+-" },
             .Run => Shortcut { code = sdl.SDLK_F5, hasControl = false, name = "F5" },
+            .Debug => Shortcut { code = sdl.SDLK_F6, hasControl = false, name = "F6" },
+            .ToggleBreakpoint => Shortcut { code = sdl.SDLK_F9, hasControl = false, name = "F9" },
+            .StepOver => Shortcut { code = sdl.SDLK_F10, hasControl = false, name = "F10" },
+            .StepInto => Shortcut { code = sdl.SDLK_F11, hasControl = false, name = "F11" },
+            .StepOut => Shortcut { code = sdl.SDLK_F11, hasControl = false, hasShift = true, name = "Shift+F11" },
             .Stop => Shortcut { code = sdl.SDLK_F5, hasControl = false, hasShift = true, name = "Shift+F5" },
             else => null,
         };
@@ -190,6 +222,7 @@ pub enum MenuKind
     Help,
     InCode, // The ones at the mouse.
     InFiles,
+    InMargin, // Next to the numbers of the lines.
     InFolder, // Where there are no more files.
 }
 
@@ -206,6 +239,7 @@ pub []?Command commandsOf(MenuKind menu)
         .Help => helpMenu,
         .InCode => inCodeMenu,
         .InFiles => inFilesMenu,
+        .InMargin => inMarginMenu,
         .InFolder => inFolderMenu,
     };
 }
@@ -214,7 +248,8 @@ pub []?Command commandsOf(MenuKind menu)
 []?Command editMenu = [.Undo, .Redo, null, .Cut, .Copy, .Paste, .SelectAll, null, .Find, .Replace, .FindEverywhere, null, .GoTo];
 []?Command codeMenu = [.GoToDefinition, .FindUses, .RenameSymbol, null, .ShowFixes, .Suggest, .ToggleComment, .FormatFile];
 []?Command viewMenu = [.ToggleFiles, .ToggleBottom, null, .ToggleColors, .LargerText, .SmallerText, null, .Settings];
-[]?Command runMenu = [.Run, .Stop, null, .Test, .Build];
+[]?Command runMenu = [.Run, .Debug, .Stop, null, .Continue, .Pause, .StepOver, .StepInto, .StepOut, null, .ToggleBreakpoint, .RemoveBreakpoints, null, .Test, .Build];
+[]?Command inMarginMenu = [.BreakpointCondition, .BreakpointMessage, null, .RemoveBreakpoints];
 []?Command helpMenu = [.About];
 []?Command inCodeMenu = [.Cut, .Copy, .Paste, null, .GoToDefinition, .FindUses, .RenameSymbol, .ShowFixes, null, .ToggleComment, .FormatFile];
 []?Command inFolderMenu = [.NewFile, .NewFolder];
@@ -227,5 +262,6 @@ pub string titleOf(MenuKind menu)
 
 pub []Command allCommands = [
     .NewFile, .OpenFolder, .Save, .SaveAll, .CloseFile, .Undo, .Redo, .Cut, .Copy, .Paste, .SelectAll, .GoTo, .Find, .FindEverywhere, .Replace, .ToggleComment,
-    .FormatFile, .GoToDefinition, .FindUses, .RenameSymbol, .ShowFixes, .Suggest, .Settings, .LargerText, .SmallerText, .Run, .Stop,
+    .FormatFile, .GoToDefinition, .FindUses, .RenameSymbol, .ShowFixes, .Suggest, .Settings, .LargerText, .SmallerText, .Run, .Debug, .Stop,
+    .ToggleBreakpoint, .StepOver, .StepInto, .StepOut,
 ];
