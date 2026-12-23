@@ -22,7 +22,7 @@ count = int(sys.argv[2]) if len(sys.argv) > 2 else 60
 seed = int(sys.argv[3]) if len(sys.argv) > 3 else random.randrange(1 << 32)
 
 START = """
-struct Log { [2000]int32 states; int32 made; int32 wrong; int32 rounds; }
+struct Log { [6000]int32 states; int32 made; int32 wrong; int32 rounds; }
 enum Problem { Bad }
 resource struct R {
     int32 id; *var Log log;
@@ -212,7 +212,7 @@ def keep(text):
 def program(number):
     """Returns the problems, how many functions were tried and how many accepted."""
     chooser = random.Random(f"{seed} {number}")
-    made = [Maker(chooser).function(f"f{i}").replace("var Log log;", "var log = Log { states = [0; 2000], made = 0, wrong = 0, rounds = 0 };") for i in range(60)]
+    made = [Maker(chooser).function(f"f{i}").replace("var Log log;", "var log = Log { states = [0; 6000], made = 0, wrong = 0, rounds = 0 };") for i in range(60)]
     with tempfile.TemporaryDirectory() as folder:
         path = os.path.join(folder, "moves.cru")
 

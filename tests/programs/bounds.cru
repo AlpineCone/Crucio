@@ -7,7 +7,7 @@ struct Num : Comparable<Num>, Ordered { int32 v;
   bool isLessThan(*self, *Self other) { return self.v < other.v; } }
 T best<T : Comparable<T> + Copyable>([]T items) {
   var r = items[0]; for (*i in items) { if (i.compare(&r) > 0) { r = *i; } } return r; }
-struct Wrap<T : Ordered> : Ordered { T in_; bool isLessThan(*self, *Self o) { return self.in_.isLessThan(&o.in_); } }
+struct Wrap<T : Ordered> : Ordered { T inner; bool isLessThan(*self, *Self o) { return self.inner.isLessThan(&o.inner); } }
 T max<T : Ordered>(T a, T b) { return if (a.isLessThan(&b)) b else a; }
 type Cmp = Comparable<Num>;
 int32 viaDyn(*Cmp c, *Num o) { return c.compare(o); }
@@ -24,8 +24,8 @@ int32 main() {
   val a = [Num { v = 3 }, Num { v = 9 }, Num { v = 4 }];
   number(best(a[..]).v); // output: 9
   number(viaDyn(&a[1], &a[0])); // output: 6
-  number(max(Wrap<Num> { in_ = a[0] }, Wrap<Num> { in_ = a[2] }).in_.v); // output: 4
-  number(max(Wrap<Wrap<int32>> { in_ = Wrap<int32> { in_ = 5 } }, Wrap<Wrap<int32>> { in_ = Wrap<int32> { in_ = 7 } }).in_.in_); // output: 7
+  number(max(Wrap<Num> { inner = a[0] }, Wrap<Num> { inner = a[2] }).inner.v); // output: 4
+  number(max(Wrap<Wrap<int32>> { inner = Wrap<int32> { inner = 5 } }, Wrap<Wrap<int32>> { inner = Wrap<int32> { inner = 7 } }).inner.inner); // output: 7
   number(if (isEven('x', 7)) 1 else 0); // output: 0
   number(Opt<int32> { v = 5 }.get() catch (e) 0); // output: 5
   number(Opt<int32> {}.get() catch (e) -5); // output: -5

@@ -51,7 +51,7 @@ def program(path, mode):
 
 def errors(path):
     """`// error: text` expects an error on its line whose message has this text,
-    and `// error on Unix: text` does so only there."""
+    and `// error on Unix: text` does so only there. `// warning: text` expects exactly this warning."""
     expected = []
     mark = "// error: "
     for number, line in enumerate(path.read_text().splitlines(), 1):
@@ -59,6 +59,12 @@ def errors(path):
             line = line.replace("// error on Unix: ", mark)
         expected += [(number, message.strip()) for message in line.split(mark)[1:]]
     result = crucio("check", str(path))
+    warned = [(int(line), message) for line, message in re.findall(r"^.*?:(\d+):\d+: warning: (.*)$", result.stderr, re.M)]
+    missing = [(number, message) for number, line in enumerate(path.read_text().splitlines(), 1)
+               for message in re.findall(r"// warning: (.*?)(?= // warning: |$)", line)
+               if (number, message) not in warned]
+    if missing:
+        return [f"line {number}: no warning '{message}'" for number, message in missing]
     found = [(int(line), message) for line, message in re.findall(r"^.*?:(\d+):\d+: error: (.*)$", result.stderr, re.M)]
     problems = []
     for number, message in expected:
@@ -180,6 +186,10 @@ failed: error
         result = crucio("test", "--mode", mode, path, name)
         if result.stdout.strip() != output or result.returncode != code:
             problems.append(f"{name}: {result.stdout.strip()!r} and exit code {result.returncode}, {result.stderr}")
+    if os.name != "nt":  # `env` runs a program just as an emulator does.
+        result = crucio("test", "--mode", mode, "--runner", "env", path, "works")
+        if result.stdout.strip() != "1 test, 0 failed":
+            problems.append(f"with a runner: {result.stdout.strip()!r}, {result.stderr}")
     if crucio("run", "--mode", mode, path).stdout.strip() != "main":
         problems.append("the program itself does not run")
     return problems

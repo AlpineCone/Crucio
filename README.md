@@ -30,9 +30,14 @@ The compiler builds and runs programs. What works so far:
 - `float128` on Linux only, because other systems lack the functions it needs
 - Executables and shared libraries for the system it runs on, and static libraries and object files for Linux, macOS and Windows on x86-64 and ARM64. Libraries come with a C header
 
-Everything else in the reference gives an error that says it is not supported yet: vectors, unions, and functions that build types.
+- Vectors, unions, functions that build types, inline assembly and volatile access
+- Structs, unions and vectors by value between C and Crucio, also in callbacks, and the bit-fields of C
+- Programs without an operating system, with `--linker-script`
+- Debug information with types and variables, for GDB, LLDB and Visual Studio
 
-From C headers, bit-fields, vector types, `long double` on x86-64 and function pointers that take structs cannot be used yet.
+These parts of the reference are still missing: project files and packages, `crucio format` and `crucio doc`, thread sanitizer builds, and linking for another system without its libraries.
+
+From C headers, `long double` on x86-64, atomic types and function pointers with `...` cannot be used yet.
 
 ## Building
 

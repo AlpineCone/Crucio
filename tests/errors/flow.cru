@@ -124,3 +124,10 @@ void unsafety() {
     _ = unsafe printf("%s", "x");
     _ = unsafe printf("%d", [1, 2]);              // error: a [2]int32 cannot be passed to C here
 }
+
+struct Small { uint8 only; }
+resource struct Owner { int32 handle; void close(self) { _ = self.handle; } }
+void casts(*void nothing) {
+    _ = unsafe bitCast<int32>(Small { only = 1 });   // error: have different sizes: 1 and 4 bytes
+    val owner = unsafe bitCast<Owner>(cast<int32>(3)); // error: is a resource
+}

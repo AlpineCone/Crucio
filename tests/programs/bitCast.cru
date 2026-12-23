@@ -1,0 +1,54 @@
+import std.console;
+
+struct Pair { int32 first; int32 second; }
+struct Color { uint8 red; uint8 green; uint8 blue; uint8 alpha; }
+struct Three { float32 x; float32 y; float32 z; }
+struct Wide { [3]uint64 parts; }
+enum Level { Low, High }
+
+T same<T : Copyable, B : Copyable>(T value) { return unsafe bitCast<T>(bitCast<B>(value)); }
+int32 twice(int32 value) { return value * 2; }
+
+void main() {
+    val pair = Pair { first = 1, second = -2 };
+    val whole = unsafe bitCast<uint64>(pair);
+    console.printLine("{whole:x}"); // output: fffffffe00000001
+    val back = unsafe bitCast<Pair>(whole + 1);
+    console.printLine("{back.first} {back.second}"); // output: 2 -2
+    [2]int32 both = unsafe bitCast<[2]int32>(back);
+    console.printLine("{both[0]} {both[1]}"); // output: 2 -2
+
+    val color = unsafe bitCast<Color>(cast<uint32>(0x04030201));
+    console.printLine("{color.red} {color.green} {color.blue} {color.alpha}"); // output: 1 2 3 4
+    [4]uint8 bytes = [0, 0, 128, 63];
+    console.printLine("{unsafe bitCast<float32>(bytes)}"); // output: 1.0
+
+    vector<float32, 3> place = [1, 2, 3];
+    val three = unsafe bitCast<Three>(place);
+    console.printLine("{three.x} {three.y} {three.z}"); // output: 1.0 2.0 3.0
+    val moved = unsafe bitCast<vector<float32, 3>>(three) + place;
+    console.printLine("{moved.x} {moved.y} {moved.z}"); // output: 2.0 4.0 6.0
+
+    val text = "hello";
+    [2]usize parts = unsafe bitCast<[2]usize>(text);
+    console.printLine("{parts[1]} {unsafe bitCast<string>(parts)}"); // output: 5 hello
+    val wide = same<Wide, [24]uint8>(Wide { parts = [7, 8, 9] });
+    console.printLine("{wide.parts[0]} {wide.parts[2]}"); // output: 7 9
+    console.printLine("{same<int32, float32>(12345)} {same<float64, Pair>(0.5)}"); // output: 12345 0.5
+
+    val address = unsafe bitCast<usize>(twice);
+    val function = unsafe bitCast<int32(int32)>(address);
+    console.printLine("{function(21)} {unsafe bitCast<bool>(cast<uint8>(1))}"); // output: 42 true
+    var fixed = 3;
+    *int32 readOnly = &fixed;
+    unsafe { *bitCast<*var int32>(readOnly) = 4; }
+    console.printLine("{fixed}"); // output: 4
+    []int32 numbers = both[..];
+    val writable = unsafe bitCast<[]var int32>(numbers);
+    writable[0] = 9;
+    console.printLine("{numbers[0]}"); // output: 9
+    val level = unsafe bitCast<uint8>(Level.High);
+    console.printLine("{level}"); // output: 1
+    ?int32 maybe = 5;
+    console.printLine("{unsafe bitCast<Pair>(maybe).first}"); // output: 5
+}

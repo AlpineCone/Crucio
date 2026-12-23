@@ -5,6 +5,8 @@
 #include "Library.h"
 #include "comptime/Interpreter.h"
 #include "semantic/Moves.h"
+#include "semantic/NameStyle.h"
+#include "semantic/Registers.h"
 #include "semantic/Scopes.h"
 
 #include <llvm/ADT/SmallString.h>
@@ -140,6 +142,9 @@ public:
         module = &set.modules[0];
         checkMain();
         reportUnusedImports();
+        for (Module& item : set.modules) {
+            checkNameStyle(item);
+        }
     }
 
 private:
@@ -3555,7 +3560,9 @@ private:
 
     Stmt* checkLocal(const LocalStmt& node) {
         const Type* wanted = node.type != nullptr ? resolveValueType(node.type, "a variable is") : nullptr;
-        Expr* value = checkValue(node.value, wanted);
+        const bool isName = node.value->kind == NodeKind::NameExpr || node.value->kind == NodeKind::MemberExpr;
+        const bool isType = body.buildsType && wanted == nullptr && isName && asTypeName(node.value) != nullptr;
+        Expr* value = checkValue(node.value, isType ? types.typeType : wanted);
         if (wanted != nullptr) {
             value = coerce(value, wanted);
         } else {
@@ -3650,15 +3657,15 @@ private:
         }
         Stmt* stmt = makeStmt(StmtKind::Asm, range);
         std::vector<AssemblyOperand> operands;
+        const bool isArm = program.target.architecture == "Arm64";
+        std::set<std::string> ins;
+        std::set<std::string> outs;
         bool isGood = true;
         for (const AsmOperand& operand : node.operands) {
             AssemblyOperand made{operand.kind, textOf(operand.place), nullptr};
             const SourceRange where = module->tree.source.tokens[operand.place].range;
-            const bool isName = !made.place.empty() && std::ranges::all_of(made.place, [](char c) {
-                return (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '_';
-            });
-            if (!isName) {
-                error(where, "this is the name of a register in small letters, or \"reg\" for any");
+            if ((made.place == "memory") != (operand.kind == AsmOperand::Kind::Clobber) && (made.place == "memory" || made.place == "reg")) {
+                error(where, "{}", made.place == "memory" ? "only 'clobber' can name the memory" : "name the register that the code changes");
                 isGood = false;
             }
             if (operand.kind == AsmOperand::Kind::In) {
@@ -3677,21 +3684,25 @@ private:
                 }
             }
             isGood &= made.value == nullptr || made.value->kind != ExprKind::Error;
+            if (isGood && made.place != "reg" && made.place != "memory" && (made.value == nullptr || !isAbstract(made.value->type))) {
+                Register found = made.value == nullptr ? findChanged(made.place, isArm) : findRegister(made.place, made.value->type, isArm);
+                // One register can bring a value in and another one out.
+                const bool isIn = operand.kind != AsmOperand::Kind::Out;
+                const bool isOut = operand.kind != AsmOperand::Kind::In;
+                if (found.problem.empty() && ((isIn && !ins.insert(found.family).second) | (isOut && !outs.insert(found.family).second)) != 0) {
+                    found.problem = std::format("the register '{}' is used twice", made.place);
+                }
+                if (!found.problem.empty()) {
+                    error(where, "{}", found.problem);
+                    isGood = false;
+                }
+                made.place = program.texts.emplace_back(std::move(found.name));
+            }
             operands.push_back(made);
         }
         stmt->code = textOf(node.code);
         stmt->operands = program.arena.copy(operands);
         return checkAssemblyText(*stmt, module->tree.source.tokens[node.code].range) && isGood ? stmt : nullptr;
-    }
-
-    static bool fitsRegister(const Type* type) {
-        const Type* lane = laneOf(type);
-        const uint64_t bits = type->is(TypeKind::Vector) ? type->length * lane->bits : lane->bits;
-        if (type->is(TypeKind::Vector)) {
-            return lane->isNumber() && (bits == 64 || bits == 128 || bits == 256 || bits == 512);
-        }
-        return type->is(TypeKind::Pointer) || type->isNullable() || type->is(TypeKind::Function) ||
-               ((type->isNumber() || type->is(TypeKind::Character)) && bits <= 64);
     }
 
     /// Whether every `{0}` stands for an operand.
@@ -6447,7 +6458,7 @@ private:
             return checkComptimeCall(node, callee, name);
         }
         if (!isSize && !isCast && name != "bitCast") {
-            error(rangeOf(&callee), "'{}' is not supported by the compiler yet", name);
+            error(rangeOf(&callee), "'{}' cannot be used here", name);
             return errorExpr(range);
         }
         if (callee.arguments.size() != 1) {
@@ -6492,20 +6503,25 @@ private:
         }
         if (name == "bitCast") {
             requireUnsafe(range, name);
-            const auto isScalar = [](const Type* t) {
-                return laneOf(t)->isNumber() || t->is(TypeKind::Character) || t->is(TypeKind::Pointer) ||
-                       t->isNullable();
-            };
-            if (!isScalar(from) || !isScalar(type)) {
-                error(range, "'bitCast' from {} to {} is not supported by the compiler yet", quoted(from),
-                      quoted(type));
+            if (isAbstract(from) || isAbstract(type)) {
+                return make(ExprKind::Unknown, type, range);
+            }
+            if (from->is(TypeKind::Void) || from->is(TypeKind::Never)) {
+                error(range, "{} has no bytes", quoted(from));
                 return errorExpr(range);
             }
+            for (const Type* one : {from, type}) {
+                if (!isCopyable(one)) {
+                    error(range, "{} is a resource, and a second one with the same bytes would be released twice", quoted(one));
+                    return errorExpr(range);
+                }
+            }
+            // The elements of a vector can be followed by free space, which does not count.
             const auto sizeOf = [this](const Type* t) {
                 return t->is(TypeKind::Vector) ? t->length * layoutOf(t->element).size : layoutOf(t).size;
             };
-            if (sizeOf(from) != sizeOf(type)) {
-                error(range, "{} and {} have different sizes", quoted(from), quoted(type));
+            if (sizeOf(from) != sizeOf(type) && layoutOf(from).size != layoutOf(type).size) {
+                error(range, "{} and {} have different sizes: {} and {} bytes", quoted(from), quoted(type), sizeOf(from), sizeOf(type));
                 return errorExpr(range);
             }
             return place(convert(value, Conversion::Reinterpret, type), range);

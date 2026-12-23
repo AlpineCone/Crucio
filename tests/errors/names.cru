@@ -1,0 +1,32 @@
+// Names that do not look like those of other code. These are warnings, but one
+// error is needed for a file in this folder.
+
+int32 MAX_USERS = 3; // warning: the name of a variable is written in camelCase
+struct http_server { // warning: the name of a struct is written in PascalCase
+    int32 PortNumber; // warning: the name of a field is written in camelCase
+}
+enum State { idle, Busy(int32 Reason) } // warning: the name of a value of an enum is written in PascalCase
+interface shape { void Draw(*self); } // warning: the name of an interface is written in PascalCase
+type number = int32; // warning: the name of a type is written in PascalCase
+
+extern "C" int32 GetLastError(int32 Value);
+extern "C" {
+    int32 SDL_Init(uint32 Flags);
+    uint8 Kernel_End;
+}
+
+T First<T : Copyable, usize Count>([Count]T items) { return items[0]; } // warning: the name of a function is written in camelCase
+
+Type choose<T>() {
+    val Chosen = T;
+    return Chosen;
+}
+
+void main() {
+    val Chosen = 3; // warning: the name of a variable is written in camelCase
+    Rows: for (_, Item in [1, 2]) { // warning: the name of a label is written in camelCase
+        if (Item == Chosen) { break Rows; }
+    }
+    val http2 = 1;
+    wrong(); // error: there is no 'wrong' here
+}

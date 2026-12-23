@@ -24,7 +24,8 @@ type Smallest<uint64 limit> = comptime unsignedFor<limit>();
 
 type Items<T> = []T;
 Type listOf(bool isConstant, usize step) {
-    if (isConstant) { return Items<int32>; }
+    val Unchanging = Items<int32>;
+    if (isConstant) { return Unchanging; }
     return switch (step) { 1 => collections.List<int32>, else => IntAndFlag };
 }
 type Constant = comptime listOf(true, 1);
@@ -38,7 +39,8 @@ Type choose<T, bool isSmall>() {
 Type chosen<T>() {
     val isSmall = sizeOf<T>() < 100;
     val T2 = if (isSmall) pairOf<T, uint8>() else pairOf<T, T>();
-    return T2;
+    val Made = T2;
+    return Made;
 }
 type Chosen<T> = comptime chosen<T>();
 

@@ -19,6 +19,7 @@ add_library(crucioCompiler STATIC
   source/syntax/Lexer.cpp
   source/syntax/Parser.cpp
   source/syntax/Token.cpp
+  source/syntax/Walk.cpp
   source/text/Diagnostics.cpp
   source/text/SourceFile.cpp)
 target_include_directories(crucioCompiler PUBLIC source)
@@ -69,6 +70,8 @@ if(LLVMClangStatic_FOUND)
     source/semantic/Checker.cpp
     source/semantic/Module.cpp
     source/semantic/Moves.cpp
+    source/semantic/NameStyle.cpp
+    source/semantic/Registers.cpp
     source/semantic/Scopes.cpp
     source/semantic/Types.cpp)
   foreach(library IN ITEMS crucioClang crucioBackend)

@@ -72,13 +72,23 @@ def behavior(path, mode):
     """What a program prints and returns, or None if that may differ by mode."""
     built = subprocess.run([compiler, "build", "--mode", mode, "-o", path + mode, path], capture_output=True, text=True, timeout=20)
     if built.returncode:
+        # A function whose body got lost is one that C should have.
+        lost = re.findall(r"(?:undefined|unresolved external) symbol:? (\S+)", built.stderr)
+        text = pathlib.Path(path).read_text(errors="replace")
+        if lost and 'extern "C"' in text and all(re.search(rf"\b{re.escape(name)}(\([^{{;]*\))?;", text) for name in lost):
+            return None
         return "does not link: " + built.stderr
     try:
         result = subprocess.run([path + mode], capture_output=True, timeout=2)
     except subprocess.TimeoutExpired:
         return None
     # The sign of NaN is not defined, and too much recursion depends on the size of the stack frames.
-    return None if result.returncode in (-11, 0xC00000FD) else f"{result.returncode} {result.stdout} {result.stderr}".replace("-nan", "nan")
+    if result.returncode in (-11, 0xC00000FD):
+        return None
+    # Several threads can make the same mistake before the first one ends the program.
+    lines = result.stderr.splitlines()
+    error = b"\n".join(line for i, line in enumerate(lines) if line not in lines[:i])
+    return f"{result.returncode} {result.stdout} {error}".replace("-nan", "nan")
 
 
 def work(number, programs, broken, end, folder):
@@ -90,13 +100,15 @@ def work(number, programs, broken, end, folder):
     path = os.path.join(folder, f"{number}.cru")
     while time.time() < end and len(problems) < 3:
         text = mutate(chooser, programs, broken)
+        # A program that asks for a very long run at compile time may have it.
+        limit = 100 if "@stepLimit" in text else 20
         with open(path, "w") as file:
             file.write(text)
         mode = chooser.choice(["debug", "release-safe", "release-fast"])
         tried += 1
         try:
             result = subprocess.run([compiler, "build", "--kind", "object", "--mode", mode, "-o", path + ".o", path],
-                                    capture_output=True, text=True, timeout=20)
+                                    capture_output=True, text=True, timeout=limit)
             bad = result.returncode not in (0, 1) or "bug in the compiler" in result.stderr
             valid += result.returncode == 0
             message = f"exit code {result.returncode}\n{result.stderr[-1500:]}"
@@ -110,7 +122,8 @@ def work(number, programs, broken, end, folder):
         if bad:
             kept = tempfile.mkstemp(suffix=".cru", prefix="crucio-fuzz-")[1]
             pathlib.Path(kept).write_text(text)
-            problems.append(f"{kept} ({mode}): {message}")
+            shown = text if "CI" in os.environ else ""
+            problems.append(f"{kept} ({mode}): {message}\n{shown}")
     return tried, valid, problems
 
 

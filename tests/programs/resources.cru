@@ -91,8 +91,8 @@ int32 main() {
     text.close();
     val box = Box<File> { item = same(open(12) catch (_) { return 1; }) };
     box.open().close();                                  // output: -12
-    val Box2 = Box<int32> { item = 5 };
-    number(Box2.item + Box2.item);                       // output: 10
+    val wrapped = Box<int32> { item = 5 };
+    number(wrapped.item + wrapped.item);                   // output: 10
     var ?File late = null;
     late = open(13) catch (_) { return 1; };
     val now = late;

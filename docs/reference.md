@@ -1,6 +1,6 @@
 # Crucio language reference
 
-Draft 1, for review. No compiler exists yet, so this describes what will be built.
+The compiler does everything in this document except for what is about tools, which comes next: project files, packages, `crucio format`, `crucio doc`, thread sanitizer builds, and linking for other systems without their libraries. The [README](../README.md) lists smaller gaps.
 
 [grammar.lark](grammar.lark) is the formal grammar. It decides what parses, and this document decides what a program that parses means. `tools/check_grammar.py` checks that every sample here parses in exactly one way.
 
@@ -17,7 +17,7 @@ Three words have a fixed meaning in this document:
 - Names use letters, digits and `_`, and do not start with a digit. `_` alone discards a value.
 - White space has no meaning except to separate tokens and to tell `@align(16)` from `@escapes (T)`.
 
-Style is fixed and `crucio format` applies it: PascalCase for types and enum values, camelCase for functions, parameters, locals and fields. A name that breaks the style is a warning. The standard library puts every opening brace of a block on its own line, and prefers long names that explain themselves.
+Style is fixed and `crucio format` applies it: PascalCase for types and enum values, camelCase for functions, parameters, locals and fields. A name that breaks the style is a warning, unless it is one of C, in `extern "C"`. The standard library puts every opening brace of a block on its own line, and prefers long names that explain themselves.
 
 ### Keywords
 
@@ -122,7 +122,7 @@ Everything else is written:
 | --- | --- |
 | `cast<T>(x)` | Converts numbers, characters, and enums to or from integers. Traps if the value does not fit. A float becomes an integer by dropping its fraction, and a shorter float by rounding to the nearest value |
 | `truncate<T>(x)` | Keeps the low bits of an integer |
-| `bitCast<T>(x)` | Reinterprets the bytes. Unsafe |
+| `bitCast<T>(x)` | Reads the bytes as another type of the same size, which can be any that is not a resource. Unsafe |
 
 ## 3. Variables
 
@@ -663,7 +663,7 @@ comptime for (field in typeInfo<T>().fields) {
 ```
 
 - `comptime` before a value forces evaluation while compiling. Globals, array sizes, enum values and generic arguments are always evaluated this way.
-- Any function can run at compile time if it does not call C, use `unsafe`, or touch the outside world. Loops, recursion, pointers and heap memory all work. Memory allocated at compile time may stay in the program as constant data.
+- Any function can run at compile time if it does not call C, use `bitCast` or assembly, or touch the outside world. Loops, recursion, pointers and heap memory all work. Memory allocated at compile time may stay in the program as constant data.
 - A trap at compile time is an error with the call trace.
 - `comptime val` names a value for the rest of the block, and other compile-time code there can use it. A `comptime { ... }` block runs while compiling, inside a function or outside of all functions.
 - `comptime if` drops the branch that is not taken. It must parse, and its names are not checked. If the branch that is taken leaves the block, the rest of the block is dropped as well.
@@ -1107,7 +1107,7 @@ The first targets are `x86_64` and `aarch64`, each for `linux`, `macos` and `win
 - Compile-time code sees the target's sizes, layout and `target` value, never those of the machine that is building.
 - Pure Crucio programs need no system files. The compiler carries what it needs to link against each operating system.
 - C and C++ files need the target's system headers and libraries. `--sysroot` says where they are. Apple's and Microsoft's licenses do not allow shipping theirs with the compiler.
-- `crucio run` for another target stops after building, unless `--runner` names an emulator. Longer names of targets, such as `aarch64-unknown-linux-musl`, work as well.
+- `crucio run` for another target stops after building, unless `--runner` names an emulator. `crucio test` needs one. Longer names of targets, such as `aarch64-unknown-linux-musl`, work as well.
 
 ### 17.3 Packages
 
@@ -1158,11 +1158,12 @@ void writePort(uint16 port, uint8 value) {
 
 - `in` reads a value, `out` writes a mutable variable, `inout` does both, and `clobber` names something the code changes.
 - The text in brackets is a register, or `"reg"` to let the compiler choose. `{0}` stands for the first operand.
-- A value is a number of up to 64 bits, a character, a pointer, or a vector of 8, 16, 32 or 64 bytes. An operand without a fixed register is a floating-point register for real numbers and vectors, and a general one for everything else.
+- A value is a number of up to 64 bits, a character, a pointer, or a vector of 8 or 16 bytes. An operand without a fixed register is a floating-point register for real numbers and vectors, and a general one for everything else.
 - `clobber("memory")` says that the code reads or writes memory that no operand names. The flags always count as changed.
 - `{0:w}` picks another name of the same register with the letters that LLVM has for the processor. On ARM the name that fits the type is the default, as `w0` for `int32` and `x0` for `int64`.
 - x86 code uses Intel syntax. Several lines are easiest to write between `"""`.
-- Unknown instructions and registers are reported when the object file is made.
+- The registers for the stack and the frame cannot be used, and on ARM neither can `x18`. Two operands cannot name the same register, unless one brings a value in and the other takes one out.
+- Unknown instructions are reported when the object file is made.
 - Assembly cannot run at compile time.
 
 ### 18.3 Without an operating system

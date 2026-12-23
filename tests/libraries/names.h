@@ -20,7 +20,7 @@ typedef struct Handle Handle;
 typedef struct Mixed Mixed;
 typedef struct Whole Whole;
 typedef struct Empty Empty;
-typedef struct struct_ struct_;
+typedef struct Record Record;
 typedef struct Far Far;
 typedef struct Box_int8_ Box_int8_;
 typedef unsigned char vector_bool__8_ __attribute__((vector_size(8)));
@@ -38,7 +38,7 @@ struct more_shared_Thing {
     const __int128 *numbers[3];
 };
 
-struct struct_ {
+struct Record {
     int32_t b;
 };
 
@@ -72,7 +72,7 @@ void clash(const Thing *first, const more_shared_Thing *second);
 /// The last one ends with a backslash
 void pointers(const Thing *const *a, const Thing ***b, const int32_t (*c)[3], double (*d)[2][4], const void *e, const void *f);
 
-void opaque(const Box_int32_ *a, const Box__Box_bool__ *b, const Shape *c, Handle *d, const Mixed *e, const Whole *f, const Empty *g, const struct_ *h);
+void opaque(const Box_int32_ *a, const Box__Box_bool__ *b, const Shape *c, Handle *d, const Mixed *e, const Whole *f, const Empty *g, const Record *h);
 
 void functions(void (*a)(const Thing *, more_shared_Thing *), void (*b)(const Thing *, more_shared_Thing *), void (*const *c)(const Thing *, more_shared_Thing *), int32_t (*(*d)(bool))(int32_t (*)(int8_t)), void (*e)(Thing));
 

@@ -12,7 +12,11 @@ void main() {
         asm("nop") { inout("reg") isTrue }; // error: 'bool' does not fit in a register
         asm("mov {1}, 2") { inout("reg") number }; // error: there is no operand {1} for this
         asm("mov {0}, 2") { clobber("memory") }; // error: there is no operand {0} for this
-        asm("nop") { in("a b") number }; // error: this is the name of a register
+        asm("nop") { in("a b") number }; // error: this processor has no register 'a b'
+        asm("nop") { inout("memory") number }; // error: only 'clobber' can name the memory
+        asm("nop") { clobber("reg") }; // error: name the register that the code changes
+        asm("nop") { in("sp") number }; // error: the compiler needs the register 'sp' itself
+        asm("nop") { in("zz") number, clobber("yy") }; // error: this processor has no register 'zz' for values
         volatileWrite(&number, 3); // error: a pointer that can be written through
         _ = volatileRead(number); // error: 'volatileRead' needs a pointer
         _ = volatileRead(&pair); // error: 'Pair' cannot be read or written in one step

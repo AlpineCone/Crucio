@@ -4,7 +4,7 @@ import more.shared;
 pub struct Thing { pub int32 a; }
 pub struct Box<T> { pub T item; }
 pub enum Shape { Circle(int32 radius), Square }
-pub struct struct_ { pub int32 b; }
+pub struct Record { pub int32 b; }
 pub resource struct Handle { pub int32 number; void close(self) { unsafe { _ = self; } } }
 pub struct Mixed { pub int32 a; int32 hidden; }
 pub struct Whole { pub int32 a; pub []int32 items; }
@@ -18,7 +18,7 @@ pub extern "C" void clash(*Thing first, *shared.Thing second) {}
 /// The first line.
 /// The last one ends with a backslash \
 pub extern "C" void pointers(**Thing a, *var *var *Thing b, *[3]int32 c, *var [2][4]float64 d, *[]int32 e, *void f) {}
-pub extern "C" void opaque(*Box<int32> a, *Box<*Box<bool>> b, *Shape c, *var Handle d, *Mixed e, *Whole f, *Empty g, *struct_ h) {}
+pub extern "C" void opaque(*Box<int32> a, *Box<*Box<bool>> b, *Shape c, *var Handle d, *Mixed e, *Whole f, *Empty g, *Record h) {}
 pub extern "C" void functions(Callback a, ?(Callback) b, *Callback c, int32(int32(int8))(bool) d, void(Thing) e) {}
 pub extern "C" never gone(int32 _, char8 char, char16 b, char32 c, usize d, isize e, float32 f, uint64 g, bool h) { while (true) {} }
 @packed pub struct Close { pub int8 a; pub int64 b; }

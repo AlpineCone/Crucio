@@ -381,6 +381,28 @@ bool checkProgram(const std::string& path) {
     return analyze(options, analysis);
 }
 
+/// Whether the program runs here, directly or with the emulator that was named.
+enum class Running { Possible, OtherSystem, NoRunner };
+
+/// Gives the file to start in `program`, and what must stand in front of the
+/// arguments in `command` if that is an emulator.
+Running findRunner(const Options& options, std::string& program, std::vector<llvm::StringRef>& command) {
+    program = options.output;
+    if (options.runner.empty()) {
+        const llvm::Triple own(llvm::sys::getDefaultTargetTriple());
+        const llvm::Triple triple(tripleOf(options));
+        return triple.getArch() == own.getArch() && triple.getOS() == own.getOS() ? Running::Possible : Running::OtherSystem;
+    }
+    const llvm::ErrorOr<std::string> found = llvm::sys::findProgramByName(options.runner);
+    if (!found) {
+        fail("'" + options.runner + "' was not found");
+        return Running::NoRunner;
+    }
+    program = *found;
+    command = {options.runner};
+    return Running::Possible;
+}
+
 int test(const std::vector<std::string>& arguments) {
     Options options;
     if (!parseOptions(arguments, true, options)) {
@@ -406,6 +428,14 @@ int test(const std::vector<std::string>& arguments) {
     if (!compile(options)) {
         return 1;
     }
+    std::string program;
+    std::vector<llvm::StringRef> before;
+    if (const Running running = findRunner(options, program, before); running != Running::Possible) {
+        if (running == Running::OtherSystem) {
+            fail("the tests are for another system, so name an emulator with '--runner'");
+        }
+        return 1;
+    }
 
     // A test that stops the program is known from the file with the progress.
     // The program is started again then for the tests behind that one.
@@ -415,9 +445,10 @@ int test(const std::vector<std::string>& arguments) {
     while (true) {
         std::string problem;
         const std::string start = std::to_string(first);
-        std::vector<llvm::StringRef> command = {options.output, start, progress};
+        std::vector<llvm::StringRef> command = before;
+        command.insert(command.end(), {options.output, start, progress});
         command.insert(command.end(), options.programArguments.begin(), options.programArguments.end());
-        const int result = llvm::sys::ExecuteAndWait(options.output, command, std::nullopt, {}, 0, 0, &problem);
+        const int result = llvm::sys::ExecuteAndWait(program, command, std::nullopt, {}, 0, 0, &problem);
         std::string lines;
         if (!readSource(std::string(progress), lines)) {
             fail("the tests could not be run" + (problem.empty() ? "" : ": " + problem));
@@ -489,21 +520,16 @@ int build(const std::vector<std::string>& arguments, bool runs) {
     if (!compile(options)) {
         return 1;
     }
-    const llvm::Triple own(llvm::sys::getDefaultTargetTriple());
-    std::vector<llvm::StringRef> command = {options.source};
-    std::string program = options.output;
-    if (!options.runner.empty()) {
-        const llvm::ErrorOr<std::string> found = llvm::sys::findProgramByName(options.runner);
-        if (!found) {
-            fail("'" + options.runner + "' was not found");
-            return 1;
-        }
-        program = *found;
-        command = {options.runner, options.output};
-    } else if (triple.getArch() != own.getArch() || triple.getOS() != own.getOS()) {
+    std::string program;
+    std::vector<llvm::StringRef> command;
+    switch (findRunner(options, program, command)) {
+    case Running::Possible: break;
+    case Running::NoRunner: return 1;
+    case Running::OtherSystem:
         std::cerr << "crucio: the program was built and not run, because it is for another system; '--runner' can name an emulator\n";
         return 0;
     }
+    command.push_back(options.runner.empty() ? options.source : options.output);
     command.insert(command.end(), options.programArguments.begin(), options.programArguments.end());
     std::string problem;
     const int result = llvm::sys::ExecuteAndWait(program, command, std::nullopt, {}, 0, 0, &problem);

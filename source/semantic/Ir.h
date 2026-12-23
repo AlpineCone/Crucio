@@ -225,7 +225,7 @@ enum class Conversion : uint8_t {
     Wrap,      ///< T to ?T.
     Succeed,   ///< T to !T.
     Unwrap,    ///< ?T to T where the checker has proved that it is not null.
-    Reinterpret, ///< The same bits as another scalar of the same size.
+    Reinterpret, ///< The same bytes as another type of the same size.
     Implement, ///< *T to *I, with `table`.
     Capture,   ///< A function to one of a capturing type.
     Relax,     ///< The same bits: *var T to *T, *T to *void, or []var T to []T.

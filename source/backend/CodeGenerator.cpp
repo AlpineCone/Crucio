@@ -1634,6 +1634,16 @@ private:
     /// A value to be used later: the address of a copy for an aggregate.
     Value* operand(const Expr* expr) { return isAggregate(expr->type) ? snapshot(expr) : value(expr); }
 
+    /// Memory with the bytes of what `expr` converts, for its own type.
+    Value* bytesOf(const Expr* expr) {
+        const Type* from = expr->a->type;
+        const Type* type = expr->type;
+        auto* slot = llvm::cast<llvm::AllocaInst>(allocate(sizeOf(from) > sizeOf(type) ? from : type));
+        slot->setAlignment(std::max(alignment(from), alignment(type)));
+        into(expr->a, slot);
+        return slot;
+    }
+
     /// Writes a value to memory that no other code can reach yet.
     void into(const Expr* expr, Value* to) {
         if (!hasValue(expr->type)) {
@@ -1674,6 +1684,8 @@ private:
             } else if (expr->conversion == Conversion::Succeed) {
                 into(expr->a, member(type, to, 0));
                 builder.CreateStore(builder.getFalse(), member(type, to, 2));
+            } else if (expr->conversion == Conversion::Reinterpret) {
+                copy(to, bytesOf(expr), type);
             } else if (expr->a->type->is(TypeKind::Vector)) {
                 builder.CreateAlignedStore(value(expr->a), to, alignmentAt(to, type));
             } else {
@@ -2634,6 +2646,12 @@ private:
         if (from->is(TypeKind::Array)) { // To a vector with the same elements.
             Value* place = address(expr->a);
             return builder.CreateAlignedLoad(lower(to), place, alignmentAt(place, from));
+        }
+        const auto isPlain = [](const Type* one) {
+            return laneOf(one)->isNumber() || one->is(TypeKind::Character) || one->is(TypeKind::Pointer) || one->isNullable();
+        };
+        if (expr->conversion == Conversion::Reinterpret && (!isPlain(from) || !isPlain(to))) {
+            return load(expr->type, bytesOf(expr));
         }
         Value* value = this->value(expr->a);
         llvm::Type* type = lower(to);
