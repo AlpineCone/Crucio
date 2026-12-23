@@ -24,6 +24,7 @@
 #include <llvm/Support/raw_ostream.h>
 #include <llvm/TargetParser/Host.h>
 #include <llvm/Transforms/Utils/BasicBlockUtils.h>
+#include <llvm/Transforms/Utils/ModuleUtils.h>
 
 #include <algorithm>
 #include <format>
@@ -70,8 +71,10 @@ public:
           layout(target.createDataLayout()), debug(*module), calls([this](const Type* type) { return sizeOf(type); }) {
         module->setDataLayout(layout);
         module->setTargetTriple(target.getTargetTriple());
-        module->setPICLevel(llvm::PICLevel::BigPIC);
-        if (kind == OutputKind::Executable) {
+        if (!hasNoSystem(target.getTargetTriple())) {
+            module->setPICLevel(llvm::PICLevel::BigPIC);
+        }
+        if (!hasNoSystem(target.getTargetTriple()) && kind == OutputKind::Executable) {
             // Other code may become part of a shared library.
             module->setPIELevel(llvm::PIELevel::Large);
         }
@@ -119,7 +122,7 @@ public:
             }
         }
         for (const Global& global : program.globals) {
-            if (global.module == nullptr || !global.module->isLibrary) {
+            if (!global.isExtern && (global.module == nullptr || !global.module->isLibrary)) {
                 defineGlobal(global);
             }
         }
@@ -142,6 +145,10 @@ public:
         } else if (program.main != nullptr && (kind == OutputKind::Executable || kind == OutputKind::Object)) {
             defineStart();
         }
+        if (!placed.empty()) {
+            // The linker script may be the only one that knows them.
+            llvm::appendToUsed(*module, placed);
+        }
         debug.finalize();
         return std::move(module);
     }
@@ -161,6 +168,7 @@ private:
     std::unordered_map<const Function*, std::string> functionsForC;
     std::vector<const Function*> exports; ///< The ones among those whose names C knows.
     std::vector<std::string> bodies;      ///< What those call.
+    std::vector<llvm::GlobalValue*> placed; ///< What has a section of its own.
 
     llvm::PointerType* pointerType = nullptr;
     llvm::IntegerType* sizeType = nullptr;
@@ -595,6 +603,16 @@ private:
         }
         if (function.body != nullptr) {
             prepare(*result);
+            if (!function.section.empty()) {
+                result->setSection(function.section);
+                placed.push_back(result);
+            }
+            if (function.isNaked) {
+                result->removeFnAttr("frame-pointer");
+                result->removeFnAttr("probe-stack");
+                result->addFnAttr(llvm::Attribute::Naked);
+                result->addFnAttr(llvm::Attribute::NoInline);
+            }
         }
         return result;
     }
@@ -631,6 +649,23 @@ private:
                                               llvm::GlobalValue::InternalLinkage, value,
                                               "crucio." + std::string(global.name));
         made->setAlignment(alignment(global.type));
+        if (global.isExported) {
+            if (llvm::GlobalVariable* known = module->getNamedGlobal(global.linkName)) {
+                known->replaceAllUsesWith(made);
+                known->eraseFromParent();
+            }
+            made->setName(global.linkName);
+            made->setLinkage(llvm::GlobalValue::ExternalLinkage);
+            if (!global.isPublic) {
+                made->setVisibility(llvm::GlobalValue::HiddenVisibility);
+            } else if (kind == OutputKind::SharedLibrary && module->getTargetTriple().isOSWindows()) {
+                made->setDLLStorageClass(llvm::GlobalValue::DLLExportStorageClass);
+            }
+        }
+        if (!global.section.empty()) {
+            made->setSection(global.section);
+            placed.push_back(made);
+        }
         return globals[&global] = made;
     }
 
@@ -672,7 +707,10 @@ private:
     void prepare(llvm::Function& function) {
         function.addFnAttr(llvm::Attribute::NoUnwind);
         const llvm::Triple& triple = module->getTargetTriple();
-        if (!triple.isOSWindows() && (triple.isX86() || triple.isAArch64())) {
+        if (hasNoSystem(triple)) {
+            // An interrupt uses the stack right below what the function uses.
+            function.addFnAttr(llvm::Attribute::NoRedZone);
+        } else if (!triple.isOSWindows() && (triple.isX86() || triple.isAArch64())) {
             // Touches every page of a large frame, so running out of stack always
             // stops the program instead of writing to other memory.
             function.addFnAttr("probe-stack", "inline-asm");
@@ -690,6 +728,12 @@ private:
         current = &function;
         startDebugScope(function);
         setLocation(function.body->range);
+        if (function.isNaked) {
+            statement(function.body);
+            builder.CreateUnreachable();
+            finish();
+            return;
+        }
         auto argument = code->arg_begin();
         if (isAggregate(function.result)) {
             resultSlot = &*argument++;
@@ -1261,6 +1305,22 @@ private:
 
     void trap(SourceRange range, std::string_view message) {
         const LineColumn place = current->file->lineColumn(range.begin);
+        if (const Function* handler = program.trapHandler) {
+            const auto slice = [&](std::string_view value) {
+                return llvm::ConstantStruct::get(sliceType, {llvm::cast<llvm::Constant>(text(value)), size(value.size())});
+            };
+            const Type* type = handler->parameters[0]->type;
+            llvm::Constant* value = llvm::ConstantStruct::get(llvm::cast<llvm::StructType>(lower(type)),
+                                                              {slice(message), slice(current->file->path()), builder.getInt32(place.line),
+                                                               builder.getInt32(place.column)});
+            auto* info = new llvm::GlobalVariable(*module, value->getType(), true, llvm::GlobalValue::PrivateLinkage, value, "crucio.trapInfo");
+            info->setUnnamedAddr(llvm::GlobalValue::UnnamedAddr::Global);
+            llvm::CallInst* call = builder.CreateCall(codeOf(*handler), {info});
+            call->setAttributes(attributes(handler->type));
+            call->setDoesNotReturn();
+            builder.CreateUnreachable();
+            return;
+        }
         const std::string line =
             std::format("{}:{}:{}: trap: {}\n", current->file->path(), place.line, place.column, message);
         builder.CreateCall(trapHandler(), {text(line), size(line.size())})->setDoesNotReturn();
@@ -2968,7 +3028,7 @@ std::unique_ptr<llvm::TargetMachine> createTarget(const TargetOptions& options, 
     machineOptions.FunctionSections = true;
     machineOptions.DataSections = true;
     return std::unique_ptr<llvm::TargetMachine>(target->createTargetMachine(
-        triple, processor, "", machineOptions, llvm::Reloc::PIC_, std::nullopt, level));
+        triple, processor, "", machineOptions, hasNoSystem(triple) ? llvm::Reloc::Static : llvm::Reloc::PIC_, std::nullopt, level));
 }
 
 std::unique_ptr<llvm::Module> generate(const Program& program, llvm::LLVMContext& context,

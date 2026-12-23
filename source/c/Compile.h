@@ -18,7 +18,7 @@ bool compileC(const std::string& source, const COptions& options, const TargetOp
               const std::string& output, std::string& messages);
 
 /// Compiles the functions that programs for Windows need and that its C library
-/// lacks.
-bool compileWindowsRuntime(const COptions& options, const std::string& output, std::string& messages);
+/// lacks, or that programs without an operating system need.
+bool compileRuntime(const COptions& options, const std::string& output, std::string& messages);
 
 } // namespace crucio

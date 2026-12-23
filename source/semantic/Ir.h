@@ -42,6 +42,9 @@ struct Global {
     Module* module = nullptr;
     State state = State::New;
     bool isExtern = false; ///< Defined in C. Has no `value`.
+    bool isExported = false; ///< C knows it as `linkName`.
+    bool isPublic = false;
+    std::string section; ///< Where it goes. Empty for the usual place.
     bool isThreadLocal = false;
     std::string linkName;
 };
@@ -388,10 +391,14 @@ struct Function {
     uint64_t stepLimit = 0; ///< How much work it may do while compiling. 0 for the usual limit.
     bool isUncertain = false; ///< Whether parts of its body depend on parameters without a value.
     bool isBroken = false;  ///< Whether an error was found in the body.
+    bool isNaked = false;   ///< Has only assembly, and nothing around it.
+    std::string section;    ///< Where its code goes. Empty for the usual place.
 };
 
 /// What a program is built for, by the names that `target` uses.
 struct TargetNames {
+    bool hasSystem() const { return operatingSystem != "None"; }
+
     std::string operatingSystem = "Linux";
     std::string architecture = "X64";
     std::string buildMode = "Debug";
@@ -422,6 +429,7 @@ struct Program {
     std::deque<GenericArguments> scopes;
     std::deque<MethodTable> tables;
     Function* main = nullptr; ///< May be null.
+    Function* trapHandler = nullptr; ///< May be null.
     std::vector<Function*> tests;
     Function* startTest = nullptr; ///< In `std.testing`. Null if there are no tests.
     Function* endTest = nullptr;

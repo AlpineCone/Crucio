@@ -30,8 +30,31 @@ LLD_HAS_DRIVER(mingw)
 
 namespace crucio {
 
+namespace {
+
+/// Links a program that runs without an operating system.
+bool linkBare(const LinkOptions& options, llvm::raw_ostream& stream) {
+    std::vector<const char*> command = {"ld.lld", "-static", "-nostdlib", "--gc-sections", "--fatal-warnings", "-o", options.output.c_str()};
+    if (!options.script.empty()) {
+        command.insert(command.end(), {"-T", options.script.c_str()});
+    }
+    if (!options.keepsDebugInfo) {
+        command.push_back("-s");
+    }
+    for (const std::string& object : options.objects) {
+        command.push_back(object.c_str());
+    }
+    static constexpr lld::DriverDef drivers[] = {{lld::Gnu, &lld::elf::link}};
+    return lld::lldMain(command, stream, stream, drivers).retCode == 0;
+}
+
+} // namespace
+
 bool link(const LinkOptions& options, const llvm::Triple& triple, std::string& problem) {
     llvm::raw_string_ostream stream(problem);
+    if (triple.getOS() == llvm::Triple::UnknownOS) {
+        return linkBare(options, stream);
+    }
     // Clang knows where each system keeps its C library and start-up code, so it
     // works out the command. It checks that the linker exists, and this program
     // is the linker.
@@ -73,6 +96,9 @@ bool link(const LinkOptions& options, const llvm::Triple& triple, std::string& p
         arguments.push_back(options.isShared ? "-shared" : "-pie");
         arguments.push_back("-Wl,--gc-sections");
         arguments.push_back("-Wl,-z,relro,-z,now");
+    }
+    if (!options.script.empty()) {
+        arguments.insert(arguments.end(), {"-Xlinker", "-T", "-Xlinker", options.script});
     }
     arguments.insert(arguments.end(), options.objects.begin(), options.objects.end());
     for (const std::string& library : options.libraries) {

@@ -1584,7 +1584,7 @@ private:
         case TokenKind::Interface: return parseInterface(modifiers, first);
         case TokenKind::Type: return parseAlias(modifiers, first);
         case TokenKind::Val:
-        case TokenKind::Var: return parseGlobal(modifiers, first);
+        case TokenKind::Var: return parseGlobal(modifiers, first, !topLevel);
         case TokenKind::Extern:
             if (isExternBlock) {
                 return parseExternBlock();
@@ -1609,7 +1609,7 @@ private:
         if (kind(end + 1) == TokenKind::LeftParen || kind(end + 1) == TokenKind::Less) {
             return parseFunction(modifiers, first, 0, FunctionPlace::Module);
         }
-        return parseGlobal(modifiers, first);
+        return parseGlobal(modifiers, first, !topLevel);
     }
 
     Node* parseImport(const Modifiers& modifiers, uint32_t first) {
@@ -1929,7 +1929,7 @@ private:
         return withSemicolon(node, first);
     }
 
-    Node* parseGlobal(const Modifiers& modifiers, uint32_t first) {
+    Node* parseGlobal(const Modifiers& modifiers, uint32_t first, bool isExtern) {
         auto* node = make<GlobalDecl>();
         node->modifiers = modifiers;
         const bool isVal = accept(TokenKind::Val);
@@ -1943,7 +1943,10 @@ private:
         if (at(TokenKind::LeftParen)) {
             errorHere("a function cannot be 'var' or 'val'");
         }
-        parseInitializer(node->name, node->value, isVal);
+        // Without a value, C has the variable.
+        if (!isExtern || inferred || !at(TokenKind::Semicolon)) {
+            parseInitializer(node->name, node->value, isVal);
+        }
         return withSemicolon(node, first);
     }
 };

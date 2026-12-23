@@ -12,6 +12,7 @@ struct LinkOptions {
     std::vector<std::string> libraries; ///< Names, as in `-lm`.
     std::string output;
     std::string sysroot; ///< May be empty.
+    std::string script; ///< Says where everything goes in memory. May be empty.
     bool keepsDebugInfo = false;
     bool usesCpp = false; ///< Whether the C++ library is needed.
     bool isShared = false; ///< Whether this makes a shared library.

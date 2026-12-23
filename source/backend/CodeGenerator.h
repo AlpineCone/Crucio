@@ -28,6 +28,9 @@ struct TargetOptions {
     bool runsTests = false; ///< The program runs its tests instead of `main`.
 };
 
+/// Whether programs for this target run without an operating system.
+inline bool hasNoSystem(const llvm::Triple& triple) { return triple.getOS() == llvm::Triple::UnknownOS; }
+
 /// Returns null and sets `problem` if the target is unknown.
 std::unique_ptr<llvm::TargetMachine> createTarget(const TargetOptions& options, std::string& problem);
 

@@ -81,7 +81,7 @@ bool compileC(const std::string& source, const COptions& options, const TargetOp
     case BuildMode::ReleaseSafe: flags = {"-O2"}; break;
     case BuildMode::ReleaseFast: flags = {"-O3", "-DNDEBUG"}; break;
     }
-    if (target.kind != OutputKind::Executable && !llvm::StringRef(options.triple).contains("windows")) {
+    if (target.kind != OutputKind::Executable && llvm::Triple(options.triple).getOS() != llvm::Triple::UnknownOS && !llvm::StringRef(options.triple).contains("windows")) {
         flags.push_back("-fPIC");
     }
     if (target.kind == OutputKind::SharedLibrary) {
@@ -90,7 +90,11 @@ bool compileC(const std::string& source, const COptions& options, const TargetOp
     return compileFile(source, options, flags, output, messages);
 }
 
-bool compileWindowsRuntime(const COptions& options, const std::string& output, std::string& messages) {
+bool compileRuntime(const COptions& options, const std::string& output, std::string& messages) {
+    if (llvm::Triple(options.triple).getOS() == llvm::Triple::UnknownOS) {
+        return compileFile(std::string(virtualFolder) + "/runtime.c", options, {"-O2", "-fno-builtin"}, output, messages,
+                           {{"runtime.c", std::string(windowsRuntime) + bareRuntime}});
+    }
     return compileFile(std::string(virtualFolder) + "/runtime.c", options, {"-O2"}, output, messages,
                        {{"runtime.c", windowsRuntime}});
 }

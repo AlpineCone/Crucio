@@ -371,7 +371,7 @@ struct GlobalDecl : NodeOf<NodeKind::GlobalDecl> {
     bool isMutable = false;
     Node* type = nullptr; ///< Null when inferred.
     Name name;
-    Node* value = nullptr;
+    Node* value = nullptr; ///< Null if it is defined in C.
 };
 struct FieldDecl : NodeOf<NodeKind::FieldDecl> {
     Modifiers modifiers;

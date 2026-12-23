@@ -47,6 +47,7 @@ pub enum OperatingSystem
     Linux,
     MacOs,
     Windows,
+    None,
 }
 
 pub enum Architecture
@@ -68,6 +69,15 @@ pub struct Target
     pub OperatingSystem operatingSystem;
     pub Architecture architecture;
     pub BuildMode buildMode;
+}
+
+/// What a function with '@trapHandler' gets when a check fails.
+pub struct TrapInfo
+{
+    pub string message;
+    pub string fileName;
+    pub uint32 line;
+    pub uint32 column;
 }
 
 pub enum TypeKind

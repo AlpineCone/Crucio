@@ -355,7 +355,7 @@ private:
         flag(n.isMutable, "var");
         optional(n.type);
         word(n.name.text);
-        node(n.value);
+        optional(n.value);
         close();
     }
     void visit(const AssignStmt& n) {

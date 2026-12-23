@@ -81,7 +81,13 @@ std::vector<std::string> clangCommand(const COptions& options) {
             command.insert(command.end(), {"-isysroot", sdk});
         }
     }
-    if (!triple.isOSWindows()) {
+    if (triple.getOS() == llvm::Triple::UnknownOS) {
+        // Without an operating system, there is no C library either.
+        command.insert(command.end(), {"-ffreestanding", "-fno-pic", "-nostdlibinc"});
+        if (triple.isX86()) {
+            command.push_back("-mno-red-zone");
+        }
+    } else if (!triple.isOSWindows()) {
         command.push_back("-fPIC");
     }
     if (triple.isWindowsMSVCEnvironment()) {

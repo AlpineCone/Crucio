@@ -7,6 +7,7 @@
 #include "driver/Files.h"
 #include "semantic/Checker.h"
 
+#include <llvm/ADT/StringSwitch.h>
 #include <llvm/ADT/ScopeExit.h>
 #include <llvm/Support/FileSystem.h>
 #include <llvm/Support/Path.h>
@@ -29,6 +30,8 @@ struct Options {
     std::string output;
     std::string header; ///< Where the C header of a library goes. Empty for next to it.
     std::string sysroot;
+    std::string linkerScript;
+    std::string runner; ///< Runs a program for another system.
     std::vector<std::string> libraries;
     std::vector<std::string> includePaths;
     std::vector<std::string> defines;
@@ -44,6 +47,23 @@ struct Options {
 bool fail(const std::string& message) {
     std::cerr << "crucio: " << message << (message.ends_with('\n') ? "" : "\n");
     return false;
+}
+
+std::string tripleOf(const Options& options) {
+    return options.target.triple.empty() ? llvm::sys::getDefaultTargetTriple()
+                                         : llvm::Triple::normalize(options.target.triple);
+}
+
+/// Fills in the parts of a target that `aarch64-linux` and similar leave out.
+std::string fullTriple(const std::string& name) {
+    const auto [architecture, system] = llvm::StringRef(name).split('-');
+    const std::string rest = llvm::StringSwitch<std::string>(system)
+                                 .Case("linux", "-unknown-linux-gnu")
+                                 .Case("macos", "-apple-macosx12.0")
+                                 .Case("windows", "-pc-windows-msvc")
+                                 .Case("none", "-unknown-none-elf")
+                                 .Default("");
+    return rest.empty() ? name : architecture.str() + rest;
 }
 
 /// Whether the name of a file has one of these endings.
@@ -90,8 +110,8 @@ bool parseOptions(const std::vector<std::string>& arguments, bool runs, Options&
         const size_t equals = argument.find('=');
         const std::string name = argument.substr(0, equals);
         const bool isKnown = name == "-o" || name == "--mode" || name == "--kind" || name == "--target" ||
-                             name == "--sysroot" || name == "--header";
-        if (!isKnown || (runs && (name == "-o" || name == "--kind" || name == "--header"))) {
+                             name == "--sysroot" || name == "--header" || name == "--linker-script" || name == "--runner";
+        if (!isKnown || (!runs && name == "--runner") || (runs && (name == "-o" || name == "--kind" || name == "--header"))) {
             return fail("unknown option '" + argument + "'");
         }
         if (equals == std::string::npos && i + 1 == arguments.size()) {
@@ -103,9 +123,13 @@ bool parseOptions(const std::vector<std::string>& arguments, bool runs, Options&
         } else if (name == "--header") {
             options.header = value;
         } else if (name == "--target") {
-            options.target.triple = value;
+            options.target.triple = fullTriple(value);
         } else if (name == "--sysroot") {
             options.sysroot = value;
+        } else if (name == "--linker-script") {
+            options.linkerScript = value;
+        } else if (name == "--runner") {
+            options.runner = value;
         } else if (name == "--mode") {
             if (value == "debug") {
                 options.target.mode = BuildMode::Debug;
@@ -129,6 +153,9 @@ bool parseOptions(const std::vector<std::string>& arguments, bool runs, Options&
     if (options.source.empty()) {
         return fail("no Crucio file given");
     }
+    if (const llvm::Triple triple(tripleOf(options)); !options.linkerScript.empty() && !triple.isOSBinFormatELF()) {
+        return fail("linker scripts are only for Linux and for programs without an operating system");
+    }
     if ((options.target.kind == OutputKind::Object || options.writesLlvm) &&
         !(options.cSources.empty() && options.objects.empty() && options.libraries.empty())) {
         return fail("C files and libraries cannot be part of one object file");
@@ -143,11 +170,6 @@ bool parseOptions(const std::vector<std::string>& arguments, bool runs, Options&
         }
     }
     return true;
-}
-
-std::string tripleOf(const Options& options) {
-    return options.target.triple.empty() ? llvm::sys::getDefaultTargetTriple()
-                                         : llvm::Triple::normalize(options.target.triple);
 }
 
 COptions cOptions(const Options& options) {
@@ -167,8 +189,10 @@ bool analyze(const Options& options, Analysis& analysis) {
         return fail("cannot read '" + options.source + "'");
     }
     const llvm::Triple triple(tripleOf(options));
-    analysis.program.hasFloat128 = !triple.isOSDarwin() && !triple.isOSWindows();
-    analysis.program.target = {.operatingSystem = triple.isOSDarwin() ? "MacOs" : triple.isOSWindows() ? "Windows" : "Linux",
+    analysis.program.hasFloat128 = triple.isOSLinux();
+    analysis.program.target = {.operatingSystem = triple.isOSDarwin() ? "MacOs" : triple.isOSWindows() ? "Windows"
+                                                  : hasNoSystem(triple)  ? "None"
+                                                                         : "Linux",
                                .architecture = triple.isAArch64() ? "Arm64" : "X64",
                                .buildMode = options.target.mode == BuildMode::Debug         ? "Debug"
                                        : options.target.mode == BuildMode::ReleaseSafe ? "ReleaseSafe"
@@ -235,8 +259,21 @@ bool compile(const Options& options) {
     if (options.target.runsTests && program.tests.empty()) {
         return fail("'" + options.source + "' and what it imports have no tests");
     }
-    if (options.target.kind == OutputKind::Executable && !options.writesLlvm && !options.target.runsTests && program.main == nullptr) {
+    if (options.target.kind == OutputKind::Executable && !options.writesLlvm && !options.target.runsTests && program.main == nullptr &&
+        program.target.hasSystem()) {
         return fail("'" + options.source + "' has no function 'main'");
+    }
+    if (!program.target.hasSystem()) {
+        if (options.target.runsTests) {
+            return fail("tests need an operating system");
+        }
+        if (options.target.kind == OutputKind::SharedLibrary) {
+            return fail("a shared library needs an operating system");
+        }
+        if (options.target.mode != BuildMode::ReleaseFast && program.trapHandler == nullptr) {
+            return fail("without an operating system, the program has to say what happens after a mistake, with a function such as "
+                        "'@trapHandler never onTrap(TrapInfo info) { while (true) { } }'");
+        }
     }
     if (options.makesLibrary() && !writeHeader(options, program)) {
         return false;
@@ -272,7 +309,7 @@ bool compile(const Options& options) {
 
     LinkOptions linking;
     // One for the Crucio code, one for each C file, and one for the runtime.
-    const bool needsRuntime = target->getTargetTriple().isWindowsMSVCEnvironment();
+    const bool needsRuntime = target->getTargetTriple().isWindowsMSVCEnvironment() || !program.target.hasSystem();
     const size_t made = 1 + options.cSources.size() + (needsRuntime ? 1 : 0);
     const llvm::scope_exit cleanup([&] {
         for (size_t i = 0; i < made && i < linking.objects.size(); ++i) {
@@ -301,8 +338,8 @@ bool compile(const Options& options) {
     }
     if (needsRuntime) {
         std::string messages;
-        if (!compileWindowsRuntime(cOptions(options), linking.objects.back(), messages)) {
-            return fail("the runtime for Windows could not be compiled\n" + messages);
+        if (!compileRuntime(cOptions(options), linking.objects.back(), messages)) {
+            return fail("the runtime could not be compiled\n" + messages);
         }
     }
     linking.objects.insert(linking.objects.end(), options.objects.begin(), options.objects.end());
@@ -321,11 +358,12 @@ bool compile(const Options& options) {
     }
     linking.isShared = options.target.kind == OutputKind::SharedLibrary;
     linking.libraries = options.libraries;
-    if (!target->getTargetTriple().isOSWindows()) {
+    if (!target->getTargetTriple().isOSWindows() && program.target.hasSystem()) {
         linking.libraries.push_back("m");
     }
     linking.output = options.output;
     linking.sysroot = options.sysroot;
+    linking.script = options.linkerScript;
     linking.keepsDebugInfo = options.target.mode == BuildMode::Debug;
     return link(linking, target->getTargetTriple(), problem) || fail("linking failed\n" + problem);
 }
@@ -447,10 +485,24 @@ int build(const std::vector<std::string>& arguments, bool runs) {
     if (!compile(options)) {
         return 1;
     }
+    const llvm::Triple own(llvm::sys::getDefaultTargetTriple());
     std::vector<llvm::StringRef> command = {options.source};
+    std::string program = options.output;
+    if (!options.runner.empty()) {
+        const llvm::ErrorOr<std::string> found = llvm::sys::findProgramByName(options.runner);
+        if (!found) {
+            fail("'" + options.runner + "' was not found");
+            return 1;
+        }
+        program = *found;
+        command = {options.runner, options.output};
+    } else if (triple.getArch() != own.getArch() || triple.getOS() != own.getOS()) {
+        std::cerr << "crucio: the program was built and not run, because it is for another system; '--runner' can name an emulator\n";
+        return 0;
+    }
     command.insert(command.end(), options.programArguments.begin(), options.programArguments.end());
     std::string problem;
-    const int result = llvm::sys::ExecuteAndWait(options.output, command, std::nullopt, {}, 0, 0, &problem);
+    const int result = llvm::sys::ExecuteAndWait(program, command, std::nullopt, {}, 0, 0, &problem);
     if (result < 0) {
         // The shell reports a program that was stopped by a signal in this way.
         fail(problem.empty() ? "the program could not be run" : "the program stopped: " + problem);

@@ -1,0 +1,29 @@
+// A program's own answer to a failed check, and variables that C shares.
+// sources: parts/shared.c
+import std.console;
+import std.processes;
+
+extern "C" {
+    int32 readNumber();
+    var int32 fromC;
+    @name("fromCrucio") pub var int32 numbers = 7;
+}
+
+@trapHandler never onTrap(TrapInfo info) {
+    console.printLine("{info.message}, line {info.line}, column {info.column}");
+    processes.exitProgram(5);
+}
+
+void main() {
+    fromC += 1;
+    numbers = 9;
+    console.printLine("{fromC} {readNumber()}"); // prints: 101 109
+    // prints: division by zero, line 28, column 9
+    // exit: 5
+    val zero = fromC - 101;
+    comptime if (target.buildMode == .ReleaseFast) {
+        // Without checks, only this can call it.
+        onTrap(TrapInfo { message = "division by zero", fileName = "", line = 28, column = 9 });
+    }
+    _ = fromC / zero;
+}

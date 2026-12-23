@@ -1,0 +1,86 @@
+// A program without an operating system: its own start, its own output and its
+// own answer to mistakes. The tests run it on Linux, so it asks that for the two
+// things that a real one would do with a device.
+import std.atomics;
+import std.vectors;
+
+extern "C" {
+    /// From the linker script.
+    uint8 blockStart;
+    uint8 blockEnd;
+    @name("shared_number") pub var uint32 shared = 40;
+}
+@section(".block") [3]uint32 block = [1, 2, 3];
+var atomics.Atomic<uint32> count = atomics.Atomic<uint32>.fromValue(0);
+var [64]uint8 buffer = [0; 64];
+
+@naked @section(".text.start") @name("_start") pub extern "C" never start() {
+    comptime if (target.architecture == .X64) {
+        unsafe asm("xor ebp, ebp\nand rsp, -16\ncall begin\nud2");
+    } else {
+        unsafe asm("mov x29, xzr\nbl begin\nbrk 1");
+    }
+}
+
+usize system(usize number, usize a, *uint8 b, usize c) {
+    var usize result = 0;
+    comptime if (target.architecture == .X64) {
+        unsafe asm("syscall") { in("rax") number, in("rdi") a, in("rsi") b, in("rdx") c, out("rax") result, clobber("rcx"), clobber("r11"), clobber("memory") };
+    } else {
+        result = a;
+        unsafe asm("svc 0") { in("x8") number, inout("x0") result, in("x1") b, in("x2") c, clobber("memory") };
+    }
+    return result;
+}
+void print(string text) {
+    if (text.length != 0) { _ = system(if (target.architecture == .X64) 1 else 64, 1, unsafe bitCast<*uint8>(text.pointer), text.length); }
+}
+never exit(usize code) {
+    _ = system(if (target.architecture == .X64) 60 else 93, code, &buffer[0], 0);
+    while (true) {}
+}
+void printNumber(uint128 number) {
+    var rest = number;
+    var at = buffer.length;
+    while (at == buffer.length || rest != 0) {
+        at -= 1;
+        buffer[at] = cast<uint8>(rest % 10) + 48;
+        rest /= 10;
+    }
+    val digits = buffer[at..];
+    if (digits.length != 0) { _ = system(if (target.architecture == .X64) 1 else 64, 1, digits.pointer, digits.length); }
+    print("\n");
+}
+
+@trapHandler never onTrap(TrapInfo info) {
+    print(info.message);
+    print(" at ");
+    printNumber(info.line);
+    exit(3);
+}
+
+struct Large { [40]uint64 values; }
+Large filled(uint64 number) { return Large { values = [number; 40] }; }
+
+pub extern "C" never begin() {
+    print("started\n");
+    printNumber(unsafe bitCast<usize>(&blockEnd) - unsafe bitCast<usize>(&blockStart));
+    shared += 2;
+    printNumber(shared);
+    _ = atomics.addAtomically(&var count, 5);
+    printNumber(count.load());
+    val row = cast<vector<int32, 4>>([1, 2, 3, 4]);
+    printNumber(cast<uint128>(vectors.sumOfElements(row * 2)));
+    var large = filled(shared);
+    val other = large;
+    large.values[39] = 1;
+    printNumber(if (large == other) 1 else 0);
+    var real = 1000000.0;
+    for (i in 0..count.load()) { real += 1.25; }
+    printNumber(cast<uint128>(truncated(real % 777.0)));
+    printNumber(cast<uint128>(1) << 100);
+    var index = count.load() - 2;
+    printNumber(block[index]);
+    exit(0);
+}
+uint64 truncated(float64 x) { return cast<uint64>(x - x % 1.0); }

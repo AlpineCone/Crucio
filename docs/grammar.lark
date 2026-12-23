@@ -18,7 +18,8 @@ import_decl: [PUB] _IMPORT path [_AS NAME] ";"
            | [PUB] _IMPORT _C_HEADER STRING _AS NAME ";"                    -> import_c
 path: NAME ("." NAME)*
 test_decl: _TEST STRING block
-extern_block: _EXTERN STRING "{" pub_item* "}"
+extern_block: _EXTERN STRING "{" (pub_item | extern_global)* "}"
+extern_global: (ATTR | attr_call)* [PUB] [VAR] type NAME ";"
 comptime_block: _COMPTIME block
 
 function: [_EXTERN STRING] [UNSAFE] type NAME [generic_params] "(" [params] ")" (block | ";")

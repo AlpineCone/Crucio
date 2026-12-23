@@ -989,7 +989,7 @@ pub extern "C" int32 crucioAdd(int32 a, int32 b) {
 - A struct literal may leave out any field of a C struct, which is then zero. Only a field marked non-null must be given.
 - Reading a field of a C union is `unsafe`. Setting one is not.
 - A struct that a header only declares, such as many handles, can be used only behind a pointer.
-- `extern "C"` without a body declares a C function, and with a body makes a Crucio function callable from C.
+- `extern "C"` without a body declares a C function, and with a body makes a Crucio function callable from C. In an `extern "C" { ... }` block, variables work the same way: without a value C has it, and with one Crucio does.
 - Structs, unions and vectors go to and from C by value as well, also through function pointers and in place of `...`. An array goes only inside a struct, as in C. C has no type for slices, results, enums with data and optionals other than those of pointers, so a function that C calls cannot have them.
 - Vector types such as `__m128` are the vectors of 2.3. The intrinsics that are functions can be called. Those that are macros cannot.
 - A bit-field is a field like others, except that it has no address. Storing a number that does not fit in its bits stops the program in the modes with checks.
@@ -1087,8 +1087,8 @@ One project can list several outputs, such as a library and a program that uses 
 
 - A library exports only what is marked `pub extern "C"`. Everything else in it is hidden, so two libraries can use the same names inside.
 - Building a library also writes a C header for those functions, such as `app.h` next to `libapp.a`, or where `--header` says. It works in C and in C++, and keeps comments that start with `///`.
-- An exported function takes and returns numbers up to 64 bits, `bool`, characters, enums without data, and pointers. Anything else is an error, because C cannot express it or passes it in another way.
-- C sees the fields of a struct if all of them are `pub` and have types that C knows. Any other struct, and an enum with data, is only a name there, which C can keep a pointer to. An enum without data is an integer type, and its values are constants such as `Color_Red`.
+- An exported function can use every type that C has, as [C and C++](#14-c-and-c) says.
+- C sees the fields of a struct if it gets one by value, or if all of them are `pub` and have types that C knows. Any other struct, and an enum with data, is only a name there, which C can keep a pointer to. An enum without data is an integer type, and its values are constants such as `Color_Red`.
 - A static library can contain object files and compiled C files, but no other libraries. Those are named where the program is linked. A shared library shows a function of a C file only if that file marks it for export.
 - A trap inside a library stops the whole program, as it does anywhere else.
 - Crucio projects use each other as source and not as compiled libraries. The layout of generics, errors and optionals across compiled files is not promised to stay the same between compiler versions.
@@ -1107,7 +1107,7 @@ The first targets are `x86_64` and `aarch64`, each for `linux`, `macos` and `win
 - Compile-time code sees the target's sizes, layout and `target` value, never those of the machine that is building.
 - Pure Crucio programs need no system files. The compiler carries what it needs to link against each operating system.
 - C and C++ files need the target's system headers and libraries. `--sysroot` says where they are. Apple's and Microsoft's licenses do not allow shipping theirs with the compiler.
-- `crucio run` and `crucio test` for another target stop after building, unless `--runner` names an emulator.
+- `crucio run` for another target stops after building, unless `--runner` names an emulator. Longer names of targets, such as `aarch64-unknown-linux-musl`, work as well.
 
 ### 17.3 Packages
 
@@ -1174,12 +1174,21 @@ The targets `x86_64-none` and `aarch64-none` have no operating system. Only what
     while (true) { }
 }
 
+extern "C" {
+    uint8 kernelEnd; // From the linker script.
+}
+
 @naked @section(".text.boot") @name("_start") pub extern "C" never start() {
     unsafe asm("hlt");
 }
 ```
 
-`@section` places a function or global, `@name` sets its linker name, and `@naked` leaves out the code around the body. `--linker-script` gives the memory layout.
+- `@trapHandler` gets the message and the place of every failed check. Other targets can have one as well, and then it takes the place of the message and the abort. `release-fast` has no checks and needs none.
+- `@section` places a function or global, and the linker keeps it even if nothing uses it. On macOS it is two names, as in `"__TEXT,__boot"`. `@name` sets the linker name of something that is `extern "C"`.
+- `@naked` leaves out the code around the body, which can then have only assembly without values.
+- `--linker-script` gives the memory layout. The program starts at `_start`, unless the script says otherwise. The same option works for Linux.
+- `std.atomics` and `std.vectors` can be imported. The compiler adds what its own code needs, such as copying memory and dividing 128-bit numbers.
+- C files and headers can be used too. Only the headers of the compiler exist, such as `stdint.h`.
 
 ## 19. Open points
 

@@ -228,6 +228,23 @@ def library(kind, mode):
     return problems
 
 
+def bare(mode):
+    """Builds a program without an operating system. It asks Linux for its output."""
+    processor = {"x86_64": "x86_64", "aarch64": "aarch64", "arm64": "aarch64"}.get(platform.machine().lower(), "x86_64")
+    with tempfile.TemporaryDirectory() as folder:
+        output = os.path.join(folder, "program")
+        built = crucio("build", "--mode", mode, "--target", f"{processor}-none", "--linker-script", TESTS / "bare/memory.ld",
+                       "-o", output, TESTS / "bare/program.cru")
+        if built.returncode or built.stderr:
+            return [built.stderr.strip()]
+        if platform.system() != "Linux":
+            return []
+        result = subprocess.run([output], capture_output=True, text=True, timeout=60)
+    lines = ["started", "12", "42", "5", "20", "0", "7", str(1 << 100), "index is out of range at 83"]
+    return [] if result.stdout.splitlines() == lines and result.returncode == 3 else \
+        [f"stopped with {result.returncode}, printed '{result.stdout}{result.stderr}'"]
+
+
 def header():
     """The C header of names.cru must be names.h, and C and C++ must understand it."""
     with tempfile.TemporaryDirectory() as folder:
@@ -273,6 +290,8 @@ def main():
         for kind in ("static-library", "shared-library"):
             for mode in MODES:
                 jobs[f"libraries ({kind}, {mode})"] = (library, kind, mode)
+        for mode in MODES[:2]:
+            jobs[f"without a system ({mode})"] = (bare, mode)
         jobs["libraries (header)"] = (header,)
         chosen = {name: pool.submit(*job) for name, job in jobs.items() if wanted in name}
         failed = 0

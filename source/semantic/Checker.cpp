@@ -439,20 +439,19 @@ private:
     void checkModifiers(const Modifiers& modifiers, std::initializer_list<std::string_view> known = {}) {
         for (const Attribute& attribute : modifiers.attributes) {
             if (std::ranges::contains(known, attribute.name.text)) {
-                constexpr std::array simple{"@escapes", "@packed"};
+                constexpr std::array simple{"@escapes", "@packed", "@naked", "@trapHandler"};
                 if (std::ranges::contains(simple, attribute.name.text) && !attribute.arguments.empty()) {
                     error(rangeOf(attribute.name), "'{}' takes no arguments", attribute.name.text);
                 }
                 continue;
             }
-            constexpr std::array elsewhere{"@escapes", "@stepLimit", "@packed", "@align"};
+            constexpr std::array elsewhere{"@escapes", "@stepLimit", "@packed", "@align",
+                                           "@section",  "@name",      "@naked",  "@trapHandler"};
             if (std::ranges::contains(elsewhere, attribute.name.text)) {
                 error(rangeOf(attribute.name), "'{}' has no meaning here", attribute.name.text);
                 continue;
             }
-            errorWithHint(rangeOf(attribute.name),
-                          std::format("'{}' is not supported by the compiler yet", attribute.name.text),
-                          "remove it for now");
+            error(rangeOf(attribute.name), "there is no attribute '{}'", attribute.name.text);
         }
     }
 
@@ -481,9 +480,13 @@ private:
         }
         case NodeKind::GlobalDecl: {
             const auto& declaration = *as<GlobalDecl>(item);
-            checkModifiers(declaration.modifiers);
+            checkModifiers(declaration.modifiers, {"@section", "@name"});
             Global& global = program.globals.emplace_back();
             global.name = declaration.name.text;
+            global.isExtern = isExtern && declaration.value == nullptr;
+            global.isExported = isExtern && declaration.value != nullptr;
+            global.isPublic = declaration.modifiers.isPublic;
+            global.linkName = isExtern ? std::string(global.name) : "";
             global.isMutable = declaration.isMutable;
             global.declaration = &declaration;
             global.module = module;
@@ -511,6 +514,11 @@ private:
             break;
         case NodeKind::ImportDecl: {
             const auto& declaration = *as<ImportDecl>(item);
+            if (!program.target.hasSystem() && !module->isLibrary && declaration.path.size() == 2 && declaration.path[0].text == "std" &&
+                declaration.path[1].text != "atomics" && declaration.path[1].text != "vectors") {
+                errorWithHint(rangeOf(declaration.path[1]), std::format("'std.{}' needs an operating system", declaration.path[1].text),
+                              "'std.atomics' and 'std.vectors' do not");
+            }
             const Name& name = declaration.alias ? declaration.alias : declaration.path.back();
             if (name) {
                 declare(name, {.import = &declaration, .isPublic = declaration.modifiers.isPublic});
@@ -1721,7 +1729,7 @@ private:
     }
 
     Function* declareFunction(const FunctionDecl& declaration, TypeInfo* owner, bool isExtern) {
-        checkModifiers(declaration.modifiers, {"@stepLimit", "@escapes"});
+        checkModifiers(declaration.modifiers, {"@stepLimit", "@escapes", "@section", "@name", "@naked", "@trapHandler"});
         Function& function = program.functions.emplace_back();
         function.name = declaration.name.text;
         function.declaration = &declaration;
@@ -2528,6 +2536,8 @@ private:
         enterInlineContext(function);
         function.isUnsafe = declaration.isUnsafe;
         function.escapes = hasAttribute(declaration.modifiers, "@escapes");
+        function.isNaked = hasAttribute(declaration.modifiers, "@naked");
+        applyPlaces(declaration.modifiers, function);
         for (const Attribute& attribute : declaration.modifiers.attributes) {
             if (attribute.name.text != "@stepLimit") {
                 continue;
@@ -2574,7 +2584,7 @@ private:
                 if (attribute.text == "@escapes") {
                     local->isEscaping = true;
                 } else {
-                    error(rangeOf(attribute), "'{}' is not supported by the compiler yet", attribute.text);
+                    error(rangeOf(attribute), "'{}' has no meaning for a parameter", attribute.text);
                 }
             }
             Expr* defaultValue = nullptr;
@@ -2622,6 +2632,9 @@ private:
                       function.name);
             }
         }
+        if (hasAttribute(declaration.modifiers, "@trapHandler")) {
+            checkTrapHandler(function);
+        }
         if (function.isExtern || function.isExported) {
             checkExternSignature(function);
         } else if (function.isRequirement) {
@@ -2643,6 +2656,45 @@ private:
         case Parameter::Kind::SelfPointer: return types.pointer(type, false);
         case Parameter::Kind::SelfMutablePointer: return types.pointer(type, true);
         default: return type;
+        }
+    }
+
+    /// `@section` and `@name` of a function or a global.
+    template <typename Item>
+    void applyPlaces(const Modifiers& modifiers, Item& item) {
+        for (const Attribute& attribute : modifiers.attributes) {
+            const std::string_view name = attribute.name.text;
+            if (name != "@section" && name != "@name") {
+                continue;
+            }
+            const Expr* value = attribute.arguments.size() == 1 ? checkConstant(attribute.arguments[0], types.string, "this name") : nullptr;
+            if (value == nullptr || (value->kind == ExprKind::String && value->text.empty())) {
+                error(rangeOf(attribute.name), "write a name, as in '{}(\"{}\")'", name, name == "@name" ? "_start" : ".text.boot");
+            } else if (value->kind != ExprKind::String) {
+                continue; // Reported already.
+            } else if (name == "@section" && program.target.operatingSystem == "MacOs" && !value->text.contains(',')) {
+                error(rangeOf(attribute.name), "a section of macOS has two names, as in '@section(\"__TEXT,__fast\")'");
+            } else if (name == "@section") {
+                item.section = value->text;
+            } else if (!item.isExtern && !item.isExported) {
+                errorWithHint(rangeOf(attribute.name), "only what C can see has a name for the linker", "write it with 'extern \"C\"'");
+            } else {
+                item.linkName = value->text;
+            }
+        }
+    }
+
+    /// A function that runs when a check fails.
+    void checkTrapHandler(Function& function) {
+        const SourceRange name = rangeOf(function.declaration->name);
+        const Type* wanted = coreType("TrapInfo");
+        if (program.trapHandler != nullptr) {
+            error(name, "'{}' already has '@trapHandler'", program.trapHandler->name);
+        } else if (function.parameters.size() != 1 || function.parameters[0]->type != wanted || !function.result->is(TypeKind::Never) ||
+                   function.isExtern || function.isExported || function.isTemplate || function.owner != nullptr) {
+            error(name, "a trap handler looks like 'never onTrap(TrapInfo info)'");
+        } else {
+            program.trapHandler = &function;
         }
     }
 
@@ -2704,6 +2756,19 @@ private:
                                  ? resolveValueType(declaration.type, "a global is")
                                  : nullptr;
         global.type = wanted;
+        applyPlaces(declaration.modifiers, global);
+        if ((global.isExtern || global.isExported) && wanted != nullptr && !wanted->isError()) {
+            if (wanted->is(TypeKind::Struct)) {
+                resolveStruct(*wanted->structure);
+            }
+            if (!existsInC(wanted)) {
+                error(rangeOf(declaration.type), "C cannot have a value of type {}", quoted(wanted));
+            }
+        }
+        if (global.isExtern) {
+            global.state = State::Done;
+            return;
+        }
         global.value = checkConstant(declaration.value, wanted, "the value of a global");
         if (wanted == nullptr) {
             global.type = global.value->type;
@@ -2732,6 +2797,9 @@ private:
                 program.startTest = symbolsOf[each.testing].at("startTest").function;
                 program.endTest = symbolsOf[each.testing].at("endTest").function;
             }
+        }
+        if (!program.target.hasSystem()) {
+            return; // It starts wherever it wants.
         }
         const auto found = symbols().find("main");
         if (found != symbols().end() && found->second.function != nullptr && found->second.function->isTemplate) {
@@ -3006,6 +3074,24 @@ private:
 
     // ------------------------------------------------------------ bodies
 
+    /// The first statement that is not just assembly, or null.
+    static const Stmt* findOther(const Stmt* stmt) {
+        if (stmt == nullptr) {
+            return nullptr; // Reported already.
+        }
+        if (stmt->kind == StmtKind::Block) {
+            for (const Stmt* inner : stmt->statements) {
+                if (const Stmt* other = findOther(inner)) {
+                    return other;
+                }
+            }
+            return nullptr;
+        }
+        const bool isPlain = stmt->kind == StmtKind::Asm &&
+                             std::ranges::all_of(stmt->operands, [](const AssemblyOperand& each) { return each.value == nullptr; });
+        return isPlain ? nullptr : stmt;
+    }
+
     void checkBody(Function& function) {
         if (function.check != State::New || function.isTemplate || function.isRequirement ||
             function.declaration->body == nullptr) {
@@ -3035,7 +3121,11 @@ private:
         function.isUncertain = body.isUncertain || !isKnown;
         const SourceRange name = rangeOf(function.declaration->name);
         const Type* success = function.success;
-        if (body.isReachable && !body.isUncertain && !success->isError()) {
+        if (function.isNaked) {
+            if (const Stmt* stmt = findOther(function.body)) {
+                error(stmt->range, "a function with '@naked' has only assembly without values, because nothing prepares the stack for more");
+            }
+        } else if (body.isReachable && !body.isUncertain && !success->isError()) {
             if (success->is(TypeKind::Never)) {
                 error(name, "{} returns never, but its end can be reached", described(function));
             } else if (!success->is(TypeKind::Void)) {

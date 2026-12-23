@@ -15,5 +15,7 @@ extern const char* const coreSource;
 
 /// The text of `runtime/windows.c`.
 extern const char* const windowsRuntime;
+/// More of that for programs without an operating system.
+extern const char* const bareRuntime;
 
 } // namespace crucio

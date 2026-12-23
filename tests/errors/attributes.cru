@@ -1,0 +1,20 @@
+void ordinary() {}
+@section void noName() {}                          // error: write a name, as in '@section(".text.boot")'
+@name("other") void notForC() {}                   // error: only what C can see has a name for the linker
+@name(5) extern "C" void number();                 // error: expected a string
+@packed void packed() {}                           // error: '@packed' has no meaning here
+@fast void unknown() {}                            // error: there is no attribute '@fast'
+@naked void mixed() { val x = 1; _ = x; }          // error: has only assembly without values
+@naked void withValue() { unsafe asm("nop") { in("reg") 5 }; } // error: has only assembly without values
+@naked int32 good() { unsafe asm("ret"); }
+@trapHandler void returns(TrapInfo info) { _ = info; } // error: a trap handler looks like
+@trapHandler never first(TrapInfo info) { _ = info; while (true) {} }
+@trapHandler never second(TrapInfo info) { _ = info; while (true) {} } // error: 'first' already has '@trapHandler'
+void parameter(@packed int32 x) { _ = x; }         // error: '@packed' has no meaning for a parameter
+extern "C" {
+    int32 counter;
+    var int32 changing;
+    int32 defined = 5;
+    []int32 slice;                                 // error: C cannot have a value of type '[]int32'
+}
+int32 useAll() { changing = counter; return defined; }
