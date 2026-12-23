@@ -1,0 +1,76 @@
+// Structs, vectors and wide numbers by value between C and Crucio, in calls and in callbacks.
+// sources: parts/calls.c
+import c "parts/calls.h" as c;
+import std.console;
+
+struct Pair { int64 first; int64 second; }
+extern "C" Pair makePair(int64 first, int64 second);
+extern "C" int64 sumOfPair(Pair pair);
+extern "C" int64 callCrucio();
+
+struct Mixed { float32 x; int64 number; char8 letter; }
+pub extern "C" Mixed mixedInCrucio(Mixed mixed, c.Point point, c.Four four) {
+    return Mixed { x = mixed.x + cast<float32>(four.a + four.d) * 2.0 + cast<float32>(point.x) + 0.5, number = mixed.number + point.x, letter = 'b' };
+}
+struct Wide { int128 number; }
+extern "C" Wide widened(int128 number, Wide more) { return Wide { number = number + more.number }; }
+extern "C" float16 halved(float16 x) { return x / 2.0; }
+
+c.Four spreadHere(c.Point point, float64 factor) {
+    return c.Four { a = cast<float64>(point.x) + factor, b = cast<float64>(point.y) + factor, d = -1.0 };
+}
+c.Point turned(c.Point point) { return c.Point { x = -point.y, y = point.x }; }
+vector<float32, 4> addToRow(vector<float32, 4> row, float32 number) { return row + number; }
+Pair exchanged(Pair pair) { return Pair { first = pair.second, second = pair.first }; }
+Pair twiceDone(Pair pair, Pair(Pair) change) { return change(change(pair)); }
+
+/// A function as a value, with types that C does not know.
+struct Named { string name; c.Point point; }
+Named renamed(Named value) { return Named { name = "new", point = c.swapped(value.point) }; }
+Named(Named) chosen = renamed;
+c.Point(c.Point) chosenTurn = turned;
+
+void show(c.Four four) { console.printLine("{four.a} {four.b} {four.c} {four.d}"); }
+
+void main() {
+    val point = c.Point { x = 4, y = 8 };
+    show(unsafe c.applyChange(spreadHere, point)); // prints: 4.5 8.5 0.0 -1.0
+    val change = unsafe c.chooseChange(1);
+    if (change != null) {
+        show(unsafe change(point, 0.25)); // prints: 1.0 2.0 4.25 8.25
+        show(unsafe c.applyChange(change, point)); // prints: 2.0 4.0 4.5 8.5
+    }
+    val actions = unsafe c.actionsOfC();
+    val move = actions.move;
+    if (move != null) {
+        val moved = unsafe move(point, c.Direction { x = 1.0, y = 2.0, z = 3.0 });
+        console.printLine("{moved.x} {moved.y}"); // prints: 5 11
+    }
+    val next = actions.next;
+    if (next != null) {
+        val made = unsafe next(c.Three { bytes = [1, 2, 255] });
+        console.printLine("{made.bytes[0]} {made.bytes[1]} {made.bytes[2]}"); // prints: 2 3 0
+    }
+    val four = c.Four { d = 100.0 };
+    console.printLine("{unsafe c.addPoints(2, point, four, c.Point { x = 1 }, four)}"); // prints: 285
+
+    val row = c.scaleRow([1.0, 2.0, 3.0, 4.0], 2.0);
+    console.printLine("{row[0]} {row[3]}"); // prints: 2.0 8.0
+    val other = unsafe c.twice(addToRow, row);
+    console.printLine("{other[0]} {other[3]}"); // prints: 7.0 13.0
+    val again = unsafe c.twice(c.scaleRow, row);
+    console.printLine("{again[0]} {again[3]}"); // prints: 12.0 48.0
+
+    val pair = makePair(3, 1 << 40);
+    console.printLine("{pair.first} {sumOfPair(pair)} {callCrucio()}"); // prints: 3 1099511627779 0
+    console.printLine("{twiceDone(pair, exchanged).first} {exchanged(pair).second}"); // prints: 3 3
+    val direct = chosenTurn(point);
+    val swapped = unsafe c.apply(turned, c.swapped(point));
+    console.printLine("{direct.x} {direct.y} {swapped.x} {swapped.y}"); // prints: -8 4 -4 8
+    val value = chosen(Named { name = "old", point = point });
+    console.printLine("{value.name} {value.point.x}"); // prints: new 8
+    capturing Pair(Pair) kept = exchanged;
+    console.printLine("{kept(pair).second}"); // prints: 3
+    console.printLine("{comptime compared()}"); // prints: 2
+}
+int64 compared() { return twiceDone(Pair { first = 2, second = 5 }, exchanged).first; }

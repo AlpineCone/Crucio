@@ -41,10 +41,10 @@ public:
     std::optional<CSymbol> find(const Module& header, std::string_view name);
 
     /// C functions which this compiler cannot call directly are called through
-    /// functions that Clang makes. Returns null if none are needed, or if that
-    /// fails, and then sets `problem`.
+    /// functions that Clang makes, together with those in `text`. Returns null if
+    /// there are none, or if that fails, and then sets `problem`.
     std::unique_ptr<llvm::Module> makeBridges(llvm::LLVMContext& context, bool isOptimized,
-                                              std::string& problem);
+                                              const std::string& text, bool usesHeaders, std::string& problem);
 
 private:
     class Reader;

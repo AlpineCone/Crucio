@@ -1,5 +1,7 @@
 #include "c/Headers.h"
 
+#include "c/Calls.h"
+
 #include "backend/CodeGenerator.h"
 
 #include <clang/AST/ASTConsumer.h>
@@ -20,6 +22,7 @@
 #include <llvm/Support/raw_ostream.h>
 
 #include <algorithm>
+#include <bit>
 #include <format>
 #include <set>
 #include <unordered_map>
@@ -45,7 +48,8 @@ public:
 
     void read(ModuleSet& set);
     std::optional<CSymbol> find(const Module& header, std::string_view name);
-    std::unique_ptr<llvm::Module> makeBridges(llvm::LLVMContext& context, bool isOptimized, std::string& problem);
+    std::unique_ptr<llvm::Module> makeBridges(llvm::LLVMContext& context, bool isOptimized, const std::string& more,
+                                              bool usesHeaders, std::string& problem);
 
 private:
     struct Diagnostics;
@@ -197,8 +201,18 @@ private:
         if (type->isAtomicType()) {
             return fail("atomic types from C are not supported yet");
         }
-        if (type->isVectorType()) {
-            return fail("vector types from C are not supported yet");
+        if (const auto* vector = type->getAs<clang::VectorType>()) {
+            const Type* element = map(vector->getElementType(), problem);
+            if (element == nullptr) {
+                return nullptr;
+            }
+            if (element->isNumber() && vector->getNumElements() <= 256) {
+                const Type* made = types.vector(element, vector->getNumElements());
+                if (layoutOf(made).size == static_cast<uint64_t>(ast().getTypeSizeInChars(type).getQuantity())) {
+                    return made;
+                }
+            }
+            return fail("there is no vector like it here");
         }
         return fail(std::format("there is no type like '{}'", type.getAsString()));
     }
@@ -262,22 +276,23 @@ private:
         return types.pointer(element != nullptr ? element : types.voidType, isMutable);
     }
 
-    /// Function pointers. Structs would need a bridge for every call, so they
-    /// are left out.
+    /// Function pointers.
     const Type* mapFunction(const clang::FunctionType& function, std::string& problem) {
         const Type* result = map(function.getReturnType(), problem);
         std::vector<const Type*> parameters;
-        bool isPlain = result != nullptr && !isAggregate(result) && function.getCallConv() == clang::CC_C;
+        // Without a name for a struct, Clang cannot help with a call.
+        const auto isPassed = [](const Type* type) { return type != nullptr && (!isAggregate(type) || existsInC(type)); };
+        bool isPlain = isPassed(result) && function.getCallConv() == clang::CC_C;
         if (const auto* full = llvm::dyn_cast<clang::FunctionProtoType>(&function)) {
             isPlain &= !full->isVariadic();
             for (const QualType parameter : full->getParamTypes()) {
                 const Type* type = isPlain ? map(parameter, problem) : nullptr;
-                isPlain &= type != nullptr && !isAggregate(type);
+                isPlain &= isPassed(type);
                 parameters.push_back(type);
             }
         }
         if (!isPlain) {
-            problem = "function pointers with structs, '...' or unknown types are not supported yet";
+            problem = "function pointers with '...', unnamed structs or unknown types are not supported yet";
             return nullptr;
         }
         return types.function(result, parameters);
@@ -376,6 +391,10 @@ private:
         case TypeKind::Integer:
         case TypeKind::Float:
         case TypeKind::Character: return {type->bits / 8u, type->bits / 8u};
+        case TypeKind::Vector: {
+            const uint64_t size = std::bit_ceil(layoutOf(type->element).size * type->length);
+            return {size, size};
+        }
         case TypeKind::Array: {
             const Layout element = layoutOf(type->element);
             return {element.size * type->length, element.alignment};
@@ -539,7 +558,9 @@ private:
         if (result == nullptr) {
             return {.problem = "its result cannot be used: " + problem};
         }
-        bool needsBridge = isAggregate(result) || function.isInlined() || !function.isExternallyVisible();
+        // A struct without a name can only be passed where the header names it.
+        const auto isUnnamed = [](const Type* type) { return isAggregate(type) && !existsInC(type); };
+        bool needsBridge = isUnnamed(result) || function.isInlined() || !function.isExternallyVisible();
         bool hasPointer = holdsPointer(result);
         std::vector<Local*> parameters;
         std::vector<const Type*> parameterTypes;
@@ -551,7 +572,7 @@ private:
             if (type->is(TypeKind::Optional) && isNonNull(function, *parameter)) {
                 type = type->element;
             }
-            needsBridge |= isAggregate(type);
+            needsBridge |= isUnnamed(type);
             hasPointer |= holdsPointer(type);
             Local* local = program.arena.create<Local>();
             local->name = view(parameter->getName());
@@ -578,6 +599,7 @@ private:
         made.isUnsafe = hasPointer || made.isVariadic;
         if (needsBridge) {
             made.linkName = bridgePrefix + name.str();
+            made.isBridge = true;
             bridged.push_back(&function);
         }
         return {.function = &made};
@@ -591,17 +613,6 @@ private:
         return std::ranges::any_of(function.specific_attrs<clang::NonNullAttr>(), [&](const auto* attribute) {
             return attribute->isNonNull(index);
         });
-    }
-
-    static bool holdsPointer(const Type* type) {
-        while (type->is(TypeKind::Array) || type->is(TypeKind::Optional)) {
-            type = type->element;
-        }
-        return type->is(TypeKind::Pointer) || type->is(TypeKind::Function) ||
-               (type->is(TypeKind::Struct) &&
-                (type->structure->hidesPointer ||
-                 std::ranges::any_of(type->structure->fields,
-                                     [](const Field& field) { return holdsPointer(field.type); })));
     }
 
     // ------------------------------------------------------------ constants
@@ -707,7 +718,10 @@ private:
             type.getUnqualifiedType().getAsStringInternal(name, policy);
             return name;
         };
-        const auto inMemory = [](QualType type) { return type->isRecordType(); };
+        const auto inMemory = [&](QualType type) {
+            std::string ignored;
+            return hasRulesInC(map(type, ignored));
+        };
         const std::string name = function.getName().str();
         std::string parameters;
         std::string arguments;
@@ -723,7 +737,10 @@ private:
         }
         const std::string head = std::format("{}{}({})", bridgePrefix, name, parameters.empty() ? "void" : parameters);
         const std::string call = std::format("({})({});", name, arguments);
-        return (inMemory(result) ? "void " + head : declare(result, head)) + " { " +
+        // Intrinsics are only for processors with certain features.
+        const auto* target = function.getAttr<clang::TargetAttr>();
+        const std::string features = target == nullptr ? "" : std::format("__attribute__((target(\"{}\"))) ", std::string_view(target->getFeaturesStr()));
+        return features + (inMemory(result) ? "void " + head : declare(result, head)) + " { " +
                (inMemory(result) ? "*result = " : result->isVoidType() ? "" : "return ") + call + " }\n";
     }
 };
@@ -943,14 +960,16 @@ std::optional<CSymbol> Headers::Reader::find(const Module& header, std::string_v
 }
 
 std::unique_ptr<llvm::Module> Headers::Reader::makeBridges(llvm::LLVMContext& context, bool isOptimized,
+                                                           const std::string& more, bool usesHeaders,
                                                            std::string& problem) {
-    if (bridged.empty()) {
+    if (bridged.empty() && more.empty()) {
         return nullptr;
     }
-    std::string text = imports;
+    std::string text = bridged.empty() && !usesHeaders ? "" : imports;
     for (const clang::FunctionDecl* function : bridged) {
         text += bridgeTo(*function);
     }
+    text += more;
     llvm::raw_string_ostream stream(problem);
     clang::DiagnosticOptions diagnosticOptions;
     clang::TextDiagnosticPrinter printer(stream, diagnosticOptions);
@@ -967,7 +986,7 @@ std::unique_ptr<llvm::Module> Headers::Reader::makeBridges(llvm::LLVMContext& co
     bridgeCompiler.createDiagnostics(&printer, false);
     clang::EmitLLVMOnlyAction emit(&context);
     if (!bridgeCompiler.ExecuteAction(emit)) {
-        problem = "this is a bug in the compiler: a call to C did not work\n" + problem;
+        problem = "a call to C did not work\n" + problem;
         return nullptr;
     }
     return emit.takeModule();
@@ -982,8 +1001,8 @@ void Headers::read(ModuleSet& set) { reader->read(set); }
 std::optional<CSymbol> Headers::find(const Module& header, std::string_view name) { return reader->find(header, name); }
 
 std::unique_ptr<llvm::Module> Headers::makeBridges(llvm::LLVMContext& context, bool isOptimized,
-                                                   std::string& problem) {
-    return reader->makeBridges(context, isOptimized, problem);
+                                                   const std::string& text, bool usesHeaders, std::string& problem) {
+    return reader->makeBridges(context, isOptimized, text, usesHeaders, problem);
 }
 
 } // namespace crucio

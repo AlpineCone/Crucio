@@ -1,5 +1,6 @@
 #include "c/ExportHeader.h"
 
+#include "c/Calls.h"
 #include "semantic/Module.h"
 
 #include <llvm/ADT/StringExtras.h>
@@ -43,6 +44,7 @@ public:
         for (const Function& function : program.functions) {
             if (function.isExported && function.isPublic) {
                 taken.insert(function.linkName);
+                pass(function.type);
             }
         }
         for (const Function& function : program.functions) {
@@ -83,6 +85,7 @@ private:
     std::set<std::string> taken;
     std::vector<const Type*> pending; ///< Structs whose fields C may see.
     std::set<const Type*> defined;
+    std::set<const Type*> passed; ///< Structs that go to or from C by value.
     std::set<std::string> headers;
     std::string declarations;
     std::string definitions;
@@ -116,20 +119,34 @@ private:
         }
     }
 
-    /// Whether C can call such a function. Structs are not passed as C does it.
-    static bool isCallable(const Type* function) {
-        const auto isPassed = [](const Type* type) {
-            return isKnown(type) && !type->is(TypeKind::Struct) && !type->is(TypeKind::Array) &&
-                   !(type->is(TypeKind::Float) && (type->bits == 16 || type->bits == 128)) &&
-                   !(type->is(TypeKind::Integer) && type->bits == 128);
-        };
+    /// C has to know all fields of a struct that it gets by value.
+    void pass(const Type* type) {
+        if (type->is(TypeKind::Array)) {
+            pass(type->element);
+        } else if (type->is(TypeKind::Struct) && !type->structure->isForeign && existsInC(type)) {
+            if (passed.insert(type).second) {
+                for (const Field& field : type->structure->fields) {
+                    pass(field.type);
+                }
+            }
+        } else if (type->is(TypeKind::Function)) {
+            pass(type->element);
+            for (const Type* parameter : type->parameters) {
+                pass(parameter);
+            }
+        }
+    }
+
+    /// Whether C can call such a function.
+    bool isCallable(const Type* function) const {
+        const auto isPassed = [this](const Type* type) { return isKnown(type) && !type->is(TypeKind::Array); };
         const Type* result = function->element;
         return (result->is(TypeKind::Void) || result->is(TypeKind::Never) || isPassed(result)) &&
                std::ranges::all_of(function->parameters, isPassed);
     }
 
     /// Whether C can name this type. A pointer to any other is a `void *` there.
-    static bool isVisible(const Type* type) {
+    bool isVisible(const Type* type) const {
         switch (type->kind) {
         case TypeKind::Void:
         case TypeKind::Bool:
@@ -138,6 +155,7 @@ private:
         case TypeKind::Pointer:
         case TypeKind::Function:
         case TypeKind::Float: return true;
+        case TypeKind::Vector: return existsInC(type);
         case TypeKind::Struct: return !type->structure->isForeign || !type->structure->nameInC.empty();
         case TypeKind::Enum: return type->enumeration->declaration != nullptr;
         case TypeKind::Array: return isVisible(type->element) && isKnown(type->element);
@@ -147,7 +165,7 @@ private:
     }
 
     /// Whether C can also hold a value of this type.
-    static bool isKnown(const Type* type) {
+    bool isKnown(const Type* type) const {
         switch (type->kind) {
         case TypeKind::Void: return false;
         case TypeKind::Array: return type->length != 0 && isKnown(type->element);
@@ -159,10 +177,13 @@ private:
 
     /// Whether C may see the fields of a struct: all of them are public, and C
     /// has their types.
-    static bool isOpen(const StructInfo& info) {
+    bool isOpen(const StructInfo& info) const {
+        if (passed.contains(info.type)) {
+            return true;
+        }
         const bool isUnusual = info.hasOwnLayout && !info.isUnion;
         return !info.fields.empty() && !isUnusual && info.arguments.empty() && !info.declaration->isResource &&
-               std::ranges::all_of(info.fields, [](const Field& field) { return field.isPublic && isKnown(field.type); });
+               std::ranges::all_of(info.fields, [this](const Field& field) { return field.isPublic && isKnown(field.type); });
     }
 
     std::string nameOf(const Type* type) {
@@ -177,10 +198,12 @@ private:
             }
             return std::format("{}int{}_t", type->isSigned ? "" : "u", type->bits);
         case TypeKind::Float:
-            return type->bits == 16 ? "_Float16" : type->bits == 32 ? "float" : type->bits == 64 ? "double" : "__float128";
+            return type->bits == 16 ? "_Float16" : type->bits == 32 ? "float" : type->bits == 64 ? "double"
+                                      : program.target.architecture == "X64" ? "__float128" : "long double";
         case TypeKind::Character:
             return type->bits == 8 ? "char" : std::format("uint{}_t", type->bits);
         case TypeKind::Struct:
+        case TypeKind::Vector:
         case TypeKind::Enum: break;
         default: return "void"; // Also never.
         }
@@ -192,7 +215,12 @@ private:
         if (name.empty()) {
             name = pickName(type);
             const std::string known = name;
-            if (type->is(TypeKind::Enum) && !type->enumeration->hasPayload) {
+            if (type->is(TypeKind::Vector)) {
+                const Type* lane = type->element;
+                const uint64_t bytes = type->length * (lane->is(TypeKind::Bool) ? 1 : lane->bits / 8);
+                declarations += std::format("typedef {} {} __attribute__((vector_size({})));\n",
+                                            lane->is(TypeKind::Bool) ? "unsigned char" : nameOf(lane), known, bytes);
+            } else if (type->is(TypeKind::Enum) && !type->enumeration->hasPayload) {
                 declarations += commentBefore(*type->enumeration);
                 declareEnum(*type->enumeration, known);
             } else {
@@ -223,7 +251,7 @@ private:
         }
         name = safeName(name);
         if (!taken.insert(name).second) {
-            name = infoOf(type)->module->name + "_" + name;
+            name = (type->is(TypeKind::Vector) ? "" : infoOf(type)->module->name) + "_" + name;
             std::ranges::replace(name, '.', '_');
             while (!taken.insert(name).second) {
                 name += '_';
@@ -262,7 +290,12 @@ private:
                 define(*inner);
             }
         }
-        definitions += std::format("\n{}{} {} {{\n{}}};\n", commentBefore(*type.structure), keywordOf(&type), names[&type], fields);
+        const StructInfo& info = *type.structure;
+        std::string layout = info.isPacked ? " __attribute__((packed))" : "";
+        if (!info.isUnion && info.alignment > 1 && info.hasOwnLayout) {
+            layout += std::format(" __attribute__((aligned({})))", info.alignment);
+        }
+        definitions += std::format("\n{}{} {} {{\n{}}}{};\n", commentBefore(info), keywordOf(&type), names[&type], fields, layout);
     }
 
     void include(const Module& header) {

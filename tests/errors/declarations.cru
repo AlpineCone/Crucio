@@ -32,7 +32,7 @@ void hidden(int32 count) {}                       // error: already the name of 
 void noBody();                                    // error: 'noBody' has no body
 extern "C" void slices([]int32 x);                // error: C has no type like '[]int32'
 extern "C" void maybe(?int32 x);                  // error: C has no type like '?int32'
-extern "C" void byValue(Chain x);                 // error: passing 'Chain' to or from C is not supported yet
+extern "C" void byValue(Chain x);                 // error: C cannot have a value of type 'Chain'
 extern "C" int32 rand();
 int32 random() { return rand(); }
 extern "C" int32 rand();                         // error: 'rand' is already declared on line 36

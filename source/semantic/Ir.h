@@ -361,6 +361,7 @@ struct Function {
     bool isIdentity = false;    ///< Its own parameters stand for themselves.
     bool isRequirement = false; ///< A method of an interface.
     bool isExtern = false;
+    bool isBridge = false; ///< Clang makes it, to help with a function of C.
     bool isVariadic = false;
     bool isUnsafe = false;
     bool escapes = false; ///< Has `@escapes`: the result does not depend on the arguments.

@@ -34,6 +34,12 @@ SCALARS = {
     "_Bool": lambda r: r.choice(["true", "false"]),
 }
 
+# The same for structs that both languages declare on their own.
+MIRRORED = {
+    "signed char": "int8", "unsigned char": "uint8", "short": "int16", "int": "int32", "long long": "int64",
+    "float": "float32", "double": "float64", "_Bool": "bool", "__int128": "int128",
+}
+
 
 class Record:
     """A struct or union. `leaves` are (path, value), and `literal` is the same
@@ -110,6 +116,41 @@ def literal(value):
     return value + ("ll" if int(value) < 1 << 63 else "ull")
 
 
+def mirrored(r, i):
+    """A struct that Crucio declares too, a function that Crucio defines and C
+    calls, and one that goes the other way through a pointer."""
+    fields = [r.choice(list(MIRRORED)) for _ in range(r.randint(1, 5))]
+    if r.random() < 0.4: # Structs of one kind of number have rules of their own.
+        fields = [r.choice(["float", "double", "int"])] * r.randint(1, 5)
+    values = [SCALARS.get(field, SCALARS["long long"])(r) for field in fields]
+    own = "".join(f"{MIRRORED[field]} f{k}; " for k, field in enumerate(fields))
+    given = ", ".join(f"f{k} = {value}" for k, value in enumerate(values))
+    same = " && ".join(f"m.f{k} == {value}" for k, value in enumerate(values))
+    in_c = "".join(f"{field} f{k}; " for k, field in enumerate(fields))
+    checks = " && ".join(f"m.f{k} == {literal(value)}" for k, value in enumerate(values))
+    made = ", ".join(literal(value) for value in values)
+    header = f"""typedef struct {{ {in_c}}} C{i};
+extern C{i} back{i}(signed char x, C{i} m, float y, C{i} n, short z);
+static inline int check{i}(C{i} m) {{ return {checks}; }}
+static inline int toCrucio{i}(void) {{ const C{i} m = {{ {made} }}; return check{i}(back{i}(-1, m, 0.5f, m, -2)); }}
+static C{i} through{i}(C{i} m, short x, C{i} n) {{ return check{i}(m) && x == -7 && check{i}(n) ? m : (C{i}){{ 0 }}; }}
+static inline void* address{i}(void) {{ return (void*)through{i}; }}
+"""
+    source = f"""struct M{i} {{ {own}}}
+extern "C" M{i} back{i}(int8 x, M{i} m, float32 y, M{i} n, int16 z) {{
+    if (!isRight{i}(m) || !isRight{i}(n) || x != -1 || y != 0.5 || z != -2) {{ failed({i}, 1000); }}
+    return m;
+}}
+bool isRight{i}(M{i} m) {{ return {same}; }}
+"""
+    lines = [f"    if (c.toCrucio{i}() != 1) {{ failed({i}, 1001); }}",
+             f"    val m{i} = M{i} {{ {given} }};",
+             f"    val through{i} = unsafe bitCast<?(M{i}(M{i}, int16, M{i}))>(c.address{i}());",
+             f"    if (through{i} == null) {{ return; }}",
+             f"    if (!isRight{i}(through{i}(m{i}, -7, m{i}))) {{ failed({i}, 1002); }}"]
+    return header, source, lines
+
+
 def program(r):
     records = []
     for i in range(PER_PROGRAM):
@@ -122,17 +163,36 @@ def program(r):
         a, b = r.choice(records), r.choice(records)
         header += (f"static inline int mix{i}(int x, {a.name} v, double y, {n} w, signed char z, {b.name} u) "
                    f"{{ return x == 1 && check{a.name}(v) && y == 2.5 && check{n}(w) && z == -3 && check{b.name}(u); }}\n")
+        # A function of Crucio that C calls, and one of C that Crucio calls.
+        header += (f"typedef {n} (*F{i})(signed char x, {a.name} v, {n} w, float y, {b.name} u);\n"
+                   f"static inline {n} give{i}(F{i} f, {n} w) {{ return f(-4, make{a.name}(), w, 0.25f, make{b.name}()); }}\n"
+                   f"static {n} taken{i}(signed char x, {a.name} v, {n} w, float y, {b.name} u) "
+                   f"{{ {n} r; __builtin_memset(&r, 0, sizeof r); "
+                   f"return x == -4 && check{a.name}(v) && y == 0.25f && check{b.name}(u) ? w : r; }}\n"
+                   f"static inline F{i} choose{i}(void) {{ return taken{i}; }}\n")
+        constants.append(f"""c.{n} called{i}(int8 x, c.{a.name} v, c.{n} w, float32 y, c.{b.name} u) {{
+    if (x != -4 || y != 0.25 || c.check{a.name}(v) != 1 || c.check{b.name}(u) != 1) {{ failed({i}, 1003); }}
+    return w;
+}}
+""")
         constants.append(f"c.{n} g{i} = {record.literal};\nstruct H{i} {{ int8 before; [2]c.{n} values; int8 after; }}\n")
         checks = [f"c.check{n}(v{i}) == 1", f"unsafe c.read{n}(&v{i}) == 1", f"c.check{n}({record.literal}) == 1",
                   f"c.check{n}(g{i}) == 1", f"unsafe c.read{n}(&g{i}) == 1",
                   f"c.check{n}(h{i}.values[1]) == 1", f"h{i}.before == 1 && h{i}.after == 2",
                   f"sizeOf<c.{n}>() == c.size{n}()", f"alignOf<c.{n}>() == c.align{n}()",
                   f"c.mix{i}(1, {a.literal}, 2.5, v{i}, -3, c.make{b.name}()) == 1"]
+        checks.append(f"c.check{n}(unsafe c.give{i}(called{i}, v{i})) == 1")
+        checks.append(f"c.check{n}(unsafe given{i}(-4, {a.literal}, v{i}, 0.25, {b.literal})) == 1")
         for path, value in record.leaves:
             checks.append(f"(unsafe v{i}.{path}) == {value}")
         lines.append(f"    val v{i} = c.make{n}();")
+        lines.append(f"    val given{i} = unsafe c.choose{i}();\n    if (given{i} == null) {{ return; }}")
         lines.append(f"    val h{i} = H{i} {{ before = 1, values = [g{i}, v{i}], after = 2 }};")
         lines += [f"    if (!({check})) {{ failed({i}, {k}); }}" for k, check in enumerate(checks)]
+        more = mirrored(r, i)
+        header += more[0]
+        constants.append(more[1])
+        lines += more[2]
     source = ('import c "types.h" as c;\nimport c "stdio.h" as stdio;\n' + "".join(constants) +
               'void failed(int32 record, int32 check) { _ = unsafe stdio.printf("S%d: check %d\\n", record, check); }\n'
               "void main() {\n" + "\n".join(lines) + '\n    _ = unsafe stdio.puts("done");\n}\n')

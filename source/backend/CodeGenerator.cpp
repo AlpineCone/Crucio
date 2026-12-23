@@ -1,5 +1,6 @@
 #include "backend/CodeGenerator.h"
 
+#include "c/Calls.h"
 #include "semantic/Module.h"
 
 #include <llvm/Analysis/CGSCCPassManager.h>
@@ -66,7 +67,7 @@ public:
     Generator(const Program& program, llvm::LLVMContext& context, llvm::TargetMachine& target, const TargetOptions& options)
         : program(program), context(context), mode(options.mode), kind(options.kind), runsTests(options.runsTests),
           module(std::make_unique<llvm::Module>(program.file->path(), context)), builder(context),
-          layout(target.createDataLayout()), debug(*module) {
+          layout(target.createDataLayout()), debug(*module), calls([this](const Type* type) { return sizeOf(type); }) {
         module->setDataLayout(layout);
         module->setTargetTriple(target.getTargetTriple());
         module->setPICLevel(llvm::PICLevel::BigPIC);
@@ -77,6 +78,27 @@ public:
         pointerType = builder.getPtrTy();
         sizeType = builder.getInt64Ty();
         sliceType = llvm::StructType::get(context, {pointerType, sizeType});
+    }
+
+    /// The functions that Clang has to make.
+    const CallWriter& neededCalls() const { return calls; }
+
+    /// Gives the functions from Clang the properties of what they stand for.
+    void finishCalls(llvm::Module& whole) {
+        for (const std::string& name : bodies) {
+            whole.getFunction(name)->setLinkage(llvm::GlobalValue::InternalLinkage);
+        }
+        for (const Function* function : exports) {
+            llvm::Function* made = whole.getFunction(functionsForC.at(function));
+            // Code from headers may know the function as well.
+            if (llvm::Function* known = whole.getFunction(function->linkName)) {
+                known->replaceAllUsesWith(made);
+                known->eraseFromParent();
+            }
+            made->setName(function->linkName);
+            made->setLinkage(llvm::GlobalValue::ExternalLinkage);
+            giveOut(*made, *function);
+        }
     }
 
     std::unique_ptr<llvm::Module> run() {
@@ -90,6 +112,9 @@ public:
                 const bool isReal = !function.isTemplate && !function.isAbstract && !isUnused && !buildsType && (runsTests || !function.isTest);
                 if (isReal && !function.module->isLibrary && (function.body != nullptr) == hasBody) {
                     codeOf(function);
+                    if (function.isExported && needsClang(function.type)) {
+                        codeForC(function);
+                    }
                 }
             }
         }
@@ -131,6 +156,11 @@ private:
     llvm::IRBuilder<> builder;
     llvm::DataLayout layout;
     llvm::DIBuilder debug;
+    CallWriter calls;
+    std::map<std::pair<const Type*, std::vector<const Type*>>, std::string> callsToC;
+    std::unordered_map<const Function*, std::string> functionsForC;
+    std::vector<const Function*> exports; ///< The ones among those whose names C knows.
+    std::vector<std::string> bodies;      ///< What those call.
 
     llvm::PointerType* pointerType = nullptr;
     llvm::IntegerType* sizeType = nullptr;
@@ -287,9 +317,11 @@ private:
 
     // ------------------------------------------------------------ functions
 
-    // Values that C knows are passed exactly as C does, so one kind of function
-    // pointer serves both. An aggregate is passed as a pointer to a copy, and
-    // returned through a pointer in front of the other arguments.
+    // Functions pass an aggregate as a pointer to a copy, and return one through
+    // a pointer in front of the other arguments. C has other rules, which depend
+    // on the system. A function as a value can come from C or go there, so it
+    // always follows those of C if C knows all of its types. When they differ
+    // from the ones here, Clang makes the function that stands between.
 
     llvm::FunctionType* signature(const Type* type, bool isVariadic) {
         std::vector<llvm::Type*> parameters;
@@ -349,18 +381,162 @@ private:
             }
             Value* target = arguments.back();
             arguments.pop_back();
+            if (needsClang(type)) {
+                const auto slot = [&](const Type* wanted) { return body.CreateAlloca(lower(wanted)); };
+                Value* result = callC(body, type, {}, false, target, arguments, slot);
+                finishBody(body, type, result);
+                return known;
+            }
             llvm::CallInst* result = body.CreateCall(signature(type, false), target, arguments);
             result->setAttributes(attributes(type));
             result->setTailCall();
-            if (type->element->is(TypeKind::Never)) {
-                body.CreateUnreachable();
-            } else if (result->getType()->isVoidTy()) {
-                body.CreateRetVoid();
-            } else {
-                body.CreateRet(result);
-            }
+            finishBody(body, type, result);
         }
         return known;
+    }
+
+    static void finishBody(llvm::IRBuilder<>& body, const Type* type, Value* result) {
+        if (type->element->is(TypeKind::Never)) {
+            body.CreateUnreachable();
+        } else if (result == nullptr || result->getType()->isVoidTy()) {
+            body.CreateRetVoid();
+        } else {
+            body.CreateRet(result);
+        }
+    }
+
+    /// How functions between this code and Clang look. They get the addresses of
+    /// everything that C has rules for.
+    llvm::FunctionType* signatureForClang(const Type* type, std::span<const Type* const> more, bool hasTarget) {
+        std::vector<llvm::Type*> parameters;
+        if (hasTarget) {
+            parameters.push_back(pointerType);
+        }
+        const bool viaMemory = hasRulesInC(type->element);
+        if (viaMemory) {
+            parameters.push_back(pointerType);
+        }
+        for (const std::span<const Type* const> list : {type->parameters, more}) {
+            for (const Type* parameter : list) {
+                parameters.push_back(hasRulesInC(parameter) ? pointerType : lower(parameter));
+            }
+        }
+        return llvm::FunctionType::get(viaMemory ? builder.getVoidTy() : lower(type->element), parameters, false);
+    }
+
+    llvm::AttributeList attributesForClang(const Type* type, std::span<const Type* const> more, bool hasTarget) {
+        llvm::AttributeList list;
+        unsigned index = (hasTarget ? 1 : 0) + (hasRulesInC(type->element) ? 1 : 0);
+        if (const auto widening = extension(type->element)) {
+            list = list.addRetAttribute(context, *widening);
+        }
+        for (const std::span<const Type* const> types : {type->parameters, more}) {
+            for (const Type* parameter : types) {
+                if (const auto widening = extension(parameter)) {
+                    list = list.addParamAttribute(context, index, *widening);
+                }
+                ++index;
+            }
+        }
+        return list;
+    }
+
+    /// Calls `target`, which follows the rules of C, or a function that Clang
+    /// made, which needs no help. The arguments are as for functions here, with
+    /// the ones of the types `more` at the end. `slot` gives memory.
+    template <typename Slot>
+    Value* callC(llvm::IRBuilder<>& at, const Type* type, const std::vector<const Type*>& more, bool isVariadic,
+                 Value* target, const std::vector<Value*>& arguments, const Slot& slot, bool isBridge = false) {
+        std::vector<Value*> passed;
+        llvm::FunctionCallee callee(signatureForClang(type, more, !isBridge), target);
+        if (!isBridge) {
+            std::string& name = callsToC[{type, more}];
+            if (name.empty()) {
+                name = std::format("{}{}", bridgePrefix, callsToC.size());
+                calls.addCall(name, type, more, isVariadic);
+            }
+            callee = module->getOrInsertFunction(name, callee.getFunctionType());
+            passed.push_back(target);
+        }
+        const Type* resultType = type->element;
+        Value* memory = nullptr;
+        size_t next = 0;
+        if (hasRulesInC(resultType)) {
+            memory = isAggregate(resultType) ? arguments[next++] : slot(resultType);
+            passed.push_back(memory);
+        }
+        for (const std::span<const Type* const> list : {type->parameters, std::span<const Type* const>(more)}) {
+            for (const Type* parameter : list) {
+                Value* argument = arguments[next++];
+                if (hasRulesInC(parameter) && !isAggregate(parameter)) {
+                    Value* place = slot(parameter);
+                    at.CreateAlignedStore(argument, place, alignment(parameter));
+                    argument = place;
+                }
+                passed.push_back(argument);
+            }
+        }
+        llvm::CallInst* result = at.CreateCall(callee, passed);
+        result->setAttributes(attributesForClang(type, more, !isBridge));
+        if (memory == nullptr) {
+            return hasValue(resultType) ? result : nullptr;
+        }
+        return isAggregate(resultType) ? nullptr : at.CreateAlignedLoad(lower(resultType), memory, alignment(resultType));
+    }
+
+    /// The address of a function for code that follows the rules of C.
+    llvm::Function* codeForC(const Function& function) {
+        const Type* type = function.type;
+        if (!needsClang(type) || (function.isExtern && !function.isBridge)) {
+            return codeOf(function);
+        }
+        std::string& name = functionsForC[&function];
+        if (name.empty()) {
+            const size_t number = functionsForC.size();
+            name = std::format("{}function{}", bridgePrefix, number);
+            if (function.isExported) {
+                exports.push_back(&function);
+            }
+            // Between the two, for the types that go there as addresses.
+            const std::string body = std::format("crucioBody_{}", number);
+            llvm::Function* made = llvm::Function::Create(signatureForClang(type, {}, false), llvm::GlobalValue::ExternalLinkage, body, *module);
+            made->setAttributes(attributesForClang(type, {}, false));
+            prepare(*made);
+            bodies.push_back(body);
+            calls.addFunction(name, type, body);
+            llvm::IRBuilder<> inner(BasicBlock::Create(context, "entry", made));
+            std::vector<Value*> arguments;
+            unsigned next = 0;
+            Value* result = hasRulesInC(type->element) ? made->getArg(next++) : nullptr;
+            if (result != nullptr && isAggregate(type->element)) {
+                arguments.push_back(result);
+            }
+            for (const Type* parameter : type->parameters) {
+                Value* argument = made->getArg(next++);
+                arguments.push_back(hasRulesInC(parameter) && !isAggregate(parameter)
+                                        ? inner.CreateAlignedLoad(lower(parameter), argument, alignment(parameter))
+                                        : argument);
+            }
+            Value* value = nullptr;
+            if (function.isBridge) {
+                const auto slot = [&](const Type* wanted) { return inner.CreateAlloca(lower(wanted)); };
+                value = callC(inner, type, {}, false, codeOf(function), arguments, slot, true);
+            } else {
+                llvm::CallInst* call = inner.CreateCall(codeOf(function), arguments);
+                call->setAttributes(attributes(type));
+                value = call->getType()->isVoidTy() ? nullptr : call;
+            }
+            if (value != nullptr && result != nullptr) {
+                inner.CreateAlignedStore(value, result, alignment(type->element));
+                value = nullptr;
+            }
+            finishBody(inner, type, value);
+        }
+        if (llvm::Function* known = module->getFunction(functionsForC[&function])) {
+            return known;
+        }
+        return llvm::Function::Create(llvm::FunctionType::get(builder.getVoidTy(), false), llvm::GlobalValue::ExternalLinkage,
+                                      functionsForC[&function], *module);
     }
 
     llvm::AttributeList attributes(const Type* type) {
@@ -396,28 +572,42 @@ private:
     }
 
     llvm::Function* declare(const Function& function) {
-        const bool isVisible = function.isExtern || function.isExported;
+        const bool isHelped = needsClang(function.type) || function.isBridge;
+        const bool isVisible = function.isExtern || (function.isExported && !isHelped);
         if (function.isExtern) {
             if (llvm::Function* known = module->getFunction(function.linkName)) {
                 return known;
             }
         }
+        if (function.isExtern && isHelped) {
+            // Only functions from Clang call it, or it is one of them.
+            return llvm::Function::Create(function.isBridge ? signatureForClang(function.type, {}, false)
+                                                            : llvm::FunctionType::get(builder.getVoidTy(), false),
+                                          llvm::GlobalValue::ExternalLinkage, function.linkName, *module);
+        }
         llvm::Function* result = llvm::Function::Create(
             signature(function.captures.empty() ? function.type : capturing(function.type), function.isVariadic),
             isVisible ? llvm::GlobalValue::ExternalLinkage : llvm::GlobalValue::InternalLinkage,
-            function.linkName, *module);
+            isHelped && function.isExported ? function.linkName + ".body" : function.linkName, *module);
         result->setAttributes(attributes(function.type));
-        if (function.isExported && (kind == OutputKind::StaticLibrary || kind == OutputKind::SharedLibrary)) {
-            if (!function.isPublic) {
-                result->setVisibility(llvm::GlobalValue::HiddenVisibility);
-            } else if (kind == OutputKind::SharedLibrary && module->getTargetTriple().isOSWindows()) {
-                result->setDLLStorageClass(llvm::GlobalValue::DLLExportStorageClass);
-            }
+        if (function.isExported && !isHelped) {
+            giveOut(*result, function);
         }
         if (function.body != nullptr) {
             prepare(*result);
         }
         return result;
+    }
+
+    /// Decides who can see a function that C can call.
+    void giveOut(llvm::Function& made, const Function& function) const {
+        if (kind == OutputKind::StaticLibrary || kind == OutputKind::SharedLibrary) {
+            if (!function.isPublic) {
+                made.setVisibility(llvm::GlobalValue::HiddenVisibility);
+            } else if (kind == OutputKind::SharedLibrary && made.getParent()->getTargetTriple().isOSWindows()) {
+                made.setDLLStorageClass(llvm::GlobalValue::DLLExportStorageClass);
+            }
+        }
     }
 
     /// Constants can hold the addresses of other globals, which are made first.
@@ -927,7 +1117,7 @@ private:
                        ? llvm::ConstantStruct::get(sliceType, {data, size(expr->text.size())})
                        : data;
         }
-        case ExprKind::Function: return codeOf(*expr->function);
+        case ExprKind::Function: return codeForC(*expr->function);
         case ExprKind::Address: return constantAddress(expr->a);
         case ExprKind::MakeSlice: return llvm::ConstantStruct::get(sliceType, {constant(expr->a), constant(expr->b)});
         case ExprKind::Variant: {
@@ -1786,8 +1976,9 @@ private:
         const Expr* callee = expr->a;
         const Type* type = callee->type;
         const bool isMethod = callee->kind == ExprKind::CallMethod;
-        Value* target = isMethod ? nullptr : value(callee);
-        const bool isVariadic = callee->kind == ExprKind::Function && callee->function->isVariadic;
+        const Function* function = callee->kind == ExprKind::Function ? callee->function : nullptr;
+        Value* target = isMethod ? nullptr : function != nullptr ? codeOf(*function) : value(callee);
+        const bool isVariadic = function != nullptr && function->isVariadic;
         std::vector<Value*> arguments;
         const bool viaMemory = isAggregate(type->element);
         if (viaMemory) {
@@ -1808,8 +1999,21 @@ private:
             self = builder.CreateExtractValue(self, 0);
             target = builder.CreateLoad(pointerType, builder.CreateConstInBoundsGEP1_64(pointerType, table, callee->index));
         }
-        llvm::CallInst* result = builder.CreateCall(signature(type, isVariadic), target, arguments);
-        result->setAttributes(attributes(type));
+        const bool isBridge = function != nullptr && function->isBridge;
+        Value* result = nullptr;
+        std::vector<const Type*> more; // In place of '...'.
+        for (size_t i = type->parameters.size(); isVariadic && i < expr->items.size(); ++i) {
+            more.push_back(expr->items[i]->type);
+        }
+        const bool isHelped = needsClang(type) || std::ranges::any_of(more, hasRulesInC);
+        if (isBridge || (isHelped && !isMethod && (function == nullptr || function->isExtern))) {
+            result = callC(builder, type, more, isVariadic, target, arguments,
+                           [&](const Type* wanted) { return allocate(wanted); }, isBridge);
+        } else {
+            llvm::CallInst* made = builder.CreateCall(signature(type, isVariadic), target, arguments);
+            made->setAttributes(attributes(type));
+            result = made;
+        }
         if (type->element->is(TypeKind::Never)) {
             builder.CreateUnreachable();
             startDeadCode();
@@ -2683,11 +2887,19 @@ std::unique_ptr<llvm::TargetMachine> createTarget(const TargetOptions& options, 
 }
 
 std::unique_ptr<llvm::Module> generate(const Program& program, llvm::LLVMContext& context,
-                                       std::unique_ptr<llvm::Module> bridges, llvm::TargetMachine& target,
+                                       const MakeBridges& makeBridges, llvm::TargetMachine& target,
                                        const TargetOptions& options, std::string& problem) {
-    std::unique_ptr<llvm::Module> module = Generator(program, context, target, options).run();
-    llvm::raw_string_ostream stream(problem);
+    Generator generator(program, context, target, options);
+    std::unique_ptr<llvm::Module> module = generator.run();
+    std::string mistakes;
+    llvm::raw_string_ostream stream(mistakes);
     if (llvm::verifyModule(*module, &stream)) {
+        problem = "it made code that is not valid\n" + mistakes;
+        return nullptr;
+    }
+    const CallWriter& calls = generator.neededCalls();
+    std::unique_ptr<llvm::Module> bridges = makeBridges(calls.isEmpty() ? "" : calls.text(), calls.usesHeaders(), problem);
+    if (!problem.empty()) {
         return nullptr;
     }
     if (bridges != nullptr) {
@@ -2709,6 +2921,7 @@ std::unique_ptr<llvm::Module> generate(const Program& program, llvm::LLVMContext
                 function->setLinkage(llvm::GlobalValue::InternalLinkage);
             }
         }
+        generator.finishCalls(*module);
     }
     optimize(*module, target, options.mode);
     return module;

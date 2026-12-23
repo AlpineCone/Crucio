@@ -62,6 +62,7 @@ if(LLVMClangStatic_FOUND)
     ${clangHeaders}
     "${CMAKE_CURRENT_BINARY_DIR}/Library.cpp"
     source/backend/CodeGenerator.cpp
+    source/c/Calls.cpp
     source/c/ExportHeader.cpp
     source/comptime/Interpreter.cpp
     source/driver/Build.cpp

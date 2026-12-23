@@ -21,5 +21,11 @@ pub extern "C" void pointers(**Thing a, *var *var *Thing b, *[3]int32 c, *var [2
 pub extern "C" void opaque(*Box<int32> a, *Box<*Box<bool>> b, *Shape c, *var Handle d, *Mixed e, *Whole f, *Empty g, *struct_ h) {}
 pub extern "C" void functions(Callback a, ?(Callback) b, *Callback c, int32(int32(int8))(bool) d, void(Thing) e) {}
 pub extern "C" never gone(int32 _, char8 char, char16 b, char32 c, usize d, isize e, float32 f, uint64 g, bool h) { while (true) {} }
+@packed pub struct Close { pub int8 a; pub int64 b; }
+@align(32) pub struct Far { pub vector<float32, 4> a; pub [2]Close b; }
+/// All fields are here, because C needs the size.
+pub struct Private { int32 a; Inner inner; }
+struct Inner { float64 b; }
+pub extern "C" Private byValue(Far a, Box<int8> b, vector<bool, 8> c, float16 d, Private(Private) e) { return e(Private { a = 1, inner = Inner { b = 2.0 } }); }
 extern "C" void notPublic() {}
 pub void notForC() {}

@@ -248,15 +248,13 @@ bool compile(const Options& options) {
         return fail(problem);
     }
     llvm::LLVMContext context;
-    std::unique_ptr<llvm::Module> bridges =
-        analysis.headers->makeBridges(context, options.target.mode != BuildMode::Debug, problem);
-    if (!problem.empty()) {
-        return fail(problem);
-    }
+    const MakeBridges makeBridges = [&](const std::string& text, bool usesHeaders, std::string& message) {
+        return analysis.headers->makeBridges(context, options.target.mode != BuildMode::Debug, text, usesHeaders, message);
+    };
     const std::unique_ptr<llvm::Module> module =
-        generate(program, context, std::move(bridges), *target, options.target, problem);
+        generate(program, context, makeBridges, *target, options.target, problem);
     if (module == nullptr) {
-        return fail("this is a bug in the compiler: it made code that is not valid\n" + problem);
+        return fail("this is a bug in the compiler: " + problem);
     }
 
     if (options.writesLlvm) {

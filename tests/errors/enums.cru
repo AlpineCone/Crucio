@@ -12,7 +12,7 @@ struct Hold { ?Loop loop; }
 enum Clash { A, void f() {} void f() {} }         // error: 'Clash' already has a method 'f'
 type Hue = Color;
 extern "C" int32 paint(Color c);
-extern "C" int32 draw(Shape s);                   // error: passing 'Shape' to or from C is not supported yet
+extern "C" int32 draw(Shape s);                   // error: C cannot have a value of type 'Shape'
 Color free = .Red;
 
 int32 values(Color c, Shape s, ?Color o) {

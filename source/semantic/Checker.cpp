@@ -1,5 +1,7 @@
 #include "semantic/Checker.h"
 
+#include "c/Calls.h"
+
 #include "Library.h"
 #include "comptime/Interpreter.h"
 #include "semantic/Moves.h"
@@ -2656,14 +2658,20 @@ private:
             hasPointer |= isPointer;
             if (isPointer || type->isError() || type->is(TypeKind::Void) || type->is(TypeKind::Never) ||
                 type->is(TypeKind::Bool) || type->is(TypeKind::Character) ||
-                (type->isNumber() && type->bits != 16 && type->bits != 128) ||
-                (type->is(TypeKind::Integer) && type->bits <= 64) || isPlainEnum(type)) {
+                type->isNumber() || isPlainEnum(type)) {
+                return;
+            }
+            if (type->is(TypeKind::Struct)) {
+                resolveStruct(*type->structure);
+            }
+            if (!type->is(TypeKind::Array) && existsInC(type)) {
+                hasPointer |= holdsPointer(type);
                 return;
             }
             const bool never = type->is(TypeKind::Slice) || type->is(TypeKind::Optional);
             errorWithHint(rangeOf(node),
                           never ? std::format("C has no type like {}", quoted(type))
-                                : std::format("passing {} to or from C is not supported yet", quoted(type)),
+                                : std::format("C cannot have a value of type {}", quoted(type)),
                           never && type->is(TypeKind::Slice) ? "pass its '.pointer' and '.length'"
                                                              : "pass a pointer to it");
         };
@@ -6296,7 +6304,7 @@ private:
             return convert(value, Conversion::Cast, types.int32);
         }
         if (type->isNullable() || type->is(TypeKind::Pointer) || type->is(TypeKind::Character) ||
-            (type->isNumber() && type->bits <= 64)) {
+            (!type->is(TypeKind::Array) && existsInC(type))) {
             return value;
         }
         errorWithHint(value->range, std::format("{} cannot be passed to C here", withArticle(type)),

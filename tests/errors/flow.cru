@@ -122,5 +122,5 @@ void unsafety() {
     _ = bitCast<uint32>(shared);                  // error: 'bitCast' is unsafe
     _ = unsafe bitCast<uint64>(shared);           // error: different sizes
     _ = unsafe printf("%s", "x");
-    _ = unsafe printf("%d", Counter {});          // error: a Counter cannot be passed to C here
+    _ = unsafe printf("%d", [1, 2]);              // error: a [2]int32 cannot be passed to C here
 }
