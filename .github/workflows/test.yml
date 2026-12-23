@@ -14,8 +14,9 @@ concurrency:
 env:
   # Leaks do not matter in a program that runs once and ends.
   # LLVM itself is built without the sanitizers, and its allocators marking memory
-  # in only half of the code looks like an error.
-  ASAN_OPTIONS: detect_leaks=0:allow_user_poisoning=0
+  # in only half of the code looks like an error. LLVM also gives one thread
+  # another stack for signals, which the sanitizer would try to release as its own.
+  ASAN_OPTIONS: detect_leaks=0:allow_user_poisoning=0:use_sigaltstack=0
 
 jobs:
   build:
