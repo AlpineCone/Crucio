@@ -53,6 +53,8 @@ if(LLVMClangStatic_FOUND)
   embed_archive("${CMAKE_CURRENT_SOURCE_DIR}/runtime/linux.tar.zst" packedLinux 8000000 "${linuxLibrary}")
   set(windowsLibrary "${CMAKE_CURRENT_BINARY_DIR}/Windows.cpp")
   embed_archive("${CMAKE_CURRENT_SOURCE_DIR}/runtime/windows.tar.zst" packedWindows 100000000 "${windowsLibrary}")
+  set(macosLibrary "${CMAKE_CURRENT_BINARY_DIR}/Macos.cpp")
+  embed_archive("${CMAKE_CURRENT_SOURCE_DIR}/runtime/macos.tar.zst" packedMacos 1000000 "${macosLibrary}")
   include(cmake/EmbedLibrary.cmake)
   embed_library("${CMAKE_CURRENT_BINARY_DIR}/Library.cpp")
   # The headers of Clang do not compile as C++23 with MSVC.
@@ -69,6 +71,7 @@ if(LLVMClangStatic_FOUND)
     ${clangHeaders}
     ${linuxLibrary}
     ${windowsLibrary}
+    ${macosLibrary}
     "${CMAKE_CURRENT_BINARY_DIR}/Library.cpp"
     source/backend/CodeGenerator.cpp
     source/c/Calls.cpp

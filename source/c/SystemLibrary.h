@@ -19,6 +19,7 @@ bool hasOwnLibrary(const llvm::Triple& triple);
 /// problem. The folder has:
 /// - `start.o`, which comes first, or `startLibrary.o` for a DLL
 /// - `libc.a`, with everything else
+/// For macOS, it only has `libSystem.tbd`, which says what is in the library there.
 bool findSystemLibrary(const llvm::Triple& triple, std::string& folder, std::string& problem);
 
 /// Finds what belongs to a library of Windows in this folder, or makes it: an

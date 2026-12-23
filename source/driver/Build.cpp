@@ -244,7 +244,7 @@ bool compile(Options& options) {
         }
     }
     if (options.isSelfContained) {
-        if (options.target.kind == OutputKind::SharedLibrary && !llvm::Triple(tripleOf(options)).isOSWindows()) {
+        if (options.target.kind == OutputKind::SharedLibrary && llvm::Triple(tripleOf(options)).isOSLinux()) {
             return fail("a shared library uses the C library of the system, so give the folder where that is with '--sysroot'");
         }
         if (std::ranges::any_of(options.cSources, isCppSource)) {

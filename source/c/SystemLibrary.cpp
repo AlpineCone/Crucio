@@ -13,6 +13,7 @@
 #include <llvm/Support/FileSystem.h>
 #include <llvm/Support/Path.h>
 #include <llvm/Support/Threading.h>
+#include <llvm/Support/raw_ostream.h>
 #include <llvm/Support/thread.h>
 #include <llvm/Support/xxhash.h>
 #include <llvm/TargetParser/Triple.h>
@@ -245,22 +246,46 @@ bool makeImportLibrary(llvm::StringRef names, const std::string& path, const llv
     return true;
 }
 
+/// Writes which names the system library of macOS has, as linkers for it expect that.
+bool describeMacos(const std::string& folder, const llvm::Triple& triple, std::string& problem) {
+    std::error_code failure;
+    llvm::raw_fd_ostream file(folder + "/libSystem.tbd", failure);
+    if (failure) {
+        problem = "cannot write to '" + folder + "': " + failure.message();
+        return false;
+    }
+    const char* const target = triple.isAArch64() ? "arm64-macos" : "x86_64-macos";
+    file << "--- !tapi-tbd\ntbd-version: 4\ntargets: [ " << target << " ]\ninstall-name: '/usr/lib/libSystem.B.dylib'\n"
+         << "exports:\n  - targets: [ " << target << " ]\n    symbols: [ ";
+    for (const auto& [name, text] : macosFiles()) {
+        if (name == "names/" + processorOf(triple)) {
+            llvm::SmallVector<llvm::StringRef> names;
+            text.split(names, '\n', -1, false);
+            llvm::interleaveComma(names, file, [&](llvm::StringRef each) { file << '\'' << each << '\''; });
+        }
+    }
+    file << " ]\n...\n";
+    return true;
+}
+
 } // namespace
 
 bool hasOwnLibrary(const llvm::Triple& triple) {
-    return (triple.isOSLinux() || triple.isOSWindows()) && triple.isArch64Bit() && (triple.isX86() || triple.isAArch64());
+    return (triple.isOSLinux() || triple.isOSWindows() || triple.isMacOSX()) && triple.isArch64Bit() && (triple.isX86() || triple.isAArch64());
 }
 
 bool findSystemLibrary(const llvm::Triple& triple, std::string& result, std::string& problem) {
     std::string all = recipe.str() + linuxRuntime;
-    const std::vector<PackedArchive> parts = triple.isOSLinux() ? std::vector{packedLinux} : std::vector{packedLinux, packedWindows};
+    const std::vector<PackedArchive> parts = triple.isOSLinux()  ? std::vector{packedLinux}
+                                             : triple.isMacOSX() ? std::vector{packedMacos}
+                                                                 : std::vector{packedLinux, packedWindows};
     for (const PackedArchive& part : parts) {
         const llvm::XXH128_hash_t hash =
             llvm::xxh3_128bits(llvm::ArrayRef(reinterpret_cast<const uint8_t*>(part.bytes), part.packedSize));
         all += llvm::utohexstr(hash.high64) + llvm::utohexstr(hash.low64);
     }
     const std::string id = llvm::utohexstr(llvm::xxh3_64bits(all), true, 16);
-    const std::string system = triple.isOSLinux() ? "linux" : "windows";
+    const std::string system = triple.isOSLinux() ? "linux" : triple.isMacOSX() ? "macos" : "windows";
 
     llvm::SmallString<128> folder;
     if (!llvm::sys::path::cache_directory(folder)) {
@@ -272,6 +297,9 @@ bool findSystemLibrary(const llvm::Triple& triple, std::string& result, std::str
         return true;
     }
 
+    if (triple.isMacOSX()) {
+        return makeFolder(result, problem, [&](const std::string& unfinished) { return describeMacos(unfinished, triple, problem); });
+    }
     std::cerr << "compiling the system library for " << system << " on " << processorOf(triple) << ", which happens only once\n";
     return makeFolder(result, problem, [&](const std::string& unfinished) {
         return makeLibrary(sourcesOf(triple, "c"), unfinished, triple, problem);

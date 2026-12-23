@@ -19,6 +19,7 @@ struct PackedArchive {
 extern const PackedArchive packedClangHeaders;
 extern const PackedArchive packedLinux;   ///< See tools/pack_linux.py.
 extern const PackedArchive packedWindows; ///< See tools/pack_windows.py.
+extern const PackedArchive packedMacos;   ///< See tools/pack_macos.py.
 
 /// The names and contents of the files in an archive.
 using ArchiveFiles = std::vector<std::pair<std::string, llvm::StringRef>>;
@@ -30,5 +31,7 @@ const ArchiveFiles& clangHeaders();
 const ArchiveFiles& linuxFiles();
 /// The headers, the start-up code and the names in the DLLs of Windows.
 const ArchiveFiles& windowsFiles();
+/// The names in the system library of macOS.
+const ArchiveFiles& macosFiles();
 
 } // namespace crucio

@@ -123,9 +123,35 @@ bool linkWindows(const LinkOptions& options, const llvm::Triple& triple, std::st
     return run(command, drivers, problem);
 }
 
+/// The same for macOS, where every program uses the library of the system.
+bool linkMacos(const LinkOptions& options, const llvm::Triple& triple, std::string& problem) {
+    std::string folder;
+    if (!findSystemLibrary(triple, folder, problem)) {
+        return false;
+    }
+    const std::string version = triple.getOSVersion().getAsString();
+    std::vector<std::string> command = {"ld64.lld", "-arch", triple.isAArch64() ? "arm64" : "x86_64", "-platform_version", "macos",
+                                        version, version, "-o", options.output};
+    if (options.isShared) {
+        command.insert(command.end(), {"-dylib", "-install_name", "@rpath/" + llvm::sys::path::filename(options.output).str()});
+    }
+    command.insert(command.end(), options.objects.begin(), options.objects.end());
+    for (const std::string& name : options.libraries) {
+        if (!llvm::is_contained({"m", "c", "pthread", "dl", "util", "System"}, name)) {
+            command.push_back("-l" + name);
+        }
+    }
+    command.push_back(folder + "/libSystem.tbd");
+    static constexpr lld::DriverDef drivers[] = {{lld::Darwin, &lld::macho::link}};
+    return run(command, drivers, problem);
+}
+
 } // namespace
 
 bool hasSystemLibrary(const llvm::Triple& triple) {
+    if (triple.isMacOSX()) {
+        return !findMacSdk().empty();
+    }
     clang::IgnoringDiagConsumer ignore;
     clang::DiagnosticOptions options;
     clang::DiagnosticsEngine diagnostics(llvm::makeIntrusiveRefCnt<clang::DiagnosticIDs>(), options, &ignore, false);
@@ -154,7 +180,9 @@ bool hasSystemLibrary(const llvm::Triple& triple) {
 
 bool link(const LinkOptions& options, const llvm::Triple& triple, std::string& problem) {
     if (options.isSelfContained) {
-        return triple.isOSLinux() ? linkLinux(options, triple, problem) : linkWindows(options, triple, problem);
+        return triple.isOSLinux()  ? linkLinux(options, triple, problem)
+               : triple.isMacOSX() ? linkMacos(options, triple, problem)
+                                   : linkWindows(options, triple, problem);
     }
     llvm::raw_string_ostream stream(problem);
     if (triple.getOS() == llvm::Triple::UnknownOS) {

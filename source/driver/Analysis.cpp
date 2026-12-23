@@ -37,9 +37,9 @@ void chooseLibrary(Options& options) {
     if (!hasOwnLibrary(triple) || !options.sysroot.empty()) {
         return;
     }
-    const bool isMade = options.target.kind == OutputKind::Executable || (triple.isOSWindows() && options.target.kind == OutputKind::SharedLibrary);
+    const bool isMade = options.target.kind == OutputKind::Executable || (!triple.isOSLinux() && options.target.kind == OutputKind::SharedLibrary);
     options.isSelfContained |= triple.isMusl() || triple.isWindowsGNUEnvironment() || (isMade && !hasSystemLibrary(triple));
-    if (options.isSelfContained) {
+    if (options.isSelfContained && !triple.isMacOSX()) {
         triple.setEnvironment(triple.isOSLinux() ? llvm::Triple::Musl : llvm::Triple::GNU);
         options.target.triple = triple.str();
     }
