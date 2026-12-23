@@ -128,8 +128,9 @@ pub bool writeTextToFile(int32 fileNumber, string text)
     return true;
 }
 
-/// Why the system refused something.
-pub enum SystemError
+/// Why the system refused something. In a text, it stands for a few words that
+/// a person can understand, such as "it does not exist".
+pub enum SystemError : Formattable
 {
     NotFound,
     NotAllowed,
@@ -141,6 +142,29 @@ pub enum SystemError
     InUse,
     WrongName,
     Other(int32 code), // The number that the system gives this.
+
+    void format(*self, *var TextWriter writer, FormatOptions options)
+    {
+        val words = switch (*self)
+        {
+            .NotFound => "it does not exist",
+            .NotAllowed => "it is not allowed",
+            .AlreadyExists => "it already exists",
+            .IsFolder => "it is a folder",
+            .NotAFolder => "it is not a folder",
+            .NotEmpty => "the folder is not empty",
+            .NoSpace => "there is no space left",
+            .InUse => "something else is using it",
+            .WrongName => "the name is not possible",
+            .Other(code) =>
+            {
+                Format text = "the system reports the error {code}";
+                text.writeTo(writer);
+                return;
+            },
+        };
+        writePadded(writer, words, options, .Left);
+    }
 }
 
 /// Why the last call to the system failed. This must be asked right after it.

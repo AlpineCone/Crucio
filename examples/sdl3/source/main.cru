@@ -1,0 +1,56 @@
+// A square that bounces through a window. A click moves it, and Escape ends the program.
+
+import c "SDL3/SDL_keycode.h" as keys;
+import std.mathematics;
+import std.time;
+import window;
+
+float32 size = 60;
+
+int32 main()
+{
+    val screen = window.Window.open("Crucio and SDL", 800, 600) catch (_)
+    {
+        window.showProblem();
+        return 1;
+    };
+    defer screen.release();
+
+    var x = 100.0;
+    var y = 100.0;
+    var speedX = 240.0;
+    var speedY = 180.0;
+    var before = time.steadyTime();
+    while (true)
+    {
+        while (true)
+        {
+            switch (screen.nextEvent() ?? break)
+            {
+                .Close => return 0,
+                .KeyPressed(key) => { if (key == keys.SDLK_ESCAPE) { return 0; } },
+                .MousePressed(mouseX, mouseY) => { x = mouseX; y = mouseY; },
+            }
+        }
+        val now = time.steadyTime();
+        val seconds = cast<float64>(now - before) / cast<float64>(time.second);
+        before = now;
+
+        val area = screen.size();
+        x += speedX * seconds;
+        y += speedY * seconds;
+        if (x < 0 || x + size > cast<float64>(area[0]))
+        {
+            speedX = -speedX;
+            x = mathematics.limitToRange(x, 0, cast<float64>(area[0]) - size);
+        }
+        if (y < 0 || y + size > cast<float64>(area[1]))
+        {
+            speedY = -speedY;
+            y = mathematics.limitToRange(y, 0, cast<float64>(area[1]) - size);
+        }
+        screen.clear(window.Color { red = 24, green = 26, blue = 32 });
+        screen.fillRectangle(cast<float32>(x), cast<float32>(y), size, size, window.Color { red = 240, green = 130, blue = 60 });
+        screen.show();
+    }
+}

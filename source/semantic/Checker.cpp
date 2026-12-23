@@ -1490,6 +1490,9 @@ private:
         } else if (const auto* slice = as<SliceType>(pattern)) {
             if (actual->is(TypeKind::Slice)) {
                 unify(slice->element, actual->element, arguments);
+            } else if (actual->is(TypeKind::Pointer) && actual->element->is(TypeKind::Array)) {
+                // Not the right type, but then the error can say what to write.
+                unify(slice->element, actual->element->element, arguments);
             }
         } else if (const auto* array = as<ArrayType>(pattern)) {
             if (actual->is(TypeKind::Array)) {
@@ -2331,12 +2334,24 @@ private:
         return symbol != nullptr ? typeOf(*symbol, name, where, named.arguments) : types.error;
     }
 
+    /// Whether an interface of the type asks for this method, so everybody may call it.
+    bool isPromised(const TypeInfo& info, std::string_view name) {
+        auto& type = const_cast<TypeInfo&>(info);
+        if (!type.methods.contains(name)) {
+            return false;
+        }
+        resolveBases(type);
+        return std::ranges::any_of(type.interfaces, [&](TypeInfo* interface) {
+            return std::ranges::any_of(requirementsOf(static_cast<InterfaceInfo&>(*interface), type), [&](const Function* wanted) { return wanted->name == name; });
+        });
+    }
+
     /// Reports the use of a private field or method outside of its module.
     void checkAccess(bool isPublic, const TypeInfo& info, const Name& name) {
         if (info.type->is(TypeKind::Interface) || info.type->is(TypeKind::Parameter)) {
             return; // An interface is a promise, so all of it is public.
         }
-        if (!isPublic && info.module != module && info.module != nullptr) {
+        if (!isPublic && info.module != module && info.module != nullptr && !isPromised(info, name.text)) {
             errorWithHint(rangeOf(name), std::format("'{}' is private to the module '{}'", name.text, info.module->name),
                           "write 'pub' before its declaration");
         }
@@ -4783,6 +4798,9 @@ private:
             hint = std::format("write 'cast<{}>(...)' to convert it with a check", toString(type));
         } else if (from->is(TypeKind::Array) && type->is(TypeKind::Slice) && from->element == type->element) {
             hint = type->isMutable ? "write '&var name[..]'" : "write 'name[..]'";
+        } else if (from->is(TypeKind::Pointer) && from->element->is(TypeKind::Array) && type->is(TypeKind::Slice) &&
+                   from->element->element == type->element) {
+            hint = type->isMutable ? "write '[..]' behind the name, as in '&var name[..]'" : "write 'name[..]'";
         } else if (toString(from) == toString(type)) {
             hint = "they have the same name, but are from different modules";
         } else if (from->is(TypeKind::Pointer) && type->is(TypeKind::InterfacePointer)) {
@@ -5581,6 +5599,21 @@ private:
         }
     }
 
+    /// The simplest value of a type, as it can be written.
+    static std::string emptyValue(const Type* type) {
+        switch (type->kind) {
+        case TypeKind::Integer: return "0";
+        case TypeKind::Float: return "0";
+        case TypeKind::Bool: return "false";
+        case TypeKind::Character: return "'\\0'";
+        case TypeKind::Optional: return "null";
+        case TypeKind::Slice: return type->element != nullptr && type->element->is(TypeKind::Character) ? "\"\"" : "[]";
+        case TypeKind::Enum: return type->enumeration->variants.empty() ? "" : std::format(".{}", type->enumeration->variants[0].name);
+        case TypeKind::Struct: return toString(type) + " {}";
+        default: return "null";
+        }
+    }
+
     void checkCoverage(const SwitchState& state, SourceRange range) {
         const Type* type = state.type;
         if (type->isError()) {
@@ -5588,18 +5621,32 @@ private:
         }
         const SourceRange word{range.begin, range.begin + 6}; // `switch`
         if (type->is(TypeKind::Enum)) {
-            std::string missing;
+            std::string names;
+            std::vector<std::string> missing;
             size_t count = 0;
             for (size_t i = 0; i < state.variants.size(); ++i) {
-                if (!state.variants[i] && ++count <= 3) {
-                    missing += std::format("{}'.{}'", missing.empty() ? "" : ", ",
-                                           type->enumeration->variants[i].name);
+                if (state.variants[i]) {
+                    continue;
+                }
+                const Variant& variant = type->enumeration->variants[i];
+                if (noted != nullptr && !state.hasElse) {
+                    std::string bindings;
+                    for (size_t k = 0; k < variant.payload.size(); ++k) {
+                        bindings += variant.payload.size() == 1 ? "value" : std::format("{}value{}", k == 0 ? "" : ", ", k + 1);
+                    }
+                    missing.push_back(std::format(".{}{} => {{}}", variant.name, bindings.empty() ? "" : "(" + bindings + ")"));
+                }
+                if (++count <= 3) {
+                    names += std::format("{}'.{}'", names.empty() ? "" : ", ", variant.name);
                 }
             }
             if (count == 0 && state.hasElse && !state.variants.empty()) {
                 error(word, "the 'else' can never match, because every value has a case");
             } else if (count > 0 && !state.hasElse) {
-                errorWithHint(word, std::format("this 'switch' has no case for {}{}", missing, count > 3 ? " and more" : ""),
+                if (noted != nullptr) {
+                    noted->missing[{module, word.begin}] = std::move(missing);
+                }
+                errorWithHint(word, std::format("this 'switch' has no case for {}{}", names, count > 3 ? " and more" : ""),
                               "add the cases, or 'else'");
             }
             return;
@@ -7903,6 +7950,12 @@ private:
                     continue;
                 }
                 given[i] = fields[i].defaultValue;
+                if (given[i] == nullptr && noted != nullptr && (fields[i].isPublic || type->structure->module == module)) {
+                    std::vector<std::string>& missing = noted->missing[{module, range.begin}];
+                    if (std::string text = std::format("{} = {},", fields[i].name, emptyValue(fields[i].type)); std::ranges::find(missing, text) == missing.end()) {
+                        missing.push_back(std::move(text));
+                    }
+                }
                 if (given[i] == nullptr && good) {
                     const bool isBusy = type->structure->defaults == State::Busy;
                     const bool isHidden = !fields[i].isPublic && type->structure->module != module;

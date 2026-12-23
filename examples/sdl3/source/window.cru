@@ -1,0 +1,126 @@
+// A window to draw in. Only this file calls SDL, so only this file is unsafe.
+
+import c "SDL3/SDL.h" as sdl;
+import std.operatingSystem;
+
+pub enum WindowError
+{
+    CannotStart,
+    CannotOpenWindow,
+}
+
+/// What the person did.
+pub enum Event
+{
+    Close,
+    KeyPressed(sdl.SDL_Keycode key),
+    MousePressed(float32 x, float32 y),
+}
+
+pub struct Color
+{
+    pub uint8 red;
+    pub uint8 green;
+    pub uint8 blue;
+}
+
+/// A window with everything that is needed to draw in it.
+pub resource struct Window
+{
+    *var sdl.SDL_Window handle;
+    *var sdl.SDL_Renderer renderer;
+
+    /// Opens a window. If this fails, `showProblem` tells the person why.
+    pub WindowError!Self open(string title, int32 width, int32 height)
+    {
+        if (!sdl.SDL_Init(sdl.SDL_INIT_VIDEO))
+        {
+            fail .CannotStart;
+        }
+        errdefer sdl.SDL_Quit();
+
+        val handle = unsafe sdl.SDL_CreateWindow("".pointer, width, height, sdl.SDL_WINDOW_RESIZABLE) ?? fail .CannotOpenWindow;
+        errdefer unsafe sdl.SDL_DestroyWindow(handle);
+        val renderer = unsafe sdl.SDL_CreateRenderer(handle, null) ?? fail .CannotOpenWindow;
+        _ = unsafe sdl.SDL_SetRenderVSync(renderer, 1);
+        val window = Self { handle = handle, renderer = renderer };
+        window.setTitle(title);
+        return window;
+    }
+
+    /// Changes the text at the top of the window.
+    pub void setTitle(*self, string title)
+    {
+        // C needs a zero at the end of a text. SDL copies it.
+        val text = operatingSystem.ZeroEndedText.fromText(title) catch (_) return;
+        _ = unsafe sdl.SDL_SetWindowTitle(self.handle, text.pointer());
+    }
+
+    /// The next thing that happened, or `null` if there is nothing new.
+    pub ?Event nextEvent(*self)
+    {
+        _ = self;
+        var event = sdl.SDL_Event { type = 0 };
+        while (unsafe sdl.SDL_PollEvent(&var event))
+        {
+            switch (unsafe event.type)
+            {
+                sdl.SDL_EVENT_QUIT => return .Close,
+                sdl.SDL_EVENT_KEY_DOWN => return .KeyPressed(unsafe event.key.key),
+                sdl.SDL_EVENT_MOUSE_BUTTON_DOWN => return .MousePressed(unsafe event.button.x, unsafe event.button.y),
+                else => {},
+            }
+        }
+        return null;
+    }
+
+    /// The width and the height of what can be drawn on.
+    pub [2]int32 size(*self)
+    {
+        var int32 width = 0;
+        var int32 height = 0;
+        _ = unsafe sdl.SDL_GetCurrentRenderOutputSize(self.renderer, &var width, &var height);
+        return [width, height];
+    }
+
+    /// Fills the whole window.
+    pub void clear(*self, Color color)
+    {
+        self.useColor(color);
+        _ = unsafe sdl.SDL_RenderClear(self.renderer);
+    }
+
+    pub void fillRectangle(*self, float32 x, float32 y, float32 width, float32 height, Color color)
+    {
+        self.useColor(color);
+        val area = sdl.SDL_FRect { x = x, y = y, w = width, h = height };
+        _ = unsafe sdl.SDL_RenderFillRect(self.renderer, &area);
+    }
+
+    /// Shows what was drawn. This waits for the screen, usually 60 times a second.
+    pub void show(*self)
+    {
+        _ = unsafe sdl.SDL_RenderPresent(self.renderer);
+    }
+
+    void useColor(*self, Color color)
+    {
+        _ = unsafe sdl.SDL_SetRenderDrawColor(self.renderer, color.red, color.green, color.blue, 255);
+    }
+
+    pub void release(self)
+    {
+        unsafe sdl.SDL_DestroyRenderer(self.renderer);
+        unsafe sdl.SDL_DestroyWindow(self.handle);
+        sdl.SDL_Quit();
+    }
+}
+
+/// Shows why something did not work, in a window of its own.
+pub void showProblem()
+{
+    unsafe
+    {
+        _ = sdl.SDL_ShowSimpleMessageBox(sdl.SDL_MESSAGEBOX_ERROR, "Something went wrong".pointer, sdl.SDL_GetError(), null);
+    }
+}

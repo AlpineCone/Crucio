@@ -695,6 +695,10 @@ void showCode(*var Window window, *var widgets.Interface ui, *var workbench.Work
             bench.suggest();
         }
     }
+    else if (options.suggestsWhileTyping && typed == ' ' && ui.focused == 0 && startsSomething(file) && !isInTextOrComment(file))
+    {
+        bench.suggest();
+    }
     val cursor = file.document.cursor;
     val startsCall = options.showsParameters && (typed == '(' || typed == ',') && ui.focused == 0 && !isInTextOrComment(file);
     if (startsCall || bench.showsCall && (cursor != window.callCursor || file.document.version != window.callVersion))
@@ -722,6 +726,20 @@ void showCode(*var Window window, *var widgets.Interface ui, *var workbench.Work
         }
     }
     watchMouse(window, ui, bench, rest);
+}
+
+/// Whether the word before the cursor is one after which only a few others can come.
+bool startsSomething(*editor.OpenFile file)
+{
+    val text = file.document.text()[..file.document.cursor];
+    for (word in ["pub ", "import ", "resource "])
+    {
+        if (texts.endsWith(text, word) && (text.length == word.length || !documents.isWordLetter(text[text.length - word.length - 1])))
+        {
+            return true;
+        }
+    }
+    return false;
 }
 
 bool isInTextOrComment(*editor.OpenFile file)

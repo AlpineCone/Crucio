@@ -1,0 +1,32 @@
+// Other modules can call the methods that an interface asks for, also if they are not 'pub'.
+// Macros of C are found where only a text uses them.
+import c "limits.h" as limits;
+import std.collections;
+import std.console;
+import std.files;
+
+struct Version : Ordered
+{
+    int32 major;
+    int32 minor;
+
+    bool isLessThan(*self, *Self other)
+    {
+        return if (self.major == other.major) self.minor < other.minor else self.major < other.major;
+    }
+}
+
+void main()
+{
+    var versions = [Version { major = 2, minor = 1 }, Version { major = 1, minor = 9 }, Version { major = 2, minor = 0 }];
+    collections.sortItems(&var versions[..]);
+    for (version in versions)
+    {
+        console.print("{version.major}.{version.minor} ");
+    }
+    console.printLine("{limits.SHRT_MAX}"); // prints: 1.9 2.0 2.1 32767
+    files.deleteFile("there/is/no/such/file") catch (problem)
+    {
+        console.printLine("It was not deleted: {problem:>20}|"); // prints: It was not deleted:    it does not exist|
+    };
+}

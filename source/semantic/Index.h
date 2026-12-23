@@ -58,6 +58,9 @@ struct Index {
     /// Methods, and what they implement in an interface.
     std::vector<std::pair<const Definition*, const Definition*>> related;
     Suggestions suggestions;
+    /// The cases that a 'switch' lacks and the fields that a value lacks, as they
+    /// can be written, by where the error is.
+    std::map<std::pair<const Module*, uint32_t>, std::vector<std::string>> missing;
 
     /// The one entry for what has its name at this place.
     const Definition* define(Definition definition);

@@ -1,50 +1,133 @@
 # Crucio
 
-A small, modern systems language between C and C++, with its compiler, language server and tools in one executable.
+**A small, modern systems language between C and C++.** As direct as C, with the safety and comfort that you expect today, and without a runtime or a garbage collector.
 
-- [Language reference](docs/reference.md)
-- [Formal grammar](docs/grammar.lark)
+[![Test](https://github.com/AlpineJoyrider/Crucio/actions/workflows/test.yml/badge.svg?branch=main)](https://github.com/AlpineJoyrider/Crucio/actions/workflows/test.yml?query=branch%3Amain)
 
-## Status
+[Guide](docs/guide.md) · [Language reference](docs/reference.md) · [Using SDL3](docs/sdl3.md) · [Grammar](docs/grammar.lark)
 
-The compiler builds and runs programs. What works so far:
+```crucio
+import std.collections;
+import std.console;
+import std.texts;
 
-- Modules with `import` and `pub`
-- Generic functions and types, and interfaces, both in generic code and through pointers such as `*Writer`
-- Code that runs while compiling: `comptime` values, `comptime if` and `comptime for`, `typeInfo`, and any function in a constant
-- Pointers and slices that cannot outlive the variable they point to, with `@escapes` for those that are kept
-- Resources such as files, which must be released exactly once on every path
-- Inline functions, which can use the variables around them without allocating
-- Text with values, such as `"{name} is {age}"`, written exactly and without allocating, and the first modules of the standard library: `std.console`, `std.textBuffers` and `std.operatingSystem`
-- `test` blocks and `crucio test`
-- `crucio language-server` for editors: errors while writing, suggestions, documentation, definitions, uses and renaming, also across C headers
-- `--find-races` to find data races, on Linux
-- `crucio format` for the usual style, and `crucio doc` for web pages from the comments, with samples that `crucio test` runs
-- Projects with several outputs and targets, and packages from folders and Git repositories. `crucio create hello` makes a project
-- Threads, locks and atomics in `std.threads` and `std.atomics`
-- `std.files`, `std.time` and `std.processes` on Linux, macOS and Windows, and `std.json`
-- `std.mathematics` and `std.texts`, loops over iterators, and generic code for numbers
-- Lists, maps and sets in `std.collections`, and allocators in `std.memory`. Debug builds find memory that is released twice, never released, or written to after its end
-- `import c` for C headers, read by the built-in Clang, and C and C++ files in the same program: `crucio run table.cpp main.cru`
-- Functions, globals, structs and enums with methods, and calls to and from C
-- All numbers, characters, `bool`, strings, pointers, arrays, slices and optionals
-- `if`, `switch`, `while`, `for`, labels, `defer`, `errdefer` and `unsafe`
-- Errors with `try`, `catch` and `fail`
-- The `debug`, `release-safe` and `release-fast` modes, with checks for overflow, bounds, division, shifts and casts
-- `float128` on Linux only, because other systems lack the functions it needs
-- Executables, static and shared libraries and object files for Linux, macOS and Windows on x86-64 and ARM64, from any of them. Libraries come with a C header
-- Programs for Linux and Windows, also with C files, without anything of the system: `crucio build --target aarch64-linux`
-- Projects with a `project.cru`, several outputs and packages from git
-- Vectors, unions, functions that build types, inline assembly and volatile access
-- Structs, unions and vectors by value between C and Crucio, also in callbacks, and the bit-fields of C
-- Programs without an operating system, with `--linker-script`
-- Debug information with types and variables, for GDB, LLDB and Visual Studio
+enum Size { Short, Long }
 
-From C headers, `long double` on x86-64, atomic types and function pointers with `...` cannot be used yet.
+Size sizeOfWord(string word)
+{
+    return if (word.length > 4) .Long else .Short;
+}
 
-## Building
+void main()
+{
+    var counts = collections.Map<string, int32>.create();
+    defer counts.release();     // Without this line, the program does not compile.
+    for (word in texts.splitWords("green fish and blue fish and seahorses"))
+    {
+        *counts.getOrAdd(word, 0) += 1;
+    }
 
-You need CMake 3.25, a compiler with C++23, and the LLVM package for your system from [CompilerBackend](https://github.com/AlpineJoyrider/CompilerBackend/releases), unpacked.
+    for (i, word in counts.keys())
+    {
+        val count = counts.values()[i];
+        switch (sizeOfWord(word))
+        {
+            .Short => console.printLine("{word:<10} {count}"),
+            .Long => console.printLine("{word:<10} {count}  (a long word)"),
+        }
+    }
+}
+```
+
+```text
+green      1  (a long word)
+fish       2
+and        2
+blue       1
+seahorses  1  (a long word)
+```
+
+## Why Crucio
+
+- **Safe by default.** Pointers cannot outlive what they point to, `null` has to be checked, resources have to be released, and errors cannot be overlooked. The compiler finds all of this. Indexes and arithmetic are checked while the program runs. What cannot be checked stands after the word `unsafe`.
+- **Nothing hidden.** There are no exceptions, no hidden allocations, no implicit copies of resources and no overloading. What a line costs is visible in the line.
+- **Modern where it counts.** Generics with interfaces, enums with data, `switch` that knows all cases, optionals, inline functions, values inside of texts, vectors, and ordinary functions that run while compiling.
+- **C without bindings.** `import c "SDL3/SDL.h" as sdl;` is all it takes. C and C++ files can be part of a project, and Crucio libraries come with a C header.
+- **Everything in one file.** The compiler, linker, formatter, test runner, documentation generator, package manager and language server are one executable that needs nothing else.
+- **Builds for everywhere from anywhere.** Linux, Windows and macOS, on x86-64 and ARM64, as programs that are one file, and also machines without an operating system.
+- **An IDE of its own**, written in Crucio.
+
+## Getting started
+
+1. **Get the compiler.** Open the [latest successful run](https://github.com/AlpineJoyrider/Crucio/actions/workflows/test.yml?query=branch%3Amain+is%3Asuccess), and download the package for your system under *Artifacts*. You have to be signed in to GitHub. It contains the compiler `crucio` and the IDE `crucio-ide`. Unpack it, and add the folder to your `PATH`. You can also [build it yourself](#building-the-compiler).
+2. **Make a project and start it.**
+
+   ```
+   crucio create hello
+   cd hello
+   crucio run
+   ```
+
+3. **Learn the language** with the [guide](docs/guide.md). If you know C or C++, its [last chapter](docs/guide.md#29-coming-from-c-and-c) shows what is called differently.
+
+The commands that you need most:
+
+| Command | |
+| --- | --- |
+| `crucio run` | Builds the project and starts it |
+| `crucio build --mode release-safe` | Builds a fast program with all checks. `release-fast` leaves the checks out |
+| `crucio build --target x86_64-windows` | Builds for another system |
+| `crucio test` | Runs the tests, and the samples in the documentation |
+| `crucio format` | Puts all files into the usual style |
+| `crucio doc` | Makes web pages from the comments |
+| `crucio help` | Shows everything else |
+
+## The IDE
+
+![The IDE, with a pop-up that explains a function of SDL](docs/images/ide.png)
+
+Start `crucio-ide`, or press **Run** in it. Everything works with the mouse, and nothing has to be configured:
+
+- Mistakes show up while you type, often with a fix that takes one click.
+- Suggestions fit the place, and the search forgives typing errors.
+- Pop-ups explain every name, also those from C headers, with links to the types in them, their size and their alignment.
+- It builds, runs and tests projects, goes to declarations and uses, and renames things everywhere.
+- Colors, fonts and sizes can be changed in the settings.
+
+To build it, SDL is needed first. The start of the file `get_sdl.py` says what that takes on Linux:
+
+```
+cd ide
+python get_sdl.py
+crucio run --mode release-safe
+```
+
+It looks for `crucio` next to itself first, and then where the system looks for programs. The variable `CRUCIO` can name another one.
+
+### Other editors
+
+Any editor with support for the Language Server Protocol can use Crucio. It has to run `crucio language-server` for files that end with `.cru`. In Neovim, for example:
+
+```lua
+vim.filetype.add({ extension = { cru = "crucio" } })
+vim.lsp.config.crucio = { cmd = { "crucio", "language-server" }, filetypes = { "crucio" }, root_markers = { "project.cru" } }
+vim.lsp.enable("crucio")
+```
+
+## Documentation
+
+| | |
+| --- | --- |
+| [Guide](docs/guide.md) | Teaches the whole language with samples, one topic at a time |
+| [Language reference](docs/reference.md) | All rules and the standard library, for looking things up |
+| [Using SDL3](docs/sdl3.md) | From an empty folder to a window, with SDL inside of the program |
+| [Grammar](docs/grammar.lark) | The formal grammar |
+
+`crucio doc --library` makes web pages of the standard library.
+
+## Building the compiler
+
+The compiler is written in C++23. You need CMake 3.25, a recent GCC, Clang or Visual Studio, and the LLVM package for your system from [CompilerBackend](https://github.com/AlpineJoyrider/CompilerBackend/releases), unpacked.
 
 ```
 cmake -S . -B build -DCMAKE_PREFIX_PATH=<folder of the package>
@@ -56,27 +139,17 @@ Without the package the result can only check syntax. Linking uses the C library
 
 On Windows, give the first command the folder with forward slashes, build with `cmake --build build --config Release`, and find the compiler at `build/Release/crucio.exe`.
 
-## IDE
+## Layout of the repository
 
-The folder `ide` has an editor for Crucio that is written in Crucio, with SDL for its window. Everything in it can be done with the mouse. Pop-ups explain names, with the sizes of types and links to other types, and the settings change colors and fonts. It shows mistakes while you type, offers fixes for them, and builds, runs and tests projects.
-
-```
-cd ide
-python get_sdl.py    # builds SDL. The file says what that needs on Linux
-crucio run --mode release-safe
-```
-
-It looks for `crucio` next to itself first, and then where the system looks for programs. The variable `CRUCIO` can name another one.
-
-## Other editors
-
-Any editor with support for the Language Server Protocol can use Crucio. It has to run `crucio language-server` for files that end with `.cru`. In Neovim, for example:
-
-```lua
-vim.filetype.add({ extension = { cru = "crucio" } })
-vim.lsp.config.crucio = { cmd = { "crucio", "language-server" }, filetypes = { "crucio" }, root_markers = { "project.cru" } }
-vim.lsp.enable("crucio")
-```
+| Folder | |
+| --- | --- |
+| `source` | The compiler: `syntax`, `semantic`, `c` for C headers, `backend`, `server` for editors, and more |
+| `library` | The standard library, in Crucio |
+| `runtime` | The C libraries that the compiler brings for Linux and Windows |
+| `ide` | The IDE, in Crucio |
+| `examples` | Projects to start from |
+| `docs` | The guide, the reference and the tutorial |
+| `tests`, `tools` | See below |
 
 ## Testing
 
@@ -86,13 +159,14 @@ python tests/run.py build/crucio             # programs, traps and error message
 python tests/projects.py build/crucio        # projects and packages from Git
 python tests/formats.py build/crucio         # crucio format
 python tests/documentation.py build/crucio   # crucio doc
+python tests/guide.py build/crucio           # every sample in the guide and in this file
 python tests/ide.py build/crucio             # the IDE, without a screen
 python tests/languageServer.py build/crucio  # crucio language-server, also with broken code
 python tests/arithmetic.py build/crucio      # integer arithmetic against exact results
 python tests/formatting.py build/crucio      # numbers as text against exact results
-python tests/jsonTexts.py build/crucio      # JSON against that of Python
-python tests/containers.py build/crucio     # lists, maps and sets against those of Python
-python tests/mathematics.py build/crucio    # std.mathematics and std.texts against Python
+python tests/jsonTexts.py build/crucio       # JSON against that of Python
+python tests/containers.py build/crucio      # lists, maps and sets against those of Python
+python tests/mathematics.py build/crucio     # std.mathematics and std.texts against Python
 python tests/interop.py build/crucio         # random structs between C and Crucio
 python tests/scopes.py build/crucio          # that no pointer outlives its variable, in random programs
 python tests/moves.py build/crucio           # that no resource is lost or used twice, in random programs
@@ -105,3 +179,10 @@ Two more need `pip install lark==1.3.1`:
 python tools/check_grammar.py                         # the grammar against the reference
 python tools/compare_parsers.py build/parserTests     # the parser against the grammar
 ```
+
+## Known gaps
+
+- C headers: `long double` on x86-64, atomic types, and function pointers with `...` cannot be used. C++ headers cannot be imported, but C++ files can be part of a project.
+- `float128` works on Linux only, because other systems lack the functions that it needs.
+- `--find-races` works on Linux only.
+- Programs for macOS that use its frameworks have to be built on a Mac.

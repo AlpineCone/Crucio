@@ -1,4 +1,5 @@
 #include "server/Answers.h"
+#include "server/Keywords.h"
 #include "syntax/Declarations.h"
 
 #include <llvm/ADT/StringExtras.h>
@@ -49,37 +50,6 @@ constexpr std::pair<std::string_view, std::string_view> attributes[] = {
     {"section", "@section(\".text\"): where the linker puts it"},
     {"stepLimit", "@stepLimit(1000000): how much work a function may do while compiling"},
     {"trapHandler", "@trapHandler: called when a check fails"},
-};
-
-/// A keyword, or a piece of code with places to fill in.
-struct Snippet {
-    std::string_view name;
-    std::string_view code; ///< Empty for the name alone.
-};
-
-constexpr Snippet inFunctions[] = {
-    {"if", "if (${1:condition})\n{\n    $0\n}"},
-    {"while", "while (${1:condition})\n{\n    $0\n}"},
-    {"for", "for (${1:item} in ${2:items})\n{\n    $0\n}"},
-    {"switch", "switch (${1:value})\n{\n    ${2:.Name} => $0,\n}"},
-    {"return", {}}, {"fail", {}}, {"break", {}}, {"continue", {}}, {"defer", {}}, {"errdefer", {}}, {"val", "val ${1:name} = $0;"},
-    {"var", "var ${1:name} = $0;"}, {"try", {}}, {"catch", {}}, {"unsafe", {}}, {"comptime", {}}, {"true", {}}, {"false", {}}, {"null", {}},
-    {"self", {}}, {"else", {}}, {"in", {}}, {"struct", {}}, {"asm", {}},
-};
-
-constexpr Snippet outside[] = {
-    {"import", "import $0;"},
-    {"pub", {}},
-    {"struct", "struct ${1:Name}\n{\n    $0\n}"},
-    {"resource", "resource struct ${1:Name}\n{\n    $0\n\n    pub void release(self) {}\n}"},
-    {"enum", "enum ${1:Name}\n{\n    $0\n}"},
-    {"interface", "interface ${1:Name}\n{\n    $0\n}"},
-    {"union", {}},
-    {"type", "type ${1:Name} = $0;"},
-    {"test", "test \"${1:name}\"\n{\n    $0\n}"},
-    {"extern", "extern \"C\"\n{\n    $0\n}"},
-    {"unsafe", {}}, {"comptime", {}}, {"val", {}}, {"var", {}},
-    {"main", "void main()\n{\n    $0\n}"},
 };
 
 /// Characters that the name before the cursor consists of.
@@ -163,8 +133,43 @@ json::Value Answers::suggestions(const std::string& path, EditorPosition positio
             }
         }
         for (const std::string& name : names) {
-            items.push_back(json::Object{{"label", name}, {"kind", 9}});
+            items.push_back(json::Object{{"label", name}, {"kind", 9}, {"sortText", (name == "std" ? "0" : "1") + name}});
         }
+        if (written.empty() && !imported.contains('.')) {
+            items.push_back(json::Object{{"label", "c \"header.h\""}, {"kind", 14}, {"sortText", "0"}, {"detail", "a C header"}, {"insertTextFormat", 2},
+                                         {"insertText", "c \"${1:header.h}\" as ${2:name};"}});
+        }
+        return answer();
+    }
+
+    const SourceFile now(path, *text);
+    Diagnostics ignored;
+    const TokenList tokens = lex(now, ignored);
+    if (std::ranges::any_of(tokens.comments, [&](SourceRange range) { return range.begin < begin && begin <= range.end; })) {
+        return answer();
+    }
+    // Values can stand inside of a text, such as "{name}".
+    const bool isInText = std::ranges::any_of(tokens.tokens, [&](const Token& token) { return token.range.begin < begin && begin < token.range.end; });
+    const KeywordsHere here = isInText ? KeywordsHere{} : keywordsAt(*text, tokens, begin);
+    const auto addKeywords = [&] {
+        for (size_t i = 0; i < here.keywords.size(); ++i) {
+            const Keyword& keyword = here.keywords[i];
+            if (keyword.name == "main" && text->contains(" main(")) {
+                continue;
+            }
+            json::Object made{{"label", std::string(keyword.name)}, {"kind", 14}, {"sortText", std::format("{}{:02}", here.prefersKeywords ? 1 : 3, i)}};
+            if (!keyword.about.empty()) {
+                made["detail"] = std::string(keyword.about);
+            }
+            if (!keyword.code.empty()) {
+                made["insertTextFormat"] = 2;
+                made["insertText"] = std::string(keyword.code);
+            }
+            items.push_back(std::move(made));
+        }
+    };
+    if (here.isNewName) {
+        addKeywords();
         return answer();
     }
 
@@ -182,6 +187,7 @@ json::Value Answers::suggestions(const std::string& path, EditorPosition positio
         }
     }
     if (view == nullptr) {
+        addKeywords();
         return answer();
     }
     const Suggestions& found = view->index.suggestions;
@@ -194,9 +200,43 @@ json::Value Answers::suggestions(const std::string& path, EditorPosition positio
             }
         }
     }
+    // The values of an enum that is wanted here.
+    const Type* wanted = found.wanted != nullptr && found.wanted->is(TypeKind::Optional) ? found.wanted->element : found.wanted;
+    const bool wantsVariant = found.place == Suggestions::Place::Value && wanted != nullptr && wanted->is(TypeKind::Enum);
+    for (size_t i = 0; wantsVariant && i < wanted->enumeration->variants.size(); ++i) {
+        const Variant& variant = wanted->enumeration->variants[i];
+        json::Object made{{"label", std::format(".{}", variant.name)}, {"kind", 20}, {"sortText", std::format("0{:04}", i)}};
+        const char* const ending = here.isPattern ? " => $0," : "$0";
+        made["insertTextFormat"] = 2;
+        made["insertText"] = std::format(".{}{}{}", variant.name, variant.payload.empty() ? "" : "(${1:value})", ending);
+        items.push_back(std::move(made));
+    }
+    if (here.isPattern && wantsVariant) {
+        addKeywords();
+        return answer();
+    }
     const bool isAfterDot = begin > 0 && (*text)[begin - 1] == '.';
     const bool isCalled = end < text->size() && (*text)[end] == '(';
     std::set<std::string> seen;
+    // Fields that have their value already.
+    if (found.place == Suggestions::Place::Field) {
+        int depth = 0;
+        for (size_t i = tokens.tokens.size(); i-- > 0;) {
+            const Token& token = tokens.tokens[i];
+            if (token.range.end > begin) {
+                continue;
+            }
+            const bool isClosed = token.kind == TokenKind::RightBrace || token.kind == TokenKind::RightParen || token.kind == TokenKind::RightBracket;
+            const bool isOpened = token.kind == TokenKind::LeftBrace || token.kind == TokenKind::LeftParen || token.kind == TokenKind::LeftBracket;
+            depth += isClosed ? 1 : isOpened ? -1 : 0;
+            if (depth < 0) {
+                break;
+            }
+            if (depth == 0 && token.kind == TokenKind::Name && tokens.tokens[i + 1].kind == TokenKind::Assign) {
+                seen.emplace(text->substr(token.range.begin, token.range.end - token.range.begin));
+            }
+        }
+    }
     for (size_t i = 0; i < suggested.items.size(); ++i) {
         const Definition& item = suggested.items[i];
         if (item.name.empty() || item.name.starts_with(placeholder) || item.name == "crucioOther" || !seen.insert(item.name).second) {
@@ -228,47 +268,28 @@ json::Value Answers::suggestions(const std::string& path, EditorPosition positio
                           (item.type == found.wanted || (item.type->isCallable() && item.type->element == found.wanted));
         const bool isLocal = item.kind == NameKind::Local || item.kind == NameKind::Parameter || item.kind == NameKind::Field;
         const bool isOwn = item.module == module;
-        made["sortText"] = std::format("{}{}", fits ? 0 : isLocal ? 1 : isOwn ? 2 : 3, item.name);
+        const bool isImported = item.kind == NameKind::Module || item.kind == NameKind::TypeParameter; // The rest is always there, and rarely meant.
+        made["sortText"] = std::format("{}{}", fits ? 0 : isLocal ? 1 : isOwn ? 2 : isImported ? 4 : 7, item.name);
         items.push_back(std::move(made));
     }
     if (isAfterDot || found.place == Suggestions::Place::Member || found.place == Suggestions::Place::Field) {
         return answer();
     }
 
-    const auto addSnippet = [&](const Snippet& snippet) {
-        json::Object made{{"label", std::string(snippet.name)}, {"kind", 14}, {"sortText", std::format("4{}", snippet.name)}};
-        if (!snippet.code.empty()) {
-            made["insertTextFormat"] = 2;
-            made["insertText"] = std::string(snippet.code);
-        }
-        items.push_back(std::move(made));
-    };
-    if (found.place == Suggestions::Place::Nowhere) {
-        // Between declarations no name is wanted yet, but inside of a text or a comment nothing is.
-        const SourceFile now(path, *text);
-        Diagnostics ignored;
-        const TokenList tokens = lex(now, ignored);
-        const auto isAround = [&](SourceRange range) { return range.begin < begin && begin < range.end; };
-        const bool isText = std::ranges::any_of(tokens.comments, [&](SourceRange range) { return range.begin < begin && begin <= range.end; }) ||
-                            std::ranges::any_of(tokens.tokens, [&](const Token& token) { return isAround(token.range); });
-        if (isText) {
-            return answer();
-        }
+    if (isInText && found.place == Suggestions::Place::Nowhere) {
+        return answer();
     }
-    const bool startsLine = start.empty();
-    if (line.empty()) {
-        std::ranges::for_each(outside, addSnippet);
-    } else if (found.place == Suggestions::Place::Value) {
-        std::ranges::for_each(inFunctions, addSnippet);
+    addKeywords();
+    if (found.place == Suggestions::Place::Value && !here.isPattern) {
         for (const std::string_view name : builtinNames) {
             suggested.items.push_back({.kind = NameKind::Builtin, .name = std::string(name)});
-            items.push_back(json::Object{{"label", std::string(name)}, {"kind", 3}, {"sortText", std::format("5{}", name)}, {"data", static_cast<int64_t>(suggested.items.size() - 1)}});
+            items.push_back(json::Object{{"label", std::string(name)}, {"kind", 3}, {"sortText", std::format("6{}", name)}, {"data", static_cast<int64_t>(suggested.items.size() - 1)}});
         }
     }
-    if (found.place == Suggestions::Place::Type || startsLine || start.ends_with('<') || start == "pub ") {
+    if (found.place == Suggestions::Place::Type || here.wantsTypes || start.ends_with('<')) {
         for (const std::string_view name : typeNames) {
             suggested.items.push_back({.kind = NameKind::Type, .name = std::string(name), .type = view->analysis.program.types.find(name)});
-            items.push_back(json::Object{{"label", std::string(name)}, {"kind", 22}, {"sortText", std::format("4{}", name)}, {"data", static_cast<int64_t>(suggested.items.size() - 1)}});
+            items.push_back(json::Object{{"label", std::string(name)}, {"kind", 22}, {"sortText", std::format("5{}", name)}, {"data", static_cast<int64_t>(suggested.items.size() - 1)}});
         }
     }
     // Modules that are not imported yet.
@@ -280,7 +301,7 @@ json::Value Answers::suggestions(const std::string& path, EditorPosition positio
                 const json::Object here = positionToJson(workspace.positionOf(file, place));
                 json::Array edits{json::Object{{"range", json::Object{{"start", json::Object(here)}, {"end", json::Object(here)}}},
                                                {"newText", textForImport(*module, name)}}};
-                items.push_back(json::Object{{"label", shortName}, {"kind", 9}, {"detail", "import " + name}, {"sortText", "6" + shortName},
+                items.push_back(json::Object{{"label", shortName}, {"kind", 9}, {"detail", "import " + name}, {"sortText", "8" + shortName},
                                              {"additionalTextEdits", std::move(edits)}});
             }
         }

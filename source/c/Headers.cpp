@@ -47,6 +47,7 @@ class Headers::Reader {
 public:
     Reader(const COptions& options, Program& program) : options(options), program(program), types(program.types) {}
 
+    void addNamesInText(std::string_view text);
     void read(ModuleSet& set);
     std::optional<CSymbol> find(const Module& header, std::string_view name);
     std::optional<Description> describe(const Module& header, std::string_view name);
@@ -881,6 +882,19 @@ struct Headers::Reader::Action : clang::ASTFrontendAction {
     }
 };
 
+/// The values between braces in a text are not tokens of the file. A name too
+/// many does no harm, so this takes all that follow a dot.
+void Headers::Reader::addNamesInText(std::string_view text) {
+    const auto isPartOfName = [](char c) { return std::isalnum(static_cast<unsigned char>(c)) != 0 || c == '_'; };
+    for (size_t dot = text.find('.'); dot != std::string_view::npos; dot = text.find('.', dot + 1)) {
+        const std::string_view rest = text.substr(dot + 1);
+        const auto length = static_cast<size_t>(std::ranges::find_if_not(rest, isPartOfName) - rest.begin());
+        if (length > 0 && std::isdigit(static_cast<unsigned char>(rest[0])) == 0) {
+            wantedNames.emplace(rest.substr(0, length));
+        }
+    }
+}
+
 void Headers::Reader::read(ModuleSet& set) {
     if (set.headers.empty()) {
         return;
@@ -897,6 +911,11 @@ void Headers::Reader::read(ModuleSet& set) {
         for (size_t i = 1; i < tokens.size(); ++i) {
             if (tokens[i - 1].kind == TokenKind::Dot) {
                 wantedNames.emplace(module.file->text(tokens[i].range));
+            }
+        }
+        for (const Token& token : tokens) {
+            if (token.kind == TokenKind::String) {
+                addNamesInText(module.file->text(token.range));
             }
         }
     }
@@ -950,7 +969,7 @@ void Headers::Reader::read(ModuleSet& set) {
             report(header, std::format("the C header '{}' has an error", header->name), problem);
         } else {
             report(header, std::format("there is no C header '{}'", header->name),
-                   "name the folder it is in with '-I<folder>'");
+                   "name the folder it is in with 'includeFolders' in 'project.cru', or with '-I<folder>'");
         }
     }
     if (!isDone && problems.empty()) {

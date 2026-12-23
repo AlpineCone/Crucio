@@ -843,6 +843,49 @@ std::map<std::string, json::Array> Answers::problems(const std::string& path) {
     return result;
 }
 
+/// Finds the braces after a place, and what to write in front of the last one.
+static void addMissing(const Module& module, uint32_t place, const std::vector<std::string>& lines, const std::function<void(uint32_t, const std::string&)>& add) {
+    const std::vector<Token>& tokens = module.tree.source.tokens;
+    const std::string_view text = module.file->text();
+    size_t i = static_cast<size_t>(std::ranges::lower_bound(tokens, place, {}, [](const Token& token) { return token.range.begin; }) - tokens.begin());
+    int round = 0;
+    for (; i < tokens.size() && (tokens[i].kind != TokenKind::LeftBrace || round > 0); ++i) {
+        round += tokens[i].kind == TokenKind::LeftParen ? 1 : tokens[i].kind == TokenKind::RightParen ? -1 : 0;
+    }
+    const size_t first = i;
+    for (int depth = 0; i < tokens.size(); ++i) {
+        depth += tokens[i].kind == TokenKind::LeftBrace ? 1 : tokens[i].kind == TokenKind::RightBrace ? -1 : 0;
+        if (depth == 0) {
+            break;
+        }
+    }
+    if (i >= tokens.size()) {
+        return;
+    }
+    const uint32_t end = tokens[i].range.begin;
+    const uint32_t before = tokens[i - 1].range.end;
+    const bool isEmpty = i == first + 1;
+    const bool needsComma = !isEmpty && tokens[i - 1].kind != TokenKind::Comma && lines.front().ends_with(',');
+    const size_t lineStart = text.rfind('\n', end) + 1;
+    const std::string_view indentation = text.substr(lineStart, end - lineStart);
+    if (indentation.find_first_not_of(" \t") != std::string_view::npos) { // All in one line.
+        std::string written = needsComma ? "," : "";
+        for (const std::string& line : lines) {
+            written += " " + line;
+        }
+        if (written.ends_with(',')) {
+            written.pop_back();
+        }
+        add(before, written + (before == end ? " " : ""));
+        return;
+    }
+    std::string written = needsComma ? "," : "";
+    for (const std::string& line : lines) {
+        written += std::format("\n{}    {}", indentation, line);
+    }
+    add(needsComma ? before : static_cast<uint32_t>(text.find('\n', before)), written); // Behind a comment in the last line.
+}
+
 json::Value Answers::fixes(const std::string& path, EditorPosition from, EditorPosition to) {
     const std::shared_ptr<const View> view = workspace.viewOf(path);
     const Module* module = view != nullptr ? workspace.moduleAt(*view, path) : nullptr;
@@ -892,6 +935,14 @@ json::Value Answers::fixes(const std::string& path, EditorPosition from, EditorP
                     const std::string_view text = module->file->text();
                     add("Remove the import", {whole.begin, whole.end + (whole.end < text.size() && text[whole.end] == '\n' ? 1 : 0)}, "");
                 }
+            }
+        }
+        if (const auto missing = view->index.missing.find({module, each.range.begin}); missing != view->index.missing.end()) {
+            const bool areCases = each.message.starts_with("this 'switch' has no case for ");
+            if (areCases || each.message.starts_with("the field '")) {
+                addMissing(*module, each.range.begin, missing->second, [&](uint32_t where, const std::string& text) {
+                    add(areCases ? "Add the missing cases" : missing->second.size() == 1 ? "Add the missing field" : "Add the missing fields", {where, where}, text);
+                });
             }
         }
         if (const std::string_view better = quotedIn(each.hint, "call it '"); !better.empty()) {

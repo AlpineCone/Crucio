@@ -1,14 +1,36 @@
 # Crucio language reference
 
-The compiler does everything in this document. The [README](../README.md) lists smaller gaps.
+This document describes the language and its standard library exactly, for looking things up. To learn Crucio, start with the [guide](guide.md).
 
-[grammar.lark](grammar.lark) is the formal grammar. It decides what parses, and this document decides what a program that parses means. `tools/check_grammar.py` checks that every sample here parses in exactly one way.
+[grammar.lark](grammar.lark) is the formal grammar. It decides what parses, and this document decides what a program that parses means. `tools/check_grammar.py` checks that every sample here parses in exactly one way. What the compiler cannot do yet is listed in the [README](../README.md#known-gaps).
 
 Three words have a fixed meaning in this document:
 
 - **Error**: the compiler rejects the program.
 - **Trap**: the program stops with a message and a source location. Traps exist in `debug` and `release-safe`. In `release-fast` the same mistake is undefined behavior.
 - **Unsafe**: allowed only inside `unsafe`.
+
+## Contents
+
+1. [Source files](#1-source-files): [Keywords](#keywords), [Literals](#literals)
+2. [Types](#2-types): [Built-in types](#21-built-in-types), [Compound types](#22-compound-types), [Vectors](#23-vectors), [Conversions](#24-conversions)
+3. [Variables](#3-variables)
+4. [Expressions](#4-expressions): [Operators](#41-operators), [Arithmetic](#42-arithmetic), [Equality](#43-equality), [Arrays, slices and pointers](#44-arrays-slices-and-pointers), [Null](#45-null), [Conditional values](#46-conditional-values)
+5. [Statements](#5-statements): [switch](#51-switch)
+6. [Functions](#6-functions): [Inline functions](#61-inline-functions)
+7. [Types you define](#7-types-you-define): [Structs](#71-structs), [Enums](#72-enums), [Unions](#73-unions), [Interfaces](#74-interfaces), [Aliases](#75-aliases)
+8. [Errors and cleanup](#8-errors-and-cleanup): [Errors](#81-errors), [defer and errdefer](#82-defer-and-errdefer), [Resources](#83-resources)
+9. [Memory safety](#9-memory-safety): [What is guaranteed](#91-what-is-guaranteed), [Scoped pointers](#92-scoped-pointers), [unsafe](#93-unsafe), [Build modes](#94-build-modes)
+10. [Generics](#10-generics)
+11. [Compile time](#11-compile-time)
+12. [Text and the standard library](#12-text-and-the-standard-library): [Text formatting](#text-formatting), [Modules for text](#modules-for-text), [Files and folders](#files-and-folders), [Time](#time), [Programs](#programs), [JSON](#json), [Mathematics](#mathematics), [Lists, maps and sets](#lists-maps-and-sets), [Vectors in the library](#vectors-in-the-library), [Memory](#memory)
+13. [Modules](#13-modules)
+14. [C and C++](#14-c-and-c)
+15. [Threads](#15-threads)
+16. [Tests](#16-tests)
+17. [Programs and projects](#17-programs-and-projects): [What a build produces](#171-what-a-build-produces), [Cross-compiling](#172-cross-compiling), [Packages](#173-packages), [Debug information](#174-debug-information), [Documentation](#175-documentation), [Formatting](#176-formatting), [Editors](#177-editors), [Finding data races](#178-finding-data-races)
+18. [Hardware access](#18-hardware-access): [Volatile access](#181-volatile-access), [Inline assembly](#182-inline-assembly), [Without an operating system](#183-without-an-operating-system)
+19. [Attributes](#19-attributes)
 
 ## 1. Source files
 
@@ -305,8 +327,8 @@ void greet(string name, string greeting = "Hello")
 
 never crash(string message)
 {
-    io.printError("{message}");
-    os.exit(1);
+    console.printErrorLine("{message}");
+    processes.exitProgram(1);
 }
 ```
 
@@ -463,7 +485,7 @@ These need no import:
 | `Number` | All numbers. It includes `Ordered` and `Equatable` |
 | `Integer`, `Real` | Numbers without and with a fraction. Both include `Number` |
 | `Iterable<Item>` | Types that declare it, for [loops](#5-statements) |
-| `Formattable` | Everything that can stand in a text, see [Text formatting](#12-text-formatting) |
+| `Formattable` | Everything that can stand in a text, see [Text formatting](#text-formatting) |
 
 ### 7.5 Aliases
 
@@ -518,7 +540,7 @@ The result of `c - '0'` for two characters of the same type is the integer of th
 ```crucio
 !Image loadImage(string path)
 {
-    val file = try fs.open(path);
+    val file = try files.openForReading(path);
     defer file.close();
 
     var image = try Image.create(file.size());
@@ -739,7 +761,9 @@ type IntAndFlag = comptime pairOf<int32, bool>();
 
 There are no text macros.
 
-## 12. Text formatting
+## 12. Text and the standard library
+
+### Text formatting
 
 ```crucio-statements
 console.printLine("{name} is {age} years old");
@@ -911,7 +935,7 @@ All of these also run while compiling. Results of functions such as `sineOf` may
 | --- | --- |
 | `writeTextToFile(fileNumber, text)` | Writes to an open file, such as `standardOutput` or `standardErrorOutput`. Returns whether that worked |
 | `ZeroEndedText`, `WideText` | A text as the functions of C and of Windows want it |
-| `lastSystemError()` | Why the last call to the system failed |
+| `lastSystemError()` | Why the last call to the system failed, as a `SystemError`. In a text it is written in words, such as `it does not exist` |
 
 ### Lists, maps and sets
 
@@ -1027,7 +1051,7 @@ pub import app.shared.colors;
 ```
 
 - `import app.model.user;` loads `app/model/user.cru` and makes `user` available. `as` changes the name. The path starts at the source folder of the project, or at the folder of the file that is built when there is no project. If the first name is that of a [package](#173-packages), the rest is a path in the package.
-- Everything is private to its module unless marked `pub`. This includes fields and methods.
+- Everything is private to its module unless marked `pub`. This includes fields and methods. The methods that an interface of the type asks for are as public as the type, with or without `pub`.
 - `pub import` also passes the module on to importers.
 - Modules may import each other. Unused imports are a warning.
 
@@ -1283,8 +1307,8 @@ pub struct Plant {
 - Errors and warnings appear while writing, in all files of a project, also in those that are not open.
 - Hovering over a name shows its declaration and its documentation, also for names from the standard library and from C headers, and the type of a variable. Types that the compiler worked out are shown next to the names of variables.
 - Editors can go to the declaration of a name, its type and what implements it, find all its uses, and change it everywhere. A change that would lead to a new error is refused.
-- Suggestions fit the place: the members of a value, the variants of an enum, the names in a module or a C header, or the fields of a struct that is being written. Choosing a module adds its import.
-- There are fixes for some errors, such as an import that is missing or a forgotten `try`.
+- Suggestions fit the place: the members of a value, the variants of an enum, the names in a module or a C header, the fields of a struct that is being written, or the keywords that can come next, such as `struct` after `pub`. Choosing a module adds its import.
+- There are fixes for some errors, such as an import that is missing, a forgotten `try`, the cases that a `switch` lacks, or the fields that a struct still needs.
 - It also gives colors, outlines, folding, signatures of functions, and the style of `crucio format`.
 
 Code that the compiler leaves out, such as the other branch of a `comptime if`, is not looked at. So names in it are not found or changed.
@@ -1363,9 +1387,17 @@ extern "C"
 - `std.atomics` and `std.vectors` can be imported. The compiler adds what its own code needs, such as copying memory and dividing 128-bit numbers.
 - C files and headers can be used too. Only the headers of the compiler exist, such as `stdint.h`.
 
-## 19. Open points
+## 19. Attributes
 
-These need an answer before the parts that depend on them are built:
+Attributes stand before what they belong to.
 
-1. Whether data shared between threads should need a marker interface, which would let the compiler catch some data races.
-2. Which limits `release-fast` should keep. Removing overflow traps alone may be enough for most code, and that needs measuring.
+| Attribute | Belongs to | Meaning |
+| --- | --- | --- |
+| `@escapes` | Parameters, fields, functions | Only pointers that live long enough are allowed there, see [Scoped pointers](#92-scoped-pointers) |
+| `@align(n)` | Structs | The address is a multiple of `n`, a power of two |
+| `@packed` | Structs | There is no space between the fields |
+| `@name("x")` | What is `extern "C"` | Its name for the linker |
+| `@section("x")` | Functions, globals | Where it goes in the finished program |
+| `@naked` | Functions | There is no code around the body |
+| `@trapHandler` | One function | It is called when a check fails |
+| `@stepLimit(n)` | Functions | How much the function may calculate while compiling, see [Compile time](#11-compile-time) |

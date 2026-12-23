@@ -486,6 +486,69 @@ def test_c(folder):
     expect("the server ends", editor.close() == 0)
 
 
+KEYWORDS = [  # A program with a '|', names that must be suggested there, and names that must not be.
+    ("struct Old {}\n\npub |\n\nvoid main() {}\n", "struct enum interface union resource function int32 Old", "pub test main if return"),
+    ("pub s|", "struct string", "pub return"),
+    ("st|\n\nvoid main() {}\n", "struct pub import test", "if main return"),
+    ("pub resource |\n\nvoid main() {}\n", "struct enum", "int32 union"),
+    ("struct A {\n    |\n}\n", "pub int32 method Self", "import return release struct"),
+    ("resource struct A {\n    pub |\n}\n", "int32 method release", "pub"),
+    ("enum A {\n    One,\n    |\n}\n", "pub", "int32 struct A"),
+    ("interface A {\n    |\n}\n", "int32 signature", "pub if"),
+    ("struct A {\n    int32 b(|) { return 1; }\n}\n", "self *self *var\u00a0self int32", "if pub"),
+    ("struct A {\n    int32 b(*|) { return 1; }\n}\n", "self var int32", "if pub"),
+    ("void main(|) {}\n", "int32", "self if"),
+    ("void main() {\n    |\n}\n", "if for while switch return val var int32 defer", "else break true pub in catch"),
+    ("void main() {\n    while (true) {\n        if (true) {}\n        |\n    }\n}\n", "else break continue if", "true"),
+    ("void main() {\n    if (true) {} else |\n}\n", "if", "while"),
+    ("void main() {\n    val a = |;\n}\n", "if switch true false null try cast", "while return val"),
+    ("void main() {\n    int32 re|\n}\n", "", "return"),
+    ("void main() {\n    val re|\n}\n", "", "return"),
+    ("int32 re|\n\nvoid main() {}\n", "", "resource"),
+    ("!int32 a() { return 1; }\nvoid main() {\n    val b = a() c|\n}\n", "catch", "true"),
+    ("void main() {\n    val b = if (true) 1 e|\n}\n", "else", "true"),
+    ("void main() {\n    for (a |) {}\n}\n", "in", "true"),
+    ("enum K { Small(int32 a), Large }\nvoid main() {\n    val k = K.Large;\n    switch (k)\n    {\n        |\n    }\n}\n", ".Small .Large else", "main if"),
+    ("enum K { Small, Large }\nvoid main() {\n    K k = |;\n}\n", ".Small .Large K if", "else"),
+    ("struct A { int32 b; int32 c; }\nvoid main() {\n    val a = A { b = 1, | };\n}\n", "c", "b if"),
+    ("void broken( {\n\npub s|\n\nvoid main() {}\n", "struct enum", "self"),
+    ("import |\n\nvoid main() {}\n", 'std c\u00a0"header.h"', "if"),
+    ("void main() {\n    // va|\n}\n", "", "val"),
+]
+
+
+def test_keywords(folder):
+    editor = Editor()
+    for i, (text, wanted, unwanted) in enumerate(KEYWORDS):
+        path = folder / f"keywords{i}.cru"
+        places = editor.open(path, text.replace("|", "<1>"))
+        labels = {each["label"] for each in editor.at("completion", path, places["1"])["items"]}
+        names = lambda words: {word.replace("\u00a0", " ") for word in words.split(" ") if word}
+        expect(f"keywords in {text!r}", names(wanted) <= labels and not names(unwanted) & labels, [sorted(names(wanted) - labels), sorted(names(unwanted) & labels)])
+
+    def after_fix(name, text, title):
+        path = folder / f"{name}.cru"
+        places = editor.open(path, text)
+        place = places["1"]
+        fixes = editor.ask("textDocument/codeAction", {"textDocument": {"uri": address(path)}, "range": {"start": place, "end": place}, "context": {"diagnostics": []}})
+        edits = [fix["edit"]["changes"][address(path)][0] for fix in fixes or [] if fix["title"] == title]
+        if not edits:
+            return str(fixes)
+        lines = text.replace("<1>", "").split("\n")
+        start = edits[0]["range"]["start"]
+        offset = sum(len(line) + 1 for line in lines[:start["line"]]) + start["character"]
+        whole = "\n".join(lines)
+        return whole[:offset] + edits[0]["newText"] + whole[offset:]
+
+    cases = "enum K { Small(int32 a), Large, Other }\nvoid main() {\n    val k = K.Large;\n    sw<1>itch (k)\n    {\n        .Other => {} // This one.\n    }\n}\n"
+    found = after_fix("cases", cases, "Add the missing cases")
+    expect("missing cases", "{} // This one.\n        .Small(value) => {}\n        .Large => {}\n    }\n" in found, found)
+    fields = "struct A { int32 b; string c; bool d = true; ?int32 e; }\nvoid main() {\n    _ = <1>A { b = 1 };\n}\n"
+    found = after_fix("fields", fields, "Add the missing fields")
+    expect("missing fields", 'A { b = 1, c = "", e = null };' in found, found)
+    expect("the server ends", editor.close() == 0)
+
+
 def test_project(folder):
     project = folder / "a project"
     (project / "source" / "shapes").mkdir(parents=True)
@@ -581,7 +644,7 @@ def main():
     seed = int(sys.argv[3]) if len(sys.argv) > 3 else random.randrange(2**31)
     with tempfile.TemporaryDirectory() as name:
         folder = pathlib.Path(name).resolve()
-        for test in (test_names, test_suggestions, test_problems, test_c, test_project, lambda each: test_broken(each, rounds, seed)):
+        for test in (test_names, test_suggestions, test_problems, test_c, test_keywords, test_project, lambda each: test_broken(each, rounds, seed)):
             try:
                 test(folder)
             except (Failure, queue.Empty) as problem:

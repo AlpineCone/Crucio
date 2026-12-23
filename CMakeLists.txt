@@ -99,6 +99,7 @@ if(LLVMClangStatic_FOUND)
     source/server/Answers.cpp
     source/server/Explanations.cpp
     source/server/LanguageServer.cpp
+    source/server/Keywords.cpp
     source/server/Suggestions.cpp
     source/server/Workspace.cpp)
   foreach(library IN ITEMS crucioClang crucioBackend)
