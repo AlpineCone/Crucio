@@ -730,7 +730,7 @@ comptime for (field in typeInfo<T>().fields)
 - `comptime if` drops the branch that is not taken. It must parse, and its names are not checked. If the branch that is taken leaves the block, the rest of the block is dropped as well.
 - `comptime for` repeats its body for each element of a range, array or slice. The element is a constant, so the body can use other types each time. `break` and `continue` do not work in it.
 - The sizes, layouts and arithmetic are those of the target, so building for another system gives the same result.
-- There is no access to the network, clock, environment or files, except `embed("path")` for files inside the project. A step limit stops endless loops, and `@stepLimit(n)` raises it.
+- There is no access to the network, clock, environment or files, except `embed("path")` for files inside the project. The path starts at the folder of the first file, and in a package at its source folder. A step limit stops endless loops, and `@stepLimit(n)` raises it.
 
 | Function | Gives |
 | --- | --- |

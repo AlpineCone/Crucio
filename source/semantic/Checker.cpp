@@ -7070,10 +7070,13 @@ private:
         if (wanted.empty() || wanted.starts_with("/") || wanted.contains('\\') || wanted.contains(':') ||
             llvm::is_contained(llvm::split(wanted, '/'), "..")) {
             errorWithHint(rangeOf(node.arguments[0]), "this is not the path of a file of the program",
-                          "write it from the folder of the first file, with '/' between the names");
+                          "write it from the folder of the first file or of the package, with '/' between the names");
             return errorExpr(range);
         }
-        llvm::SmallString<256> path = llvm::sys::path::parent_path(set.modules[0].file->path());
+        // The files of a package are next to its code, whatever program uses it.
+        const bool isInPackage = module->package != nullptr && !module->package->name.empty();
+        llvm::SmallString<256> path(isInPackage ? module->package->folder.generic_string()
+                                                : llvm::sys::path::parent_path(set.modules[0].file->path()).str());
         llvm::sys::path::append(path, wanted);
         const auto file = llvm::MemoryBuffer::getFile(path, false, false);
         if (!file) {

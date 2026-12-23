@@ -212,7 +212,8 @@ def packages(root):
     write(root / "near", {
         "project.cru": 'Project project = Project { name = "base", sourceFolder = "code/" };\n',
         "code/base.cru": "import helper;\npub int32 number() { return helper.two(); }\n",
-        "code/helper.cru": "pub int32 two() { return 2; }\n",
+        "code/helper.cru": 'pub int32 two() { return cast<int32>(embed("data/two.txt").length); }\n',
+        "code/data/two.txt": "ab",
     })
     project = lambda *all: {"project.cru": manifest.format("app", "1.0.0", f'dependencies = [{", ".join(all)}]')}
     write(app, {
