@@ -77,6 +77,11 @@ pub resource struct Settings
         self.textFont.release();
     }
 
+    pub string file(*self)
+    {
+        return self.path.text();
+    }
+
     /// A file that is missing or damaged is like one with nothing in it.
     pub void load(*var self)
     {

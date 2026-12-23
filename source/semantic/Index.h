@@ -27,6 +27,7 @@ struct Definition {
     const Module* target = nullptr; ///< What an import leads to.
     const Function* function = nullptr;
     bool isMutable = false;
+    List<GenericParameter> generics{}; ///< Of a type with parameters.
 };
 
 /// A place where a name is written.

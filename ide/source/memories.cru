@@ -1,0 +1,172 @@
+// What is remembered about each project: the files that were open, and the
+// breakpoints. Every project has a small file for this next to the settings.
+
+import std.collections;
+import std.files;
+import std.json;
+import std.texts;
+import breakpoints;
+import documents;
+import editor;
+
+/// The file about a project. Empty if nothing is remembered.
+@escapes texts.TextBuilder pathFor(string settingsPath, string folder)
+{
+    var path = texts.TextBuilder.create();
+    if (settingsPath.length > 0 && folder.length > 0)
+    {
+        path.writeText(files.folderOf(settingsPath));
+        path.append("/project-{numberOf(folder)}.json");
+    }
+    return path;
+}
+
+/// Always the same number for the same text.
+uint64 numberOf(string text)
+{
+    var uint64 number = 14695981039346656037;
+    for (letter in text)
+    {
+        number = (number ^ cast<uint64>(cast<uint8>(letter))) *% 1099511628211;
+    }
+    return number;
+}
+
+pub void save(string settingsPath, string folder, []editor.OpenFile openFiles, usize current, []breakpoints.Breakpoint stops)
+{
+    val path = pathFor(settingsPath, folder);
+    defer path.release();
+    if (path.length() == 0)
+    {
+        return;
+    }
+    var text = texts.TextBuilder.create();
+    defer text.release();
+    var writer = json.JsonWriter.into(&var text);
+    writer.startObject();
+    writer.writeName("folder");
+    writer.writeText(folder);
+    writer.writeName("files");
+    writer.startList();
+    for (i, *file in openFiles)
+    {
+        writer.startObject();
+        writer.writeName("path");
+        writer.writeText(file.document.path());
+        val place = file.document.placeOf(file.document.cursor);
+        writer.writeName("line");
+        writer.writeInteger(cast<int64>(place.line));
+        writer.writeName("column");
+        writer.writeInteger(cast<int64>(place.column));
+        writer.writeName("isShown");
+        writer.writeBoolean(i == current);
+        writer.endObject();
+    }
+    writer.endList();
+    writer.writeName("breakpoints");
+    writer.startList();
+    for (*stop in stops)
+    {
+        writer.startObject();
+        writer.writeName("path");
+        writer.writeText(stop.path());
+        writer.writeName("line");
+        writer.writeInteger(cast<int64>(stop.line));
+        writer.writeName("condition");
+        writer.writeText(stop.condition.text());
+        writer.writeName("message");
+        writer.writeText(stop.message.text());
+        writer.writeName("isEnabled");
+        writer.writeBoolean(stop.isEnabled);
+        writer.endObject();
+    }
+    writer.endList();
+    writer.endObject();
+    files.writeTextFile(path.text(), text.text()) catch (_) {}; // It works without, too.
+}
+
+/// A file that was open, and where its cursor was.
+pub struct Shown
+{
+    pub string path;
+    pub documents.Place place;
+    pub bool isCurrent;
+}
+
+/// Brings the breakpoints of a project back, and calls 'open' for each of its files.
+pub void load(string settingsPath, string folder, *var breakpoints.Breakpoints stops, capturing void(Shown) open)
+{
+    val path = pathFor(settingsPath, folder);
+    defer path.release();
+    if (path.length() == 0)
+    {
+        return;
+    }
+    val text = files.readTextFile(path.text()) catch (_) return;
+    defer text.release();
+    val document = json.readJson(text.text()) catch (_) return;
+    defer document.release();
+    val root = document.root();
+    if ((root.member("folder").text() ?? "") != folder)
+    {
+        return;
+    }
+    for (stop in root.member("breakpoints").items())
+    {
+        val file = stop.member("path").text() ?? continue;
+        if (!files.isFile(file))
+        {
+            continue;
+        }
+        val made = stops.add(file, numberIn(stop.member("line")));
+        made.condition.writeText(stop.member("condition").text() ?? "");
+        made.message.writeText(stop.member("message").text() ?? "");
+        made.isEnabled = stop.member("isEnabled").boolean() ?? true;
+    }
+    for (file in root.member("files").items())
+    {
+        val name = file.member("path").text() ?? continue;
+        if (files.isFile(name))
+        {
+            open(Shown { path = name, place = documents.Place { line = numberIn(file.member("line")), column = numberIn(file.member("column")) }, isCurrent = file.member("isShown").boolean() ?? false });
+        }
+    }
+}
+
+/// A line or column. What makes no sense comes from a damaged file.
+usize numberIn(json.JsonValue value)
+{
+    val number = value.integer() ?? return 0;
+    return if (number >= 0 && number < 1 << 30) cast<usize>(number) else 0;
+}
+
+test "what is remembered about a project"
+{
+    try files.createFolders("build/sessionTest");
+    defer files.deleteFolderWithContents("build/sessionTest") catch (_) {};
+    val settings = "build/sessionTest/settings.json";
+    try files.writeTextFile(settings, "");
+    var stops = breakpoints.Breakpoints.create();
+    defer stops.release();
+    stops.add(settings, 7).condition.writeText("a > \"b\"");
+    stops.add("/not/there", 3).isEnabled = false;
+    var open = collections.List<editor.OpenFile>.create();
+    defer open.releaseEach(void(editor.OpenFile each) { each.release(); });
+    open.append(editor.OpenFile.create(documents.Document.create(settings, "one\ntwo\nthree")));
+    open.mutableItems()[0].document.moveTo(5, false);
+    save(settings, "/a/project", open.items(), 0, stops.all.items());
+
+    var again = breakpoints.Breakpoints.create();
+    defer again.release();
+    var count = 0;
+    load(settings, "/a/project", &var again, void(Shown file)
+    {
+        expect(file.place.line == 1 && file.place.column == 1 && file.isCurrent);
+        count += 1;
+    });
+    // The file that is gone is left out.
+    expect(count == 1 && again.all.count() == 1);
+    expect(again.all.items()[0].line == 7 && again.all.items()[0].condition.text() == "a > \"b\"");
+    load(settings, "/another", &var again, void(Shown _) { count += 1; });
+    expect(count == 1);
+}

@@ -458,6 +458,26 @@ pub resource struct Document
             }
             indentation.writeText(if (letter == ' ') " " else "\t");
         }
+        // A comment goes on, unless its last line is empty.
+        val written = texts.trimSpacesAtStart(before);
+        val mark = if (texts.startsWith(written, "///")) "/// " else if (texts.startsWith(written, "//") && range.end < self.lineRange(self.lineOf(range.end)).end) "// " else "";
+        if (mark.length > 0)
+        {
+            if (written.length <= 4 && texts.trimSpaces(written).length == 3 && range.isEmpty() && range.end == self.lineRange(self.lineOf(range.end)).end)
+            {
+                self.replace(Range { start = range.start - written.length, end = range.start }, "", false);
+                return;
+            }
+            indentation.writeText(mark);
+            // The space between two words is not needed any more.
+            var rest = range;
+            while (rest.end < self.letters.count() && self.text()[rest.end] == ' ')
+            {
+                rest.end += 1;
+            }
+            self.replace(rest, indentation.text(), false);
+            return;
+        }
         val outer = indentation.length();
         // What gets a block of several lines has its opening brace on a line of its own.
         val isPair = before.length > 0 && before[before.length - 1] == '{' && range.isEmpty() && range.end < self.letters.count() && self.text()[range.end] == '}';
@@ -658,6 +678,63 @@ pub resource struct Document
     }
 
     /// Turns the selected lines into comments, or back if all of them are.
+    /// The whole lines of the selection, without the end of the last one.
+    Range selectedLines(*self)
+    {
+        val range = self.selection();
+        val first = self.lineOf(range.start);
+        var last = self.lineOf(range.end);
+        // A selection up to the start of a line does not mean that line.
+        if (last > first && range.end == self.lineRange(last).start)
+        {
+            last -= 1;
+        }
+        return Range { start = self.lineRange(first).start, end = self.lineRange(last).end };
+    }
+
+    /// Writes the lines of the selection once more below them, and goes there.
+    pub void duplicateLines(*var self)
+    {
+        if (self.isReadOnly)
+        {
+            return;
+        }
+        val lines = self.selectedLines();
+        val anchor = self.anchor;
+        val cursor = self.cursor;
+        var copy = texts.TextBuilder.create();
+        defer copy.release();
+        copy.writeText("\n");
+        copy.writeText(self.text()[lines.start..lines.end]);
+        self.replace(Range { start = lines.end, end = lines.end }, copy.text(), false);
+        self.moveTo(anchor + copy.length(), false);
+        self.moveTo(cursor + copy.length(), true);
+    }
+
+    /// Lets the lines of the selection change places with the one above or below.
+    pub void moveLines(*var self, bool isDown)
+    {
+        val lines = self.selectedLines();
+        val first = self.lineOf(lines.start);
+        val last = self.lineOf(lines.end);
+        if (self.isReadOnly || !isDown && first == 0 || isDown && last + 1 >= self.lineCount())
+        {
+            return;
+        }
+        val other = self.lineRange(if (isDown) last + 1 else first - 1);
+        val anchor = self.anchor;
+        val cursor = self.cursor;
+        val length = other.end - other.start + 1;
+        var text = texts.TextBuilder.create();
+        defer text.release();
+        text.writeText(self.text()[(if (isDown) other.start else lines.start)..(if (isDown) other.end else lines.end)]);
+        text.writeText("\n");
+        text.writeText(self.text()[(if (isDown) lines.start else other.start)..(if (isDown) lines.end else other.end)]);
+        self.replace(Range { start = mathematics.minimumOf(lines.start, other.start), end = mathematics.maximumOf(lines.end, other.end) }, text.text(), false);
+        self.moveTo(mathematics.minimumOf(if (isDown) anchor + length else anchor - length, self.letters.count()), false);
+        self.moveTo(mathematics.minimumOf(if (isDown) cursor + length else cursor - length, self.letters.count()), true);
+    }
+
     pub void toggleComments(*var self)
     {
         if (self.isReadOnly)
@@ -845,6 +922,10 @@ test "typing, undoing and lines"
     for (i in cursor..line.length)
     {
         val letter = line[i];
+        if (letter == ']' && isRepeatedValue(line, i))
+        {
+            break; // The ';' of '[0; 8]' belongs in front of the count.
+        }
         if (letter == ')' || letter == ']' || letter == '}' && closesValue(line, i))
         {
             end = i + 1;
@@ -863,6 +944,64 @@ test "typing, undoing and lines"
         }
     }
     return end;
+}
+
+/// Whether a bracket ends an array with a single value, which a ';' and a count may
+/// follow, as in '[0; 8]'.
+bool isRepeatedValue(string line, usize bracket)
+{
+    var depth = 0;
+    var quote = '\0';
+    var hasValue = false;
+    // What is in front of every open bracket is forgotten once a new one starts.
+    var starts = [cast<usize>(0); 32];
+    var isSingle = [false; 32];
+    var usize i = 0;
+    while (i < bracket)
+    {
+        val letter = line[i];
+        if (quote != '\0')
+        {
+            i += if (letter == '\\') 1 else 0;
+            quote = if (letter == quote) '\0' else quote;
+        }
+        else if (letter == '"' || letter == '\'')
+        {
+            quote = letter;
+            hasValue = true;
+        }
+        else if (letter == '(' || letter == '[' || letter == '{')
+        {
+            if (depth == 32)
+            {
+                return false;
+            }
+            // Behind a name or another value, this is an index.
+            val isIndex = i > 0 && (isWordLetter(line[i - 1]) || line[i - 1] == ')' || line[i - 1] == ']');
+            starts[depth] = i;
+            isSingle[depth] = letter == '[' && !isIndex;
+            depth += 1;
+            hasValue = false;
+        }
+        else if (letter == ')' || letter == ']' || letter == '}')
+        {
+            depth = mathematics.maximumOf(depth - 1, 0);
+            hasValue = true;
+        }
+        else if (letter == ',' || letter == ';')
+        {
+            if (depth > 0)
+            {
+                isSingle[depth - 1] = false;
+            }
+        }
+        else if (letter != ' ')
+        {
+            hasValue = true;
+        }
+        i += 1;
+    }
+    return depth > 0 && isSingle[depth - 1] && hasValue;
 }
 
 /// Whether a brace ends a value, as in 'Point { x = 1 }', and not a block.
@@ -897,6 +1036,8 @@ test "the end of a statement"
     // The '|' is the cursor, before and after ';' is typed.
     val changes = [["print(add(1, 2|))", "print(add(1, 2));|"], ["a[b(|)]", "a[b()];|"], ["f(1|);", "f(1);|"], ["f(\"a|\")", "f(\"a;|\")"],
         ["defer { close(a|) }", "defer { close(a);| }"], ["var p = Point { x = 1| }", "var p = Point { x = 1 };|"], ["f(a|, b)", "f(a;|, b)"],
+        ["val a = [3|]", "val a = [3;|]"], ["val a = [3; 8|]", "val a = [3; 8];|"], ["val a = [1, 2|]", "val a = [1, 2];|"], ["a[i|]", "a[i];|"], ["f([0|])", "f([0;|])"],
+        ["val a = [f(1|)]", "val a = [f(1);|]"], ["val a = [b[1|]]", "val a = [b[1];|]"], ["val a = [[0; 2|]]", "val a = [[0; 2];|]"], ["val a = [\",\"|]", "val a = [\",\";|]"], ["f([0; 4|])", "f([0; 4]);|"], ["val a = [|]", "val a = [];|"],
         ["x = 1|", "x = 1;|"], ["// f(a|)", "// f(a;|)"], ["f(a|) // b", "f(a);| // b"], ["f(\"(\", ')'|)", "f(\"(\", ')');|"], ["struct A { int32 a| }", "struct A { int32 a;| }"]];
     for (each in changes)
     {
@@ -910,6 +1051,43 @@ test "the end of a statement"
         document.insert("|");
         expect(document.text() == each[1]);
     }
+}
+
+test "moving and copying lines"
+{
+    var document = Document.create("", "one\ntwo\nthree");
+    defer document.release();
+    document.moveTo(5, false);
+    document.moveLines(false);
+    expect(document.text() == "two\none\nthree" && document.cursor == 1);
+    document.moveLines(false);
+    document.moveLines(true);
+    document.moveLines(true);
+    document.moveLines(true);
+    expect(document.text() == "one\nthree\ntwo" && document.cursor == 11);
+    document.duplicateLines();
+    expect(document.text() == "one\nthree\ntwo\ntwo" && document.cursor == 15);
+    document.select(Range { start = 0, end = 4 });
+    document.duplicateLines();
+    expect(document.text() == "one\none\nthree\ntwo\ntwo" && document.selection().start == 4 && document.selection().end == 8);
+    document.undo();
+    expect(document.text() == "one\nthree\ntwo\ntwo");
+}
+
+test "comments that go on"
+{
+    var document = Document.create("", "    /// One");
+    defer document.release();
+    document.moveTo(11, false);
+    document.insertLine();
+    expect(document.text() == "    /// One\n    /// ");
+    document.insertLine();
+    expect(document.text() == "    /// One\n    ");
+    document.insertLine();
+    document.insert("// two three");
+    document.moveTo(document.cursor - 6, false);
+    document.insertLine();
+    expect(texts.endsWith(document.text(), "\n    // two\n    // three"));
 }
 
 test "comments and indentation"

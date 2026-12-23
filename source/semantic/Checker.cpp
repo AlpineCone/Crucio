@@ -464,6 +464,8 @@ private:
             made.kind = NameKind::Module;
             const auto target = where->imports.find(symbol.import);
             made.target = target != where->imports.end() ? target->second : nullptr;
+        } else if (symbol.generic != nullptr) {
+            made.generics = symbol.generic->parameters;
         }
         return made;
     }

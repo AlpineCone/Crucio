@@ -817,6 +817,7 @@ private:
         Node* low = nullptr;
         if (!at(TokenKind::Range)) {
             const uint32_t begin = position;
+            const bool hasParens = at(TokenKind::LeftParen); // An `if` without them takes all that follows.
             low = parseSpecialExpr();
             if (low == nullptr) {
                 low = parseBinary(orLevel);
@@ -824,7 +825,7 @@ private:
                     low = parseExprAfter(low, begin);
                 }
             }
-            if (!at(TokenKind::Range) || low->kind == NodeKind::IfExpr) {
+            if (!at(TokenKind::Range) || (low->kind == NodeKind::IfExpr && !hasParens)) {
                 auto* node = make<IndexExpr>();
                 node->base = base;
                 node->index = low;

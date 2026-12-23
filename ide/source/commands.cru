@@ -27,6 +27,9 @@ pub enum Command
     FindEverywhere,
     Replace,
     ToggleComment,
+    DuplicateLines,
+    MoveLinesUp,
+    MoveLinesDown,
     FormatFile,
     GoToDefinition,
     FindUses,
@@ -83,6 +86,9 @@ pub enum Command
             .FindEverywhere => "Find in all files…",
             .Replace => "Replace…",
             .ToggleComment => "Turn into comment",
+            .DuplicateLines => "Copy line below",
+            .MoveLinesUp => "Move line up",
+            .MoveLinesDown => "Move line down",
             .FormatFile => "Clean up style",
             .GoToDefinition => "Go to declaration",
             .FindUses => "Find all uses",
@@ -175,6 +181,9 @@ pub enum Command
             .GoTo => Shortcut { code = sdl.SDLK_P, name = "Ctrl+P" },
             .Replace => Shortcut { code = sdl.SDLK_H, name = "Ctrl+H" },
             .ToggleComment => Shortcut { code = sdl.SDLK_SLASH, name = "Ctrl+/" },
+            .DuplicateLines => Shortcut { code = sdl.SDLK_D, name = "Ctrl+D" },
+            .MoveLinesUp => Shortcut { code = sdl.SDLK_UP, hasControl = false, hasAlt = true, name = "Alt+Up" },
+            .MoveLinesDown => Shortcut { code = sdl.SDLK_DOWN, hasControl = false, hasAlt = true, name = "Alt+Down" },
             .FormatFile => Shortcut { code = sdl.SDLK_I, hasShift = true, name = "Ctrl+Shift+I" },
             .GoToDefinition => Shortcut { code = sdl.SDLK_F12, hasControl = false, name = "F12" },
             .FindUses => Shortcut { code = sdl.SDLK_F12, hasControl = false, hasShift = true, name = "Shift+F12" },
@@ -201,6 +210,7 @@ pub struct Shortcut
     pub uint32 code;
     pub bool hasControl = true;
     pub bool hasShift = false;
+    pub bool hasAlt = false;
     string name;
 
     /// What the menu shows. macOS has another key in place of Ctrl.
@@ -250,7 +260,7 @@ pub []?Command commandsOf(MenuKind menu)
 
 []?Command fileMenu = [.NewProject, .OpenFolder, null, .NewFile, .NewFolder, null, .Save, .SaveAll, .CloseFile, null, .CloseProject, .Quit];
 []?Command editMenu = [.Undo, .Redo, null, .Cut, .Copy, .Paste, .SelectAll, null, .Find, .Replace, .FindEverywhere, null, .GoTo];
-[]?Command codeMenu = [.GoToDefinition, .FindUses, .RenameSymbol, null, .ShowFixes, .Suggest, .ToggleComment, .FormatFile];
+[]?Command codeMenu = [.GoToDefinition, .FindUses, .RenameSymbol, null, .ShowFixes, .Suggest, .ToggleComment, .FormatFile, null, .DuplicateLines, .MoveLinesUp, .MoveLinesDown];
 []?Command viewMenu = [.ToggleFiles, .ToggleBottom, null, .FoldFunctions, .UnfoldAll, null, .ToggleColors, .LargerText, .SmallerText, null, .Settings];
 []?Command runMenu = [.Run, .Debug, .Stop, null, .Continue, .Pause, .StepOver, .StepInto, .StepOut, null, .ToggleBreakpoint, .RemoveBreakpoints, null, .Test, .Build];
 []?Command inMarginMenu = [.BreakpointCondition, .BreakpointMessage, null, .RemoveBreakpoints, null, .FoldFunctions, .UnfoldAll];
@@ -267,5 +277,5 @@ pub string titleOf(MenuKind menu)
 pub []Command allCommands = [
     .NewFile, .OpenFolder, .Save, .SaveAll, .CloseFile, .Undo, .Redo, .Cut, .Copy, .Paste, .SelectAll, .GoTo, .Find, .FindEverywhere, .Replace, .ToggleComment,
     .FormatFile, .GoToDefinition, .FindUses, .RenameSymbol, .ShowFixes, .Suggest, .Settings, .LargerText, .SmallerText, .Run, .Debug, .Stop,
-    .ToggleBreakpoint, .StepOver, .StepInto, .StepOut,
+    .ToggleBreakpoint, .StepOver, .StepInto, .StepOut, .DuplicateLines, .MoveLinesUp, .MoveLinesDown,
 ];

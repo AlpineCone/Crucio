@@ -36,9 +36,24 @@ constexpr std::string_view typeNames[] = {
     "never", "string", "uint8", "uint16", "uint32", "uint64", "uint128", "usize", "vector", "void",
 };
 
-constexpr std::string_view builtinNames[] = {
-    "cast", "truncate", "bitCast", "sizeOf", "alignOf", "typeInfo", "typeName", "embed", "compileError", "uninitialized", "offset", "sliceFrom",
-    "volatileRead", "volatileWrite", "expect",
+/// What the compiler brings along, and what follows the name. `Type` becomes the
+/// type that is wanted where it is written, if that is known.
+constexpr std::pair<std::string_view, std::string_view> builtins[] = {
+    {"cast", "<${1:Type}>(${2:value})$0"},
+    {"truncate", "<${1:Type}>(${2:value})$0"},
+    {"bitCast", "<${1:Type}>(${2:value})$0"},
+    {"sizeOf", "<${1:Type}>()$0"},
+    {"alignOf", "<${1:Type}>()$0"},
+    {"typeInfo", "<${1:Type}>()$0"},
+    {"typeName", "<${1:Type}>()$0"},
+    {"embed", "(\"${1:path}\")$0"},
+    {"compileError", "(\"${1:message}\")$0"},
+    {"uninitialized", "<${1:Type}>()$0"},
+    {"offset", "(${1:pointer}, ${2:count})$0"},
+    {"sliceFrom", "(${1:pointer}, ${2:length})$0"},
+    {"volatileRead", "(${1:pointer})$0"},
+    {"volatileWrite", "(${1:pointer}, ${2:value})$0"},
+    {"expect", "(${1:condition})$0"},
 };
 
 constexpr std::pair<std::string_view, std::string_view> attributes[] = {
@@ -54,6 +69,46 @@ constexpr std::pair<std::string_view, std::string_view> attributes[] = {
 
 /// Characters that the name before the cursor consists of.
 bool isPartOfName(char c) { return llvm::isAlnum(c) || c == '_'; }
+
+/// Places for these type arguments, such as `<${1:Key}, ${2:Value}>`.
+std::string placesFor(const std::vector<std::string_view>& names) {
+    std::string places;
+    for (size_t i = 0; i < names.size(); ++i) {
+        places += std::format("{}${{{}:{}}}", i == 0 ? "" : ", ", i + 1, names[i]);
+    }
+    return places.empty() ? places : "<" + places + ">";
+}
+
+/// The type arguments that a call has to write, because no parameter tells them.
+std::vector<std::string_view> neededArguments(const Function& function) {
+    std::vector<std::string_view> needed;
+    if (!function.isTemplate || function.module == nullptr) {
+        return needed;
+    }
+    const std::vector<Token>& tokens = function.module->tree.source.tokens;
+    for (const GenericParameter& generic : function.declaration->generics) {
+        const auto tells = [&](const Parameter& parameter) {
+            for (uint32_t i = parameter.type != nullptr ? parameter.type->firstToken : 0; parameter.type != nullptr && i < parameter.type->endToken; ++i) {
+                const SourceRange range = tokens[i].range;
+                if (function.module->file->text().substr(range.begin, range.end - range.begin) == generic.name.text) {
+                    return true;
+                }
+            }
+            return false;
+        };
+        if (std::ranges::none_of(function.declaration->parameters, tells)) {
+            needed.push_back(generic.name.text);
+        }
+    }
+    // They are written from the first one on.
+    if (!needed.empty()) {
+        needed.clear();
+        for (const GenericParameter& generic : function.declaration->generics) {
+            needed.push_back(generic.name.text);
+        }
+    }
+    return needed;
+}
 
 } // namespace
 
@@ -217,6 +272,7 @@ json::Value Answers::suggestions(const std::string& path, EditorPosition positio
     }
     const bool isAfterDot = begin > 0 && (*text)[begin - 1] == '.';
     const bool isCalled = end < text->size() && (*text)[end] == '(';
+    const bool hasArguments = end < text->size() && (*text)[end] == '<';
     std::set<std::string> seen;
     // Fields that have their value already.
     if (found.place == Suggestions::Place::Field) {
@@ -251,14 +307,23 @@ json::Value Answers::suggestions(const std::string& path, EditorPosition positio
         if (item.type != nullptr && isValue && !item.type->isError()) {
             made["detail"] = json::fixUTF8(toString(item.type));
         }
-        if (const Function* function = item.function; function != nullptr && function->declaration != nullptr && !isCalled) {
+        if (const Function* function = item.function; function != nullptr && function->declaration != nullptr && !isCalled && !hasArguments) {
             const auto isWritten = [](const Parameter& parameter) { return parameter.kind == Parameter::Kind::Normal && parameter.defaultValue == nullptr; };
             const bool needsMore = std::ranges::any_of(function->declaration->parameters, isWritten);
             made["insertTextFormat"] = 2;
-            made["insertText"] = item.name + (needsMore ? "($0)" : "()");
+            const std::string places = placesFor(neededArguments(*function));
+            made["insertText"] = item.name + places + (!needsMore ? (places.empty() ? "()" : "()$0") : "($0)");
             if (needsMore) {
                 made["command"] = json::Object{{"title", "Parameters"}, {"command", "editor.action.triggerParameterHints"}};
             }
+        }
+        if (!item.generics.empty() && !hasArguments) {
+            std::vector<std::string_view> names;
+            for (const GenericParameter& generic : item.generics) {
+                names.push_back(generic.name.text);
+            }
+            made["insertTextFormat"] = 2;
+            made["insertText"] = item.name + placesFor(names) + "$0";
         }
         if (found.place == Suggestions::Place::Field) {
             made["insertText"] = item.name + " = ";
@@ -281,15 +346,31 @@ json::Value Answers::suggestions(const std::string& path, EditorPosition positio
     }
     addKeywords();
     if (found.place == Suggestions::Place::Value && !here.isPattern) {
-        for (const std::string_view name : builtinNames) {
+        for (const auto& [name, code] : builtins) {
             suggested.items.push_back({.kind = NameKind::Builtin, .name = std::string(name)});
-            items.push_back(json::Object{{"label", std::string(name)}, {"kind", 3}, {"sortText", std::format("6{}", name)}, {"data", static_cast<int64_t>(suggested.items.size() - 1)}});
+            json::Object made{{"label", std::string(name)}, {"kind", 3}, {"sortText", std::format("6{}", name)}, {"data", static_cast<int64_t>(suggested.items.size() - 1)}};
+            if (!isCalled && !hasArguments) {
+                std::string places(code);
+                const size_t type = places.find("Type");
+                const bool isConversion = name == "cast" || name == "truncate" || name == "bitCast" || name == "uninitialized";
+                if (isConversion && found.wanted != nullptr && !found.wanted->isError() && !found.wanted->is(TypeKind::Void)) {
+                    places.replace(type, 4, json::fixUTF8(toString(found.wanted)));
+                }
+                made["insertTextFormat"] = 2;
+                made["insertText"] = std::string(name) + places;
+            }
+            items.push_back(std::move(made));
         }
     }
     if (found.place == Suggestions::Place::Type || here.wantsTypes || start.ends_with('<')) {
         for (const std::string_view name : typeNames) {
             suggested.items.push_back({.kind = NameKind::Type, .name = std::string(name), .type = view->analysis.program.types.find(name)});
-            items.push_back(json::Object{{"label", std::string(name)}, {"kind", 22}, {"sortText", std::format("5{}", name)}, {"data", static_cast<int64_t>(suggested.items.size() - 1)}});
+            json::Object made{{"label", std::string(name)}, {"kind", 22}, {"sortText", std::format("5{}", name)}, {"data", static_cast<int64_t>(suggested.items.size() - 1)}};
+            if (name == "vector" && !hasArguments) {
+                made["insertTextFormat"] = 2;
+                made["insertText"] = "vector<${1:float32}, ${2:4}>$0";
+            }
+            items.push_back(std::move(made));
         }
     }
     // Modules that are not imported yet.

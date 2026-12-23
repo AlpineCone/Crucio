@@ -189,6 +189,7 @@ void runWindow(@escapes *var sdl.SDL_Window handle, @escapes *var sdl.SDL_Render
     }
     rememberSize(&var bench, handle);
     bench.settings.save();
+    bench.rememberProject();
 }
 
 void rememberSize(*var workbench.Workbench bench, *var sdl.SDL_Window handle)

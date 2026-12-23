@@ -98,15 +98,30 @@ pub resource struct OpenFile
     /// Goes to the first place of a suggestion that was just written.
     pub void fillIn(*var self, []snippets.Stop stops, usize start, usize length)
     {
-        self.stops.clear();
         val textLength = self.document.text().length;
+        // The places of an outer suggestion come after those of one inside of it.
+        val isInside = !self.stops.isEmpty() && start >= self.filledStart && start + length + self.filledRest <= textLength;
+        if (!isInside)
+        {
+            self.stops.clear();
+            self.filledStart = start;
+            self.filledRest = textLength - start - length;
+        }
+        var usize count = 0;
         for (stop in stops)
         {
-            self.stops.append(snippets.Stop { number = stop.number, start = textLength - start - stop.start, end = textLength - start - stop.end });
+            // The end of an inner one is no place of its own, because the outer one goes on.
+            if (isInside && stop.number == 0 && stop.start == length)
+            {
+                continue;
+            }
+            self.stops.insertAt(count, snippets.Stop { number = stop.number, start = textLength - start - stop.start, end = textLength - start - stop.end });
+            count += 1;
         }
-        self.filledStart = start;
-        self.filledRest = textLength - start - length;
-        _ = self.goToNextStop();
+        if (count > 0)
+        {
+            _ = self.goToNextStop();
+        }
     }
 
     /// Returns false if there is none, or if people went on somewhere else.
@@ -889,4 +904,22 @@ test "expressions below the mouse"
     expect(expressionAt(&document, 11) == "point.place");
     expect(expressionAt(&document, 16) == "point.place.x");
     expect(expressionAt(&document, 0) == "a");
+}
+
+test "a suggestion inside of another one"
+{
+    var file = OpenFile.create(documents.Document.create("", "x = cast<Type>(value)"));
+    defer file.release();
+    file.document.moveTo(21, false);
+    // 'cast' with its two places and the end.
+    file.fillIn([snippets.Stop { number = 1, start = 5, end = 9 }, snippets.Stop { number = 2, start = 11, end = 16 }, snippets.Stop { number = 0, start = 17, end = 17 }], 4, 17);
+    file.document.insert("List<T>");
+    file.fillIn([snippets.Stop { number = 1, start = 5, end = 6 }, snippets.Stop { number = 0, start = 7, end = 7 }], 9, 7);
+    file.document.insert("int32");
+    // A name without places does not end it either.
+    file.fillIn([], 14, 5);
+    expect(file.goToNextStop());
+    file.document.insert("7");
+    expect(file.goToNextStop() && !file.goToNextStop());
+    expect(file.document.text() == "x = cast<List<int32>>(7)" && file.document.cursor == file.document.text().length);
 }

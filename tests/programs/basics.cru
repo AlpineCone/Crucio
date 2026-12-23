@@ -101,6 +101,7 @@ int32 main() {
     for (n in numbers) { numbers[4] = 100; total = n; }
     number(total);                               // output: 4
     show(if (numbers[..2] == primes[..2]) "equal" else "not equal"); // output: not equal
+    show(if (numbers[(if (numbers.length > 9) 1 else 0)..2].length == 2) "two" else "one"); // output: two
     show(if ("abc"[1..] == "bc") "equal" else "not equal"); // output: equal
     var [3][2]uint8 grid = [[0; 2]; 3];
     grid[2][1] = 9;

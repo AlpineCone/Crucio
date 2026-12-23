@@ -156,7 +156,7 @@ void useShortcuts(*var Window window, *var widgets.Interface ui, *var workbench.
         for (command in commands.allCommands)
         {
             val shortcut = command.shortcut() ?? continue;
-            if (shortcut.code != key.code || shortcut.hasControl != key.control || shortcut.hasShift != key.shift || key.alt)
+            if (shortcut.code != key.code || shortcut.hasControl != key.control || shortcut.hasShift != key.shift || shortcut.hasAlt != key.alt)
             {
                 continue;
             }

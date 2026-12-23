@@ -7,20 +7,21 @@ import std.processes;
 import std.texts;
 import assistant;
 import breakpoints;
+import c "SDL3/SDL.h" as sdl;
 import commands;
 import connections;
 import debugging;
 import documents;
 import editor;
 import fileTree;
+import memories;
+import options;
 import problems;
 import projectSearch;
 import settings;
 import snippets;
-import options;
 import theme;
 import trash;
-import c "SDL3/SDL.h" as sdl;
 
 extern "C"
 {
@@ -276,6 +277,8 @@ pub resource struct Workbench
     {
         val copy = assistant.withSlashes(path);
         defer copy.release();
+        self.rememberProject();
+        self.breakpoints.all.clearEach(void(breakpoints.Breakpoint each) { each.release(); });
         self.folderText.clear();
         self.folderText.writeText(copy.text());
         self.openFiles.clearEach(void(editor.OpenFile file) { file.release(); });
@@ -290,6 +293,11 @@ pub resource struct Workbench
         self.settings.rememberProject(copy.text());
         self.settings.save();
         self.startAssistant();
+        self.showFilesOfLastTime();
+        if (!self.openFiles.isEmpty())
+        {
+            return;
+        }
         // Starts with the program itself.
         var main = assistant.copyOf(copy.text());
         defer main.release();
@@ -298,6 +306,35 @@ pub resource struct Workbench
         {
             self.openFile(main.text());
             self.tree.toggle(files.folderOf(main.text()));
+        }
+    }
+
+    /// Keeps the open files and the breakpoints for the next time.
+    pub void rememberProject(*self)
+    {
+        memories.save(self.settings.file(), self.folder(), self.openFiles.items(), self.current, self.breakpoints.all.items());
+    }
+
+    void showFilesOfLastTime(*var self)
+    {
+        var usize shown = 0;
+        memories.load(self.settings.file(), self.folder(), &var self.breakpoints, void(memories.Shown file)
+        {
+            val count = self.openFiles.count();
+            self.openFile(file.path);
+            val open = self.currentFile() ?? return;
+            if (self.openFiles.count() > count)
+            {
+                open.document.moveTo(open.document.positionOf(file.place), false);
+                open.showsCursor = true;
+                shown = if (file.isCurrent) self.current else shown;
+            }
+        });
+        self.current = shown;
+        val file = self.currentFile() ?? return;
+        if (isInside(file.document.path(), self.folder()))
+        {
+            self.tree.showInside(files.folderOf(file.document.path()));
         }
     }
 
@@ -795,7 +832,7 @@ pub resource struct Workbench
         return switch (command)
         {
             .NewFile, .NewFolder, .CloseProject, .GoTo, .FindEverywhere => self.folder().length > 0,
-            .Save, .Cut, .Paste, .Replace, .ToggleComment, .FormatFile, .RenameSymbol, .ShowFixes, .Suggest => self.canChangeFile(),
+            .Save, .Cut, .Paste, .Replace, .ToggleComment, .DuplicateLines, .MoveLinesUp, .MoveLinesDown, .FormatFile, .RenameSymbol, .ShowFixes, .Suggest => self.canChangeFile(),
             .CloseFile, .FoldFunctions, .UnfoldAll, .Copy, .SelectAll, .Find, .GoToDefinition, .FindUses => self.currentFile() != null,
             .SaveAll => self.hasChanges(),
             .Undo => self.canUndoOrRedo(true),
@@ -1061,6 +1098,9 @@ pub resource struct Workbench
             .ToggleComment => document.toggleComments(),
             .FoldFunctions => file.foldFunctions(),
             .UnfoldAll => file.folding.openAll(),
+            .DuplicateLines => file.document.duplicateLines(),
+            .MoveLinesUp => file.document.moveLines(false),
+            .MoveLinesDown => file.document.moveLines(true),
             .ToggleBreakpoint => self.toggleBreakpoint(document.path(), place.line),
             .BreakpointCondition, .BreakpointMessage =>
             {
@@ -1169,6 +1209,16 @@ pub resource struct Workbench
         val written = if (hasBracket) (texts.splitAtFirst(code.text(), "(") ?? texts.SplitText { before = code.text(), after = "" }).before else code.text();
         document.replace(range, written, false);
         val writtenLength = written.length;
+        while (!stops.isEmpty() && hasBracket)
+        {
+            // Those that are behind the bracket were not written.
+            val stop = stops.removeLast() ?? break;
+            if (stop.number != 0 && stop.end <= writtenLength)
+            {
+                stops.append(stop);
+                break;
+            }
+        }
         if (suggestion.addedImport().length > 0)
         {
             val position = document.positionOf(suggestion.importPlace);
@@ -1176,10 +1226,7 @@ pub resource struct Workbench
             document.replace(documents.Range { start = position, end = position }, suggestion.addedImport(), true);
             document.moveTo(end + suggestion.addedImport().length, false);
         }
-        if (!hasBracket)
-        {
-            file.fillIn(stops.items(), range.start + suggestion.addedImport().length, writtenLength);
-        }
+        file.fillIn(stops.items(), range.start + suggestion.addedImport().length, writtenLength);
         file.showsCursor = true;
         if (options.showsParameters && texts.contains(suggestion.code(), "($0)"))
         {
