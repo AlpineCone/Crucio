@@ -1,17 +1,18 @@
-// Two threads change a number without a lock.
+// Two threads change the same numbers without a lock. Two changes at the very same
+// moment can stay unseen, so there are many numbers.
 import std.console;
 import std.threads;
 
 struct Shared {
-    int32 count = 0;
+    [1000]int32 counts = [0; 1000];
 }
 var Shared shared = Shared {};
 
 !void main() {
     val thread = try threads.startThread(&var shared, void(*var Shared data) {
-        for (_ in 0..1000) { data.count += 1; }
+        for (i in 0..1000) { data.counts[i] += 1; }
     });
-    for (_ in 0..1000) { shared.count += 1; }
+    for (i in 0..1000) { shared.counts[i] += 1; }
     thread.waitForEnd();
     console.printLine("done");
 }

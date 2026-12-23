@@ -118,7 +118,10 @@ def work(number, programs, broken, end, folder):
             # addresses differ, which 'bitCast' shows. Clocks go on between two runs.
             if result.returncode == 0 and not any(word in text for word in ("malloc", "import c ", "uninitialized<", "bitCast<", "currentTime()", "steadyTime()")):
                 debug, safe = behavior(path, "debug"), behavior(path, "release-safe")
-                if debug is not None and safe is not None and debug != safe:
+                # 'printf' with a value of the wrong type prints what was left in a register,
+                # so its programs have to print the same every time.
+                if debug is not None and safe is not None and debug != safe and (
+                        "printf(" not in text or (debug == behavior(path, "debug") and safe == behavior(path, "release-safe"))):
                     bad, message = True, f"debug: {debug[-700:]}\nrelease-safe: {safe[-700:]}"
         except subprocess.TimeoutExpired:
             # The machines of the tests stand still at times, so only the second time counts.
