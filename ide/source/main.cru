@@ -256,7 +256,7 @@ var [32]?*var sdl.SDL_Cursor cursors = [null; 32];
 {
     if (cursors[kind] == null)
     {
-        cursors[kind] = unsafe sdl.SDL_CreateSystemCursor(cast<uint32>(kind));
+        cursors[kind] = unsafe sdl.SDL_CreateSystemCursor(cast<sdl.SDL_SystemCursor>(kind));
     }
     return cursors[kind];
 }

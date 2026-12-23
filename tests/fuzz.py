@@ -115,8 +115,8 @@ def work(number, programs, broken, end, folder):
             message = f"exit code {result.returncode}\n{result.stderr[-1500:]}"
             # Damaged calls to C may do anything, such as sorting with a wrong size, and
             # memory without a value can hold anything. So can the space between fields, and
-            # addresses differ, which 'bitCast' shows.
-            if result.returncode == 0 and not any(word in text for word in ("malloc", "import c ", "uninitialized<", "bitCast<")):
+            # addresses differ, which 'bitCast' shows. Clocks go on between two runs.
+            if result.returncode == 0 and not any(word in text for word in ("malloc", "import c ", "uninitialized<", "bitCast<", "currentTime()", "steadyTime()")):
                 debug, safe = behavior(path, "debug"), behavior(path, "release-safe")
                 if debug is not None and safe is not None and debug != safe:
                     bad, message = True, f"debug: {debug[-700:]}\nrelease-safe: {safe[-700:]}"
