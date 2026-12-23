@@ -11,6 +11,7 @@ import documents;
 import editor;
 import fileTree;
 import problems;
+import settings;
 import theme;
 import c "SDL3/SDL.h" as sdl;
 
@@ -39,6 +40,7 @@ pub enum Dialog
     NewProject,
     CloseChanged,
     QuitChanged,
+    LeaveChanged, // Another project, or none, comes next.
     About,
 }
 
@@ -87,6 +89,9 @@ pub resource struct Workbench
     pub texts.TextBuilder dialogPath;
     /// The folder that is looked at to choose one.
     pub texts.TextBuilder browsedFolder;
+    /// The project that comes after this one, once its files are saved.
+    texts.TextBuilder nextFolder;
+    pub settings.Settings settings;
     pub texts.TextBuilder status;
     /// When the message at the bottom goes away, or 0 if it was not shown yet.
     pub uint64 statusEnd = 0;
@@ -105,7 +110,7 @@ pub resource struct Workbench
     pub usize chosenSuggestion = 0;
     void() onChange;
 
-    pub Self create(string compiler, void() onChange)
+    @escapes pub Self create(string compiler, string settingsPath, @escapes void() onChange)
     {
         var result = Self
         {
@@ -119,18 +124,23 @@ pub resource struct Workbench
             dialogText = documents.Document.create("", ""),
             dialogPath = texts.TextBuilder.create(),
             browsedFolder = texts.TextBuilder.create(),
+            nextFolder = texts.TextBuilder.create(),
+            settings = settings.Settings.create(settingsPath),
             status = texts.TextBuilder.create(),
             findText = documents.Document.create("", ""),
             replaceText = documents.Document.create("", ""),
             onChange = onChange,
         };
         result.compiler.writeText(compiler);
+        result.settings.load();
         return result;
     }
 
     pub void release(self)
     {
         self.compiler.release();
+        self.nextFolder.release();
+        self.settings.release();
         self.folderText.release();
         self.tree.release();
         self.openFiles.releaseEach(void(editor.OpenFile file) { file.release(); });
@@ -184,7 +194,31 @@ pub resource struct Workbench
 
     // -------------------------------------------------------- folders and files
 
-    pub void openFolder(*var self, string path)
+    /// Opens another project, or none if the path is empty, but asks before
+    /// changes get lost.
+    pub void changeFolder(*var self, string path)
+    {
+        val copy = assistant.copyOf(path);
+        replaceValue(&var self.nextFolder, copy).release();
+        if (self.hasChanges())
+        {
+            self.dialog = .LeaveChanged;
+            return;
+        }
+        self.leaveFolder();
+    }
+
+    /// Goes on to the next project, whatever happens to changes.
+    pub void leaveFolder(*var self)
+    {
+        self.stopProgram();
+        val next = replaceValue(&var self.nextFolder, texts.TextBuilder.create());
+        defer next.release();
+        self.openFolder(next.text());
+    }
+
+    /// Without a path, the page with all projects comes back.
+    void openFolder(*var self, string path)
     {
         val copy = withSlashes(path);
         defer copy.release();
@@ -194,6 +228,12 @@ pub resource struct Workbench
         self.current = 0;
         replaceValue(&var self.tree, fileTree.FileTree.create(copy.text())).release();
         self.assistants.clearEach(void(assistant.Assistant each) { each.release(); });
+        if (copy.length() == 0)
+        {
+            return;
+        }
+        self.settings.rememberProject(copy.text());
+        self.settings.save();
         self.startAssistant();
         // Starts with the program itself.
         var main = assistant.copyOf(copy.text());
@@ -553,7 +593,7 @@ pub resource struct Workbench
     {
         return switch (command)
         {
-            .NewFile, .NewFolder => self.folder().length > 0,
+            .NewFile, .NewFolder, .CloseProject => self.folder().length > 0,
             .Save, .Cut, .Paste, .Replace, .ToggleComment, .FormatFile, .RenameSymbol, .ShowFixes, .Suggest => self.canChangeFile(),
             .CloseFile, .Copy, .SelectAll, .Find, .GoToDefinition, .FindUses => self.currentFile() != null,
             .SaveAll => self.hasChanges(),
@@ -562,6 +602,18 @@ pub resource struct Workbench
             .Run, .Test, .Build => self.currentFile() != null || self.folder().length > 0,
             .Stop => self.isRunning(),
             else => true,
+        };
+    }
+
+    /// Whether something that can be shown is shown.
+    pub bool isOn(*self, commands.Command command)
+    {
+        return switch (command)
+        {
+            .ToggleFiles => self.showsFiles,
+            .ToggleBottom => self.showsBottom,
+            .ToggleColors => theme.isLight,
+            else => false,
         };
     }
 
@@ -624,6 +676,12 @@ pub resource struct Workbench
                 {
                     self.wantsQuit = true;
                 }
+            }
+            .CloseProject => self.changeFolder(""),
+            .ToggleColors =>
+            {
+                theme.chooseColors(!theme.isLight);
+                self.settings.save();
             }
             .Run => self.runCompiler("run", ""),
             .Test => self.runCompiler("test", ""),
@@ -1017,7 +1075,7 @@ pub resource struct Workbench
                 val helper = self.helper() ?? return;
                 helper.rename(path.text(), file.document.placeOf(file.document.cursor), name);
             }
-            .OpenFolder => self.openFolder(self.browsedFolder.text()),
+            .OpenFolder => self.changeFolder(self.browsedFolder.text()),
             .NewProject => self.createProject(name),
             .CloseChanged =>
             {
@@ -1027,7 +1085,15 @@ pub resource struct Workbench
             .QuitChanged =>
             {
                 self.saveAll();
-                self.wantsQuit = true;
+                self.wantsQuit = !self.hasChanges();
+            }
+            .LeaveChanged =>
+            {
+                self.saveAll();
+                if (!self.hasChanges())
+                {
+                    self.leaveFolder();
+                }
             }
             .About, .None => {}
         }
@@ -1050,7 +1116,7 @@ pub resource struct Workbench
             self.say("The project cannot be made there. Is there a folder with this name already?");
             return;
         }
-        self.openFolder(path.text());
+        self.changeFolder(path.text());
     }
 }
 

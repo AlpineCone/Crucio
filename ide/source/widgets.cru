@@ -226,7 +226,7 @@ pub resource struct Interface
 
     pub void drawShadow(*var self, areas.Area area, float32 radius)
     {
-        val black = areas.Color { red = 0, green = 0, blue = 0, alpha = 22 };
+        val black = areas.Color { red = 0, green = 0, blue = 0, alpha = if (theme.isLight) 7 else 22 };
         for (i in 1..6)
         {
             val distance = cast<float32>(i);
@@ -254,7 +254,7 @@ pub resource struct Interface
         {
             self.canvas.fillRound(area, 5, fill);
         }
-        val color = if (look.isEnabled) look.color else theme.faintText;
+        val color = if (look.isEnabled) (look.color ?? theme.text) else theme.faintText;
         var place = area;
         if (icon != null)
         {
@@ -499,7 +499,7 @@ pub resource struct Interface
 pub struct ButtonLook
 {
     pub areas.Color fill = areas.Color { red = 0, green = 0, blue = 0, alpha = 0 };
-    pub areas.Color color = theme.text;
+    pub ?areas.Color color = null;
     pub ?areas.Color iconColor = null;
     pub float32 iconSize = 16;
     pub bool isEnabled = true;

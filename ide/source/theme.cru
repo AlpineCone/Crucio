@@ -8,26 +8,53 @@ areas.Color color(uint32 number)
     return areas.Color.fromNumber(number);
 }
 
-pub areas.Color background = comptime color(0x1E2028); // Behind code.
-pub areas.Color panel = comptime color(0x262933);
-pub areas.Color bar = comptime color(0x2D303C);
-pub areas.Color border = comptime color(0x383C4A);
-pub areas.Color raised = comptime color(0x3A3F4F); // Buttons and fields.
-pub areas.Color hovered = comptime color(0x474D60);
-pub areas.Color selected = comptime color(0x34405E);
-pub areas.Color accent = comptime color(0x5B8DEF);
-pub areas.Color accentHovered = comptime color(0x74A0F5);
-pub areas.Color text = comptime color(0xD8DCE6);
-pub areas.Color weakText = comptime color(0x8D94A6);
-pub areas.Color faintText = comptime color(0x5C6377);
-pub areas.Color white = comptime color(0xFFFFFF);
-pub areas.Color good = comptime color(0x5FBF77);
-pub areas.Color bad = comptime color(0xF06A6A);
-pub areas.Color warning = comptime color(0xE5B454);
-pub areas.Color currentLine = comptime color(0x252833);
-pub areas.Color selection = comptime color(0x36507F);
-pub areas.Color sameWord = comptime color(0x353B4D);
-pub areas.Color foundText = comptime color(0x5C4F2B);
+pub var areas.Color background = comptime color(0x1E2028); // Behind code.
+pub var areas.Color panel = comptime color(0x262933);
+pub var areas.Color bar = comptime color(0x2D303C);
+pub var areas.Color border = comptime color(0x383C4A);
+pub var areas.Color raised = comptime color(0x3A3F4F); // Buttons and fields.
+pub var areas.Color hovered = comptime color(0x474D60);
+pub var areas.Color selected = comptime color(0x34405E);
+pub var areas.Color accent = comptime color(0x5B8DEF);
+pub var areas.Color accentHovered = comptime color(0x74A0F5);
+pub var areas.Color text = comptime color(0xD8DCE6);
+pub var areas.Color weakText = comptime color(0x8D94A6);
+pub var areas.Color faintText = comptime color(0x5C6377);
+pub var areas.Color white = comptime color(0xFFFFFF);
+pub var areas.Color good = comptime color(0x5FBF77);
+pub var areas.Color bad = comptime color(0xF06A6A);
+pub var areas.Color warning = comptime color(0xE5B454);
+pub var areas.Color currentLine = comptime color(0x252833);
+pub var areas.Color selection = comptime color(0x36507F);
+pub var areas.Color sameWord = comptime color(0x353B4D);
+pub var areas.Color foundText = comptime color(0x5C4F2B);
+
+/// Whether everything is dark on light instead of light on dark.
+pub var bool isLight = false;
+
+pub void chooseColors(bool wantsLight)
+{
+    isLight = wantsLight;
+    background = color(if (isLight) 0xFFFFFF else 0x1E2028);
+    panel = color(if (isLight) 0xF3F4F7 else 0x262933);
+    bar = color(if (isLight) 0xE9EBF0 else 0x2D303C);
+    border = color(if (isLight) 0xD3D7E0 else 0x383C4A);
+    raised = color(if (isLight) 0xDDE1E9 else 0x3A3F4F);
+    hovered = color(if (isLight) 0xCDD3DF else 0x474D60);
+    selected = color(if (isLight) 0xD3E0FB else 0x34405E);
+    accent = color(if (isLight) 0x2F6BE0 else 0x5B8DEF);
+    accentHovered = color(if (isLight) 0x4A80EC else 0x74A0F5);
+    text = color(if (isLight) 0x272B36 else 0xD8DCE6);
+    weakText = color(if (isLight) 0x5E6678 else 0x8D94A6);
+    faintText = color(if (isLight) 0x949CAE else 0x5C6377);
+    good = color(if (isLight) 0x2C8F4A else 0x5FBF77);
+    bad = color(if (isLight) 0xD03B3B else 0xF06A6A);
+    warning = color(if (isLight) 0xA86A00 else 0xE5B454);
+    currentLine = color(if (isLight) 0xF4F6FA else 0x252833);
+    selection = color(if (isLight) 0xBFD5FC else 0x36507F);
+    sameWord = color(if (isLight) 0xE2E6EE else 0x353B4D);
+    foundText = color(if (isLight) 0xFBE4A0 else 0x5C4F2B);
+}
 
 pub var float32 codeSize = 14;
 pub var float32 lineHeight = 21;
@@ -35,7 +62,11 @@ pub var float32 lineHeight = 21;
 /// Makes code larger or smaller.
 pub void changeSize(float32 step)
 {
-    val size = codeSize + step;
+    chooseSize(codeSize + step);
+}
+
+pub void chooseSize(float32 size)
+{
     if (size >= 8 && size <= 40)
     {
         codeSize = size;
@@ -52,13 +83,13 @@ pub areas.Color ofWord(highlighting.WordKind kind)
     return switch (kind)
     {
         .Plain => text,
-        .Keyword => color(0xC792EA),
-        .Type => color(0x7FD1C7),
-        .Function => color(0x82AAFF),
-        .Number => color(0xF2A971),
-        .Text => color(0xB5D487),
-        .Comment => color(0x6C7489),
-        .Documentation => color(0x7D93A8),
-        .Attribute => color(0xE5B454),
+        .Keyword => color(if (isLight) 0x8A3FC0 else 0xC792EA),
+        .Type => color(if (isLight) 0x0F7F75 else 0x7FD1C7),
+        .Function => color(if (isLight) 0x2A5FCB else 0x82AAFF),
+        .Number => color(if (isLight) 0xB4570F else 0xF2A971),
+        .Text => color(if (isLight) 0x4B7F16 else 0xB5D487),
+        .Comment => color(if (isLight) 0x8A91A2 else 0x6C7489),
+        .Documentation => color(if (isLight) 0x64798F else 0x7D93A8),
+        .Attribute => color(if (isLight) 0xA86A00 else 0xE5B454),
     };
 }

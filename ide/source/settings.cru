@@ -1,0 +1,146 @@
+// What the program remembers for the next time: the projects, the colors and the sizes.
+
+import std.files;
+import std.json;
+import std.texts;
+import assistant;
+import theme;
+
+usize mostProjects = 8;
+
+pub resource struct Settings
+{
+    /// Where all of this is kept. Empty for nowhere.
+    texts.TextBuilder path;
+    /// The folders of projects. The last one was opened last.
+    pub texts.TextList projects;
+    pub float32 filesWidth = 230;
+    pub float32 bottomHeight = 190;
+    pub int64 windowWidth = 1280;
+    pub int64 windowHeight = 820;
+
+    @escapes pub Self create(string path)
+    {
+        return Self { path = assistant.copyOf(path), projects = texts.TextList.create() };
+    }
+
+    pub void release(self)
+    {
+        self.path.release();
+        self.projects.release();
+    }
+
+    /// A file that is missing or damaged is like one with nothing in it.
+    pub void load(*var self)
+    {
+        if (self.path.length() == 0)
+        {
+            return;
+        }
+        val text = files.readTextFile(self.path.text()) catch (_) return;
+        defer text.release();
+        val document = json.readJson(text.text()) catch (_) return;
+        defer document.release();
+        val root = document.root();
+        for (project in root.member("projects").items())
+        {
+            self.projects.append(project.text() ?? continue);
+        }
+        theme.chooseColors(root.member("hasLightColors").boolean() ?? false);
+        theme.chooseSize(cast<float32>(root.member("codeSize").number() ?? cast<float64>(theme.codeSize)));
+        self.filesWidth = sizeFrom(root.member("filesWidth"), self.filesWidth);
+        self.bottomHeight = sizeFrom(root.member("bottomHeight"), self.bottomHeight);
+        self.windowWidth = cast<int64>(sizeFrom(root.member("windowWidth"), cast<float32>(self.windowWidth)));
+        self.windowHeight = cast<int64>(sizeFrom(root.member("windowHeight"), cast<float32>(self.windowHeight)));
+    }
+
+    pub void save(*self)
+    {
+        if (self.path.length() == 0)
+        {
+            return;
+        }
+        var text = texts.TextBuilder.create();
+        defer text.release();
+        var writer = json.JsonWriter.into(&var text);
+        writer.startObject();
+        writer.writeName("projects");
+        writer.startList();
+        for (project in self.projects.items())
+        {
+            writer.writeText(project);
+        }
+        writer.endList();
+        writer.writeName("hasLightColors");
+        writer.writeBoolean(theme.isLight);
+        writer.writeName("codeSize");
+        writer.writeNumber(cast<float64>(theme.codeSize));
+        writer.writeName("filesWidth");
+        writer.writeNumber(cast<float64>(self.filesWidth));
+        writer.writeName("bottomHeight");
+        writer.writeNumber(cast<float64>(self.bottomHeight));
+        writer.writeName("windowWidth");
+        writer.writeInteger(self.windowWidth);
+        writer.writeName("windowHeight");
+        writer.writeInteger(self.windowHeight);
+        writer.endObject();
+        files.writeTextFile(self.path.text(), text.text()) catch (_) {}; // It works without, too.
+    }
+
+    /// Puts a project at the end of the list, and forgets the oldest one if there are many.
+    pub void rememberProject(*var self, string folder)
+    {
+        self.leaveOut(folder, mostProjects - 1);
+        self.projects.append(folder);
+    }
+
+    pub void forgetProject(*var self, string folder)
+    {
+        self.leaveOut(folder, mostProjects);
+    }
+
+    void leaveOut(*var self, string folder, usize most)
+    {
+        var usize count = 0;
+        for (project in self.projects.items())
+        {
+            count += if (project == folder) 0 else 1;
+        }
+        var remaining = texts.TextList.create();
+        for (project in self.projects.items())
+        {
+            if (project == folder)
+            {
+                continue;
+            }
+            if (count <= most)
+            {
+                remaining.append(project);
+            }
+            count -= 1;
+        }
+        replaceValue(&var self.projects, remaining).release();
+    }
+}
+
+/// Sizes that make no sense come from a damaged file.
+float32 sizeFrom(json.JsonValue value, float32 usual)
+{
+    val number = value.number() ?? return usual;
+    return if (number >= 60 && number <= 10_000) cast<float32>(number) else usual;
+}
+
+test "projects that were open before"
+{
+    var settings = Settings.create("");
+    defer settings.release();
+    for (name in ["a", "b", "c", "d", "e", "f", "g", "h", "b", "i"])
+    {
+        settings.rememberProject(name);
+    }
+    val projects = settings.projects.items();
+    expect(projects.length == 8);
+    expect(projects[0] == "c" && projects[6] == "b" && projects[7] == "i");
+    settings.forgetProject("b");
+    expect(settings.projects.items().length == 7 && settings.projects.items()[5] == "h");
+}

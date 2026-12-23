@@ -42,6 +42,20 @@ void wakeUp()
     return path;
 }
 
+/// The file with the settings, in the folder of the user for such files.
+@escapes texts.TextBuilder findSettings()
+{
+    var path = texts.TextBuilder.create();
+    val folder = unsafe sdl.SDL_GetPrefPath(null, "crucio-ide".pointer);
+    if (folder != null)
+    {
+        path.writeText(unsafe texts.textFromZeroEnded(folder));
+        path.writeText("settings.json");
+        unsafe sdl.SDL_free(folder);
+    }
+    return path;
+}
+
 void main()
 {
     if (!sdl.SDL_Init(sdl.SDL_INIT_VIDEO))
@@ -80,15 +94,21 @@ void runWindow(@escapes *var sdl.SDL_Window handle, @escapes *var sdl.SDL_Render
     defer ui.release();
     val compiler = findCompiler();
     defer compiler.release();
-    var bench = workbench.Workbench.create(compiler.text(), wakeUp);
-    defer bench.release();
-    var view = window.Window.create();
-    defer view.release();
-
     val arguments = processes.programArguments();
     defer arguments.release();
     // '--picture window.bmp folder' draws the window into a file, for tests without a screen.
     val makesPicture = arguments.count() == 3 && arguments.items()[0] == "--picture";
+    val settingsPath = if (makesPicture) texts.TextBuilder.create() else findSettings();
+    defer settingsPath.release();
+    var bench = workbench.Workbench.create(compiler.text(), settingsPath.text(), wakeUp);
+    defer bench.release();
+    if (!makesPicture)
+    {
+        _ = unsafe sdl.SDL_SetWindowSize(handle, cast<int32>(bench.settings.windowWidth), cast<int32>(bench.settings.windowHeight));
+    }
+    var view = window.Window.create();
+    defer view.release();
+
     if (arguments.count() == 1 || makesPicture)
     {
         openArgument(&var bench, arguments.items()[arguments.count() - 1]);
@@ -148,6 +168,20 @@ void runWindow(@escapes *var sdl.SDL_Window handle, @escapes *var sdl.SDL_Render
             }
         }
     }
+    rememberSize(&var bench, handle);
+    bench.settings.save();
+}
+
+void rememberSize(*var workbench.Workbench bench, *var sdl.SDL_Window handle)
+{
+    var width = 0;
+    var height = 0;
+    val isUsual = unsafe sdl.SDL_GetWindowFlags(handle) & (sdl.SDL_WINDOW_MAXIMIZED | sdl.SDL_WINDOW_FULLSCREEN) == 0;
+    if (isUsual && unsafe sdl.SDL_GetWindowSize(handle, &var width, &var height))
+    {
+        bench.settings.windowWidth = width;
+        bench.settings.windowHeight = height;
+    }
 }
 
 void savePicture(*var sdl.SDL_Renderer renderer, string path)
@@ -191,11 +225,11 @@ void openArgument(*var workbench.Workbench bench, string argument)
     }
     if (files.isFolder(path.text()))
     {
-        bench.openFolder(path.text());
+        bench.changeFolder(path.text());
     }
     else
     {
-        bench.openFolder(files.folderOf(path.text()));
+        bench.changeFolder(files.folderOf(path.text()));
         bench.openFile(path.text());
     }
 }

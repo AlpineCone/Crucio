@@ -21,8 +21,6 @@ import c "SDL3/SDL.h" as sdl;
 /// What the window remembers from one frame to the next.
 pub resource struct Window
 {
-    float32 filesWidth = 230;
-    float32 bottomHeight = 190;
     float32 filesScroll = 0;
     float32 bottomScroll = 0;
     float32 browseScroll = 0;
@@ -77,14 +75,14 @@ pub void showWindow(*var Window window, *var widgets.Interface ui, *var workbenc
     {
         if (bench.showsFiles)
         {
-            val area = rest.cutLeft(window.filesWidth);
+            val area = rest.cutLeft(bench.settings.filesWidth);
             showFiles(window, ui, bench, area);
-            window.filesWidth = mathematics.limitToRange(window.filesWidth + ui.divider(widgets.widgetNumber("filesWidth"), rest.cutLeft(1), true), 120, mathematics.maximumOf<float32>(width - 300, 120));
+            bench.settings.filesWidth = mathematics.limitToRange(bench.settings.filesWidth + ui.divider(widgets.widgetNumber("filesWidth"), rest.cutLeft(1), true), 120, mathematics.maximumOf<float32>(width - 300, 120));
         }
         if (bench.showsBottom)
         {
-            val area = rest.cutBottom(window.bottomHeight);
-            window.bottomHeight = mathematics.limitToRange(window.bottomHeight - ui.divider(widgets.widgetNumber("bottomHeight"), rest.cutBottom(1), false), 80, mathematics.maximumOf<float32>(height - 200, 80));
+            val area = rest.cutBottom(bench.settings.bottomHeight);
+            bench.settings.bottomHeight = mathematics.limitToRange(bench.settings.bottomHeight - ui.divider(widgets.widgetNumber("bottomHeight"), rest.cutBottom(1), false), 80, mathematics.maximumOf<float32>(height - 200, 80));
             showBottom(window, ui, bench, area);
         }
         showCode(window, ui, bench, rest);
@@ -373,7 +371,9 @@ void showStart(*var widgets.Interface ui, *var workbench.Workbench bench, areas.
 {
     ui.canvas.fill(area, theme.background);
     val middle = area.x + area.width / 2;
-    val top = area.y + area.height / 2 - 130;
+    val projects = bench.settings.projects.items();
+    val listHeight = if (projects.length == 0) 0 else 44 + cast<float32>(projects.length) * 40;
+    val top = area.y + areas.positive((area.height - 216 - listHeight) / 2.2);
     val title = "Welcome to Crucio";
     val titleWidth = ui.canvas.widthOf(title, .Bold, 28);
     _ = ui.canvas.write(areas.Area { x = middle - titleWidth / 2, y = top, width = titleWidth + 4, height = 40 }, title, .Bold, 28, theme.text);
@@ -388,6 +388,64 @@ void showStart(*var widgets.Interface ui, *var workbench.Workbench bench, areas.
     {
         bench.execute(.OpenFolder);
     }
+    if (projects.length > 0)
+    {
+        showProjects(ui, bench, areas.Area { x = middle - 226, y = top + 236, width = 452, height = listHeight });
+    }
+}
+
+/// The projects that were open before. The last one is at the top.
+void showProjects(*var widgets.Interface ui, *var workbench.Workbench bench, areas.Area area)
+{
+    var rest = area;
+    _ = ui.canvas.write(rest.cutTop(32), "Your projects", .Bold, theme.textSize, theme.weakText);
+    val projects = bench.settings.projects.items();
+    var ?usize opened = null;
+    var ?usize forgotten = null;
+    for (i in 0..projects.length)
+    {
+        val index = projects.length - 1 - i;
+        val project = projects[index];
+        var row = rest.cutTop(40);
+        val isOver = ui.isOver(row);
+        if (isOver)
+        {
+            ui.canvas.fillRound(row, 6, theme.raised);
+        }
+        val closeArea = inMiddle(row.cutRight(32), 24);
+        if (isOver && ui.button(widgets.widgetNumber("forgetProject", index), closeArea, .Close, "", widgets.ButtonLook { iconSize = 12, color = theme.weakText, hint = "Take it off this list" }))
+        {
+            forgotten = index;
+        }
+        val touch = ui.touch(widgets.widgetNumber("project", index), row);
+        if (touch.isOver)
+        {
+            ui.mouseShape = .Hand;
+        }
+        if (touch.isClicked)
+        {
+            opened = index;
+        }
+        ui.canvas.drawIcon(row.cutLeft(40), .Folder, 17, theme.accent);
+        _ = ui.canvas.write(areas.Area { x = row.x, y = row.y + 3, width = row.width, height = 18 }, files.fileNameOf(project), .Text, theme.textSize, theme.text);
+        ui.canvas.limitTo(row);
+        _ = ui.canvas.write(areas.Area { x = row.x, y = row.y + 20, width = row.width, height = 16 }, project, .Text, theme.smallSize, theme.faintText);
+        ui.canvas.limitTo(null);
+    }
+    val chosen = opened ?? forgotten ?? return;
+    val folder = assistant.copyOf(projects[chosen]);
+    defer folder.release();
+    if (opened != null && files.isFolder(folder.text()))
+    {
+        bench.changeFolder(folder.text());
+        return;
+    }
+    if (opened != null)
+    {
+        bench.say("This folder is not there any more.");
+    }
+    bench.settings.forgetProject(folder.text());
+    bench.settings.save();
 }
 
 bool showCardButton(*var widgets.Interface ui, areas.Area area, icons.Icon icon, string title, string about, bool isStrong)
@@ -1047,7 +1105,7 @@ void showMenu(*var Window window, *var widgets.Interface ui, *var workbench.Work
         }
         val color = if (isEnabled) theme.text else theme.faintText;
         val iconArea = row.cutLeft(30);
-        val icon = entry.icon();
+        val icon = if (bench.isOn(entry)) icons.Icon.Check else entry.icon();
         if (icon != null)
         {
             ui.canvas.drawIcon(iconArea, icon, 14, if (isEnabled) theme.weakText else theme.faintText);
@@ -1568,7 +1626,7 @@ void showDialog(*var Window window, *var widgets.Interface ui, *var workbench.Wo
         .RenameSymbol => "Rename everywhere",
         .OpenFolder => "Open a folder",
         .NewProject => "New project",
-        .CloseChanged, .QuitChanged => "Save your changes?",
+        .CloseChanged, .QuitChanged, .LeaveChanged => "Save your changes?",
         .About, .None => name,
     };
     val action = switch (dialog)
@@ -1577,7 +1635,7 @@ void showDialog(*var Window window, *var widgets.Interface ui, *var workbench.Wo
         .RenameFile, .RenameSymbol => "Rename",
         .DeleteFile => "Delete",
         .OpenFolder => "Open this folder",
-        .CloseChanged, .QuitChanged => "Save",
+        .CloseChanged, .QuitChanged, .LeaveChanged => "Save",
         .About, .None => "Close",
     };
     var string about = switch (dialog)
@@ -1587,7 +1645,7 @@ void showDialog(*var Window window, *var widgets.Interface ui, *var workbench.Wo
         .RenameSymbol => "Changes the name in all files of the project.",
         .NewProject => "It gets a folder of its own in the one below.",
         .CloseChanged => "This file has changes that are not on the disk.",
-        .QuitChanged => "Some files have changes that are not on the disk.",
+        .QuitChanged, .LeaveChanged => "Some files have changes that are not on the disk.",
         .About => "A small, modern systems language, and a place to write it.",
         else => "",
     };
@@ -1642,7 +1700,7 @@ void showDialog(*var Window window, *var widgets.Interface ui, *var workbench.Wo
     {
         isClosed = true;
     }
-    if (dialog == .CloseChanged || dialog == .QuitChanged)
+    if (dialog == .CloseChanged || dialog == .QuitChanged || dialog == .LeaveChanged)
     {
         if (ui.button(widgets.widgetNumber("dialogForget"), buttons.cutLeft(ui.buttonWidth("Do not save", false)), null, "Do not save", widgets.ButtonLook { color = theme.bad }))
         {
@@ -1650,9 +1708,13 @@ void showDialog(*var Window window, *var widgets.Interface ui, *var workbench.Wo
             {
                 bench.closeFile(bench.current);
             }
-            else
+            else if (dialog == .QuitChanged)
             {
                 bench.wantsQuit = true;
+            }
+            else
+            {
+                bench.leaveFolder();
             }
             isClosed = true;
         }

@@ -1,6 +1,6 @@
 """Builds the IDE, runs its tests, and lets it draw a project with a mistake without a screen.
 
-usage: python tests/ide.py <crucio> [folder for the programs]
+usage: python tests/ide.py <crucio> [file for the picture]
 
 SDL has to be there already, see ide/get_sdl.py.
 """
@@ -47,11 +47,8 @@ def main():
         subprocess.run([program, "--picture", picture, folder / "hello"], env=environment, check=True, timeout=60)
         width, height, counts = colors(picture)
         if len(sys.argv) > 2:
-            made = pathlib.Path(sys.argv[2])
-            made.mkdir(parents=True, exist_ok=True)
-            shutil.copy(program, made)
-            shutil.copy(compiler, made)
-            shutil.copy(picture, made.parent / "window.bmp")
+            pathlib.Path(sys.argv[2]).parent.mkdir(parents=True, exist_ok=True)
+            shutil.copy(picture, sys.argv[2])
     if width < 1000 or height < 600 or len(counts) < 100:
         sys.exit(f"the picture is wrong: {width} x {height} with {len(counts)} colors")
     if counts.get(MISTAKE, 0) < 40:

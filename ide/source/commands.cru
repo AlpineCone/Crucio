@@ -12,6 +12,7 @@ pub enum Command
     Save,
     SaveAll,
     CloseFile,
+    CloseProject,
     Quit,
     Undo,
     Redo,
@@ -30,6 +31,7 @@ pub enum Command
     Suggest,
     ToggleFiles,
     ToggleBottom,
+    ToggleColors,
     LargerText,
     SmallerText,
     Run,
@@ -51,6 +53,7 @@ pub enum Command
             .Save => "Save",
             .SaveAll => "Save all",
             .CloseFile => "Close file",
+            .CloseProject => "Close project",
             .Quit => "Quit",
             .Undo => "Undo",
             .Redo => "Redo",
@@ -69,6 +72,7 @@ pub enum Command
             .Suggest => "Suggest names",
             .ToggleFiles => "Files",
             .ToggleBottom => "Problems and output",
+            .ToggleColors => "Light colors",
             .LargerText => "Larger text",
             .SmallerText => "Smaller text",
             .Run => "Run",
@@ -179,10 +183,10 @@ pub []?Command commandsOf(MenuKind menu)
     };
 }
 
-[]?Command fileMenu = [.NewProject, .OpenFolder, null, .NewFile, .NewFolder, null, .Save, .SaveAll, .CloseFile, null, .Quit];
+[]?Command fileMenu = [.NewProject, .OpenFolder, null, .NewFile, .NewFolder, null, .Save, .SaveAll, .CloseFile, null, .CloseProject, .Quit];
 []?Command editMenu = [.Undo, .Redo, null, .Cut, .Copy, .Paste, .SelectAll, null, .Find, .Replace];
 []?Command codeMenu = [.GoToDefinition, .FindUses, .RenameSymbol, null, .ShowFixes, .Suggest, .ToggleComment, .FormatFile];
-[]?Command viewMenu = [.ToggleFiles, .ToggleBottom, null, .LargerText, .SmallerText];
+[]?Command viewMenu = [.ToggleFiles, .ToggleBottom, null, .ToggleColors, .LargerText, .SmallerText];
 []?Command runMenu = [.Run, .Stop, null, .Test, .Build];
 []?Command helpMenu = [.About];
 []?Command inCodeMenu = [.Cut, .Copy, .Paste, null, .GoToDefinition, .FindUses, .RenameSymbol, .ShowFixes, null, .ToggleComment, .FormatFile];
