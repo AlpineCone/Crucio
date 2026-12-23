@@ -22,6 +22,7 @@ public:
     }
     std::string text() const { return std::string(expr->text); }
     /// The number of the variant of an enum.
+    bool boolean() const { return !expr->integer->isZero(); }
     uint64_t variant() const { return expr->index; }
 
     std::vector<Reader> list() const {
@@ -130,6 +131,7 @@ bool readProject(const std::filesystem::path& folder, const TargetOptions& targe
     project.targets = reader.field("targets").texts();
     project.files = allInFolder(reader.field("files").texts());
     project.libraries = reader.field("libraries").texts();
+    project.frameworks = reader.field("frameworks").texts();
     project.includeFolders = allInFolder(reader.field("includeFolders").texts());
     project.definitions = reader.field("definitions").texts();
     if (!isPlainName(project.name)) {
@@ -143,6 +145,8 @@ bool readProject(const std::filesystem::path& folder, const TargetOptions& targe
         made.source = output.field("source").text();
         made.files = allInFolder(output.field("files").texts());
         made.libraries = output.field("libraries").texts();
+        made.frameworks = output.field("frameworks").texts();
+        made.hasConsole = output.field("hasConsole").boolean();
         if (const std::string script = output.field("linkerScript").text(); !script.empty()) {
             made.linkerScript = inFolder(script);
         }

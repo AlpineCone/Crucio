@@ -23,6 +23,8 @@ struct Options {
     std::string linkerScript;
     std::string runner; ///< Runs a program for another system.
     std::vector<std::string> libraries;
+    std::vector<std::string> frameworks; ///< Only for macOS.
+    bool hasConsole = true; ///< Only for Windows.
     std::vector<std::string> includePaths;
     std::vector<std::string> defines;
     std::vector<std::string> programArguments;

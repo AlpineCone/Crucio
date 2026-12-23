@@ -1,6 +1,14 @@
+// 'python get_sdl.py' puts SDL into the folder 'external'.
 Project project = Project {
     name = "crucio-ide",
+    outputs = [Output { name = "crucio-ide", hasConsole = false }],
     includeFolders = ["external/include"],
-    files = ["external/libSDL3.a"],
-    libraries = ["m"],
+    files = if (target.operatingSystem == .Windows) ["external/SDL3.lib"] else ["external/libSDL3.a"],
+    libraries = if (target.operatingSystem == .Windows)
+        ["gdi32", "winmm", "imm32", "ole32", "oleaut32", "version", "uuid", "setupapi", "cfgmgr32"]
+    else if (target.operatingSystem == .MacOs)
+        ["iconv", "objc"]
+    else
+        ["m"],
+    frameworks = ["Cocoa", "Carbon", "CoreVideo", "IOKit", "Metal", "QuartzCore", "UniformTypeIdentifiers"],
 };

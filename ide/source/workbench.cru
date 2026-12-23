@@ -14,6 +14,11 @@ import problems;
 import theme;
 import c "SDL3/SDL.h" as sdl;
 
+extern "C"
+{
+    uint32 GetLogicalDrives(); // Only on Windows.
+}
+
 pub enum BottomPage
 {
     Problems,
@@ -181,7 +186,7 @@ pub resource struct Workbench
 
     pub void openFolder(*var self, string path)
     {
-        val copy = assistant.copyOf(path);
+        val copy = withSlashes(path);
         defer copy.release();
         self.folderText.clear();
         self.folderText.writeText(copy.text());
@@ -189,12 +194,7 @@ pub resource struct Workbench
         self.current = 0;
         replaceValue(&var self.tree, fileTree.FileTree.create(copy.text())).release();
         self.assistants.clearEach(void(assistant.Assistant each) { each.release(); });
-        val started = assistant.Assistant.start(self.compiler.text(), copy.text(), self.onChange) catch (_)
-        {
-            self.say("The compiler 'crucio' was not found, so there are no errors and suggestions.");
-            return;
-        };
-        self.assistants.append(started);
+        self.startAssistant();
         // Starts with the program itself.
         var main = assistant.copyOf(copy.text());
         defer main.release();
@@ -204,6 +204,18 @@ pub resource struct Workbench
             self.openFile(main.text());
             self.tree.toggle(files.folderOf(main.text()));
         }
+    }
+
+    void startAssistant(*var self)
+    {
+        val started = assistant.Assistant.start(self.compiler.text(), self.folder(), self.onChange) catch (_) return;
+        self.assistants.append(started);
+    }
+
+    /// Without the compiler there are no errors and suggestions.
+    pub bool hasCompiler(*self)
+    {
+        return !self.assistants.isEmpty();
     }
 
     /// Shows a file, and reads it if it is not open yet.
@@ -1061,7 +1073,39 @@ pub bool isCrucio(string path)
 
 @escapes texts.TextBuilder homeFolder()
 {
-    return processes.environmentVariable("HOME") ?? processes.environmentVariable("USERPROFILE") ?? assistant.copyOf("/");
+    val found = processes.environmentVariable("HOME") ?? processes.environmentVariable("USERPROFILE") ?? return assistant.copyOf("/");
+    defer found.release();
+    return withSlashes(found.text());
+}
+
+/// Windows knows two ways to write a path. Here it always has slashes.
+@escapes pub texts.TextBuilder withSlashes(string path)
+{
+    var copy = texts.TextBuilder.create();
+    for (i, letter in path)
+    {
+        copy.writeText(if (target.operatingSystem == .Windows && letter == '\\') "/" else path[i..i + 1]);
+    }
+    return copy;
+}
+
+/// The letters of the drives that Windows has, such as "CD".
+pub string drives(*var [26]char8 buffer)
+{
+    var usize count = 0;
+    comptime if (target.operatingSystem == .Windows)
+    {
+        val found = unsafe GetLogicalDrives();
+        for (i in 0..26)
+        {
+            if (found >> cast<uint32>(i) & 1 != 0)
+            {
+                buffer[count] = "ABCDEFGHIJKLMNOPQRSTUVWXYZ"[i];
+                count += 1;
+            }
+        }
+    }
+    return buffer[..count];
 }
 
 ?usize positionAfter(string text, string wanted, usize start)

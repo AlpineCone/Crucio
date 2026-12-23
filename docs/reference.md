@@ -1110,6 +1110,8 @@ Project project = Project {
 - Paths start at the folder of the project. A project without `outputs` builds one program that has its name. A program starts with `source/main.cru`, and everything else with a file that has the name of the output, unless `source` says otherwise.
 - With `targets`, one command builds the outputs for all of them. They go to `build/x86_64-linux/debug` and similar then.
 - `files` can be C and C++ files, object files and libraries.
+- `frameworks = ["Cocoa"]` links frameworks of macOS, for the project or for one output. Other systems skip them.
+- An output with `hasConsole = false` does not open a console on Windows. That is for programs with windows of their own.
 
 ### 17.1 What a build produces
 
@@ -1176,7 +1178,7 @@ Project project = Project {
 - `project.lock` records the exact commit and a hash of the contents. A build with changed contents stops.
 - Building a package never runs its code outside the compile-time interpreter, which cannot reach files or the network.
 - `import json.parser;` imports a module from the package `json`, and `import json;` the one that has the name of the package. Inside of it, imports start at its own source folder.
-- The `files`, `libraries`, `includeFolders` and `definitions` of a package go into every program that uses it.
+- The `files`, `libraries`, `frameworks`, `includeFolders` and `definitions` of a package go into every program that uses it.
 - `crucio test` does not run the tests of packages.
 
 ### 17.4 Debug information

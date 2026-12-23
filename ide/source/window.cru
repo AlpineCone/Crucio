@@ -794,7 +794,7 @@ void showProblems(*var Window window, *var widgets.Interface ui, *var workbench.
     val found = bench.problems();
     if (found.length == 0)
     {
-        showNothing(ui, area, "No problems. Everything here can be compiled.");
+        showNothing(ui, area, if (bench.hasCompiler()) "No problems. Everything here can be compiled." else "The compiler was not found, so errors and suggestions are missing. Put 'crucio' next to this program.");
         return;
     }
     val rest = scrollRows(window, ui, area, found.length, theme.rowHeight);
@@ -1677,9 +1677,26 @@ void showFolders(*var Window window, *var widgets.Interface ui, *var workbench.W
     val parent = files.folderOf(bench.browsedFolder.text());
     var chosen = texts.TextBuilder.create();
     defer chosen.release();
+    var letters = ['\0'; 26];
+    val drives = workbench.drives(&var letters);
+    for (i in 0..drives.length)
+    {
+        // The last one is furthest to the right.
+        val drive = [drives[drives.length - 1 - i], ':'];
+        if (ui.button(widgets.widgetNumber("drive", i), inMiddle(head.cutRight(34), 26), null, drive[..], widgets.ButtonLook.solid()))
+        {
+            chosen.writeText(drive[..]);
+            chosen.writeText("/");
+        }
+        _ = head.cutRight(4);
+    }
     if (ui.button(widgets.widgetNumber("folderUp"), inMiddle(head.cutLeft(64), 26), .Undo, "Up", widgets.ButtonLook.solid()))
     {
         chosen.writeText(parent);
+        if (texts.endsWith(parent, ":"))
+        {
+            chosen.writeText("/");
+        }
     }
     _ = head.cutLeft(10);
     _ = ui.canvas.write(head, bench.browsedFolder.text(), .Text, theme.textSize, theme.text);

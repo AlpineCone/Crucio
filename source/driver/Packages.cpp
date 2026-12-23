@@ -315,6 +315,7 @@ private:
                 package.dependencies[dependency.name] = added;
             }
             append(graph.libraries, project.libraries);
+            append(graph.frameworks, project.frameworks);
             return &package;
         };
         return add(graph.project, folder) != nullptr;

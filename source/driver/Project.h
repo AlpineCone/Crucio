@@ -19,6 +19,8 @@ struct ProjectOutput {
     std::string source;
     std::vector<std::string> files;
     std::vector<std::string> libraries;
+    std::vector<std::string> frameworks;
+    bool hasConsole = true;
     std::string linkerScript;
 };
 struct ProjectDependency {
@@ -37,6 +39,7 @@ struct Project {
     std::vector<std::string> targets;
     std::vector<std::string> files;
     std::vector<std::string> libraries;
+    std::vector<std::string> frameworks;
     std::vector<std::string> includeFolders;
     std::vector<std::string> definitions;
 };
@@ -54,6 +57,7 @@ struct ProjectGraph {
     // Those of the project and of all packages.
     std::vector<std::string> files;
     std::vector<std::string> libraries;
+    std::vector<std::string> frameworks;
     std::vector<std::string> includeFolders;
     std::vector<std::string> definitions;
 };

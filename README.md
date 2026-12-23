@@ -56,7 +56,19 @@ Without the package the result can only check syntax. Linking uses the C library
 
 On Windows, give the first command the folder with forward slashes, build with `cmake --build build --config Release`, and find the compiler at `build/Release/crucio.exe`.
 
-## Editors
+## IDE
+
+The folder `ide` has an editor for Crucio that is written in Crucio, with SDL for its window. Everything in it can be done with the mouse. It shows mistakes while you type, offers fixes for them, and builds, runs and tests projects.
+
+```
+cd ide
+python get_sdl.py    # builds SDL. The file says what that needs on Linux
+crucio run --mode release-safe
+```
+
+It looks for `crucio` next to itself first, and then where the system looks for programs. The variable `CRUCIO` can name another one.
+
+## Other editors
 
 Any editor with support for the Language Server Protocol can use Crucio. It has to run `crucio language-server` for files that end with `.cru`. In Neovim, for example:
 
@@ -74,6 +86,7 @@ python tests/run.py build/crucio             # programs, traps and error message
 python tests/projects.py build/crucio        # projects and packages from Git
 python tests/formats.py build/crucio         # crucio format
 python tests/documentation.py build/crucio   # crucio doc
+python tests/ide.py build/crucio             # the IDE, without a screen
 python tests/languageServer.py build/crucio  # crucio language-server, also with broken code
 python tests/arithmetic.py build/crucio      # integer arithmetic against exact results
 python tests/formatting.py build/crucio      # numbers as text against exact results

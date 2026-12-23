@@ -95,6 +95,9 @@ bool linkWindows(const LinkOptions& options, const llvm::Triple& triple, std::st
     if (!options.keepsDebugInfo) {
         command.emplace_back("-s");
     }
+    if (!options.hasConsole) {
+        command.insert(command.end(), {"--subsystem", "windows", "-e", "mainCRTStartup"});
+    }
     if (options.isShared) {
         const llvm::StringRef name(options.output);
         command.insert(command.end(), {"-shared", "-e", "DllMainCRTStartup", "--out-implib",
@@ -125,6 +128,10 @@ bool linkWindows(const LinkOptions& options, const llvm::Triple& triple, std::st
 
 /// The same for macOS, where every program uses the library of the system.
 bool linkMacos(const LinkOptions& options, const llvm::Triple& triple, std::string& problem) {
+    if (!options.frameworks.empty()) {
+        problem = "frameworks such as '" + options.frameworks[0] + "' need the SDK of Apple, which comes with Xcode";
+        return false;
+    }
     std::string folder;
     if (!findSystemLibrary(triple, folder, problem)) {
         return false;
@@ -240,6 +247,14 @@ bool link(const LinkOptions& options, const llvm::Triple& triple, std::string& p
     arguments.insert(arguments.end(), options.objects.begin(), options.objects.end());
     for (const std::string& library : options.libraries) {
         arguments.push_back("-l" + library);
+    }
+    if (triple.isOSDarwin()) {
+        for (const std::string& framework : options.frameworks) {
+            arguments.insert(arguments.end(), {"-framework", framework});
+        }
+    }
+    if (triple.isWindowsMSVCEnvironment() && !options.hasConsole) {
+        arguments.insert(arguments.end(), {"-Xlinker", "-subsystem:windows", "-Xlinker", "-entry:mainCRTStartup"});
     }
     std::vector<const char*> pointers;
     for (const std::string& argument : arguments) {

@@ -129,6 +129,31 @@ test "helper works" { expect(twice(2) == 4); }
     expect("another target", crucio(folder, "build", "single", "--target", "aarch64-linux"), 0, "build/aarch64-linux/debug/single.o")
 
 
+def windows_and_frameworks(root):
+    folder = root / "windowed"
+    write(folder, {
+        "project.cru": """Project project = Project {
+    name = "windowed",
+    outputs = [Output { name = "quiet", hasConsole = false }, Output { name = "loud" }],
+    frameworks = ["CoreFoundation"],
+};
+""",
+        "source/main.cru": "void main() {}\n",
+    })
+    for architecture in ("x86_64", "aarch64"):
+        expect("windows", crucio(folder, "build", "--target", f"{architecture}-windows", "--self-contained"), 0)
+        for name, wanted in (("quiet", 2), ("loud", 3)):
+            data = (folder / f"build/{architecture}-windows/debug/{name}.exe").read_bytes()
+            header = int.from_bytes(data[0x3C:0x40], "little")
+            subsystem = int.from_bytes(data[header + 0x5C : header + 0x5E], "little")
+            expect(f"the console of {name}", (subsystem, ""), wanted)
+    # Only macOS has frameworks, so this must work everywhere.
+    expect("run", crucio(folder, "run", "quiet"), 0)
+    if sys.platform == "darwin":
+        wrong = crucio(folder, "build", "--framework", "NoSuchFramework")
+        expect("a framework that is not there", wrong, 1, "NoSuchFramework")
+
+
 def mistakes(root):
     cases = {
         "no value": ("int32 a = 3;", "a value with the name 'project'"),
@@ -235,7 +260,7 @@ def remove(function, path, _):
 
 root = pathlib.Path(tempfile.mkdtemp(prefix="crucio-projects-")).resolve()
 try:
-    for part in (new_project, outputs, mistakes, packages):
+    for part in (new_project, outputs, windows_and_frameworks, mistakes, packages):
         part(root)
 finally:
     shutil.rmtree(root, onerror=remove)

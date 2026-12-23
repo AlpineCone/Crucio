@@ -88,6 +88,10 @@ bool parseOptions(const std::vector<std::string>& arguments, bool runs, Options&
             options.hasFileOptions = true;
             continue;
         }
+        if (argument == "--no-console" && !options.target.runsTests) {
+            options.hasConsole = false;
+            continue;
+        }
         if (argument.starts_with("-l") && argument.size() > 2) {
             options.libraries.push_back(argument.substr(2));
             continue;
@@ -101,7 +105,7 @@ bool parseOptions(const std::vector<std::string>& arguments, bool runs, Options&
         const std::string name = argument.substr(0, equals);
         const bool isKnown = name == "-o" || name == "--mode" || name == "--kind" || name == "--target" ||
                              name == "--sysroot" || name == "--header" || name == "--linker-script" || name == "--runner" ||
-                             name == "--project";
+                             name == "--project" || name == "--framework";
         if (!isKnown || (!runs && name == "--runner") || (runs && (name == "-o" || name == "--kind" || name == "--header"))) {
             return fail("unknown option '" + argument + "'");
         }
@@ -119,6 +123,8 @@ bool parseOptions(const std::vector<std::string>& arguments, bool runs, Options&
         } else if (name == "--target") {
             options.target.triple = fullTriple(value);
             options.targetName = value;
+        } else if (name == "--framework") {
+            options.frameworks.push_back(value);
         } else if (name == "--sysroot") {
             options.sysroot = value;
         } else if (name == "--linker-script") {
@@ -357,6 +363,8 @@ bool compile(Options& options) {
     linking.findsRaces = options.target.findsRaces;
     linking.isShared = options.target.kind == OutputKind::SharedLibrary;
     linking.libraries = options.libraries;
+    linking.frameworks = options.frameworks;
+    linking.hasConsole = options.hasConsole || options.target.runsTests;
     if (!target->getTargetTriple().isOSWindows() && program.target.hasSystem()) {
         linking.libraries.push_back("m");
     }
@@ -404,6 +412,9 @@ Options optionsFor(const Options& options, const ProjectGraph& graph, const Proj
     if (canLink) {
         append(made.libraries, output.libraries);
         append(made.libraries, graph.libraries);
+        append(made.frameworks, output.frameworks);
+        append(made.frameworks, graph.frameworks);
+        made.hasConsole = made.hasConsole && output.hasConsole;
     } else {
         made.libraries.clear();
     }

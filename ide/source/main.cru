@@ -87,9 +87,11 @@ void runWindow(@escapes *var sdl.SDL_Window handle, @escapes *var sdl.SDL_Render
 
     val arguments = processes.programArguments();
     defer arguments.release();
-    if (arguments.count() > 0)
+    // '--picture window.bmp folder' draws the window into a file, for tests without a screen.
+    val makesPicture = arguments.count() == 3 && arguments.items()[0] == "--picture";
+    if (arguments.count() == 1 || makesPicture)
     {
-        openArgument(&var bench, arguments.items()[0]);
+        openArgument(&var bench, arguments.items()[arguments.count() - 1]);
     }
 
     var shape = widgets.MouseShape.Arrow;
@@ -112,6 +114,15 @@ void runWindow(@escapes *var sdl.SDL_Window handle, @escapes *var sdl.SDL_Render
         val scale = ui.canvas.scale;
         window.showWindow(&var view, &var ui, &var bench, cast<float32>(width) / scale, cast<float32>(height) / scale);
         ui.endFrame();
+        if (makesPicture)
+        {
+            ui.drawAgainAt(ui.now + 100);
+            if (ui.now > 4000)
+            {
+                savePicture(renderer, arguments.items()[1]);
+                return;
+            }
+        }
         ui.canvas.show();
         if (ui.mouseShape != shape)
         {
@@ -139,11 +150,24 @@ void runWindow(@escapes *var sdl.SDL_Window handle, @escapes *var sdl.SDL_Render
     }
 }
 
+void savePicture(*var sdl.SDL_Renderer renderer, string path)
+{
+    var zeroEnded = assistant.copyOf(path);
+    defer zeroEnded.release();
+    zeroEnded.writeText("\0");
+    val surface = unsafe sdl.SDL_RenderReadPixels(renderer, null) ?? fatal();
+    defer unsafe sdl.SDL_DestroySurface(surface);
+    if (!unsafe sdl.SDL_SaveBMP(surface, zeroEnded.text().pointer))
+    {
+        fatal();
+    }
+}
+
 void openArgument(*var workbench.Workbench bench, string argument)
 {
     var path = texts.TextBuilder.create();
     defer path.release();
-    val isWhole = texts.startsWith(argument, "/") || argument.length > 1 && argument[1] == ':';
+    val isWhole = texts.startsWith(argument, "/") || texts.startsWith(argument, "\\") || argument.length > 1 && argument[1] == ':';
     if (!isWhole)
     {
         val here = files.currentFolder() catch (_) return;
@@ -158,6 +182,8 @@ void openArgument(*var workbench.Workbench bench, string argument)
     {
         path.writeText(texts.trimSpaces(argument));
     }
+    val clean = workbench.withSlashes(path.text());
+    replaceValue(&var path, clean).release();
     while (path.length() > 1 && texts.endsWith(path.text(), "/"))
     {
         val shorter = assistant.copyOf(path.text()[..path.length() - 1]);

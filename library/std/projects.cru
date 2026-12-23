@@ -22,6 +22,12 @@ pub struct Output
     pub []string files = [];
     /// Names of libraries of the system that only this output needs, such as `m`.
     pub []string libraries = [];
+    /// Frameworks of macOS that only this output needs, such as `Cocoa`. Other
+    /// systems skip them.
+    pub []string frameworks = [];
+    /// Whether Windows opens a console for the program. Those with windows of
+    /// their own do not need one.
+    pub bool hasConsole = true;
     /// Where everything goes in memory. Only for programs that need it.
     pub string linkerScript = "";
 }
@@ -58,6 +64,9 @@ pub struct Project
     pub []string files = [];
     /// Names of libraries of the system, for this project and those that use it.
     pub []string libraries = [];
+    /// Frameworks of macOS, for this project and those that use it. Other systems
+    /// skip them.
+    pub []string frameworks = [];
     /// Folders with C headers.
     pub []string includeFolders = [];
     /// Macros for C, such as `"NDEBUG"` or `"LIMIT=8"`.
