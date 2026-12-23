@@ -94,6 +94,10 @@ bool parseOptions(const std::vector<std::string>& arguments, bool runs, Options&
             }
             return fail("a program starts with one Crucio file, which imports the others");
         }
+        if (argument == "--debug-info") {
+            options.target.hasDebugInfo = true;
+            continue;
+        }
         if (argument == "--emit-llvm" && !runs) {
             options.writesLlvm = true;
             continue;
@@ -364,7 +368,7 @@ bool compile(const Options& options) {
     linking.output = options.output;
     linking.sysroot = options.sysroot;
     linking.script = options.linkerScript;
-    linking.keepsDebugInfo = options.target.mode == BuildMode::Debug;
+    linking.keepsDebugInfo = options.target.mode == BuildMode::Debug || options.target.hasDebugInfo;
     return link(linking, target->getTargetTriple(), problem) || fail("linking failed\n" + problem);
 }
 

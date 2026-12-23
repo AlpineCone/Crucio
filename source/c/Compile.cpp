@@ -81,6 +81,9 @@ bool compileC(const std::string& source, const COptions& options, const TargetOp
     case BuildMode::ReleaseSafe: flags = {"-O2"}; break;
     case BuildMode::ReleaseFast: flags = {"-O3", "-DNDEBUG"}; break;
     }
+    if (target.hasDebugInfo) {
+        flags.push_back("-g");
+    }
     if (target.kind != OutputKind::Executable && llvm::Triple(options.triple).getOS() != llvm::Triple::UnknownOS && !llvm::StringRef(options.triple).contains("windows")) {
         flags.push_back("-fPIC");
     }

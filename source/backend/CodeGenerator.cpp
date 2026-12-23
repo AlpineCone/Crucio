@@ -66,7 +66,7 @@ bool hasValue(const Type* type) { return !type->is(TypeKind::Void) && !type->is(
 class Generator {
 public:
     Generator(const Program& program, llvm::LLVMContext& context, llvm::TargetMachine& target, const TargetOptions& options)
-        : program(program), context(context), mode(options.mode), kind(options.kind), runsTests(options.runsTests),
+        : program(program), context(context), mode(options.mode), kind(options.kind), hasDebugInfo(options.hasDebugInfo || options.mode == BuildMode::Debug), runsTests(options.runsTests),
           module(std::make_unique<llvm::Module>(program.file->path(), context)), builder(context),
           layout(target.createDataLayout()), debug(*module), calls([this](const Type* type) { return sizeOf(type); }) {
         module->setDataLayout(layout);
@@ -158,6 +158,7 @@ private:
     llvm::LLVMContext& context;
     BuildMode mode;
     OutputKind kind;
+    bool hasDebugInfo;
     bool runsTests;
     std::unique_ptr<llvm::Module> module;
     llvm::IRBuilder<> builder;
@@ -187,7 +188,9 @@ private:
     std::map<const Type*, llvm::Function*> forwarders;
     llvm::Function* trapFunction = nullptr;
     std::map<const SourceFile*, llvm::DIFile*> debugFiles;
-    llvm::DISubprogram* debugScope = nullptr;
+    std::unordered_map<const Type*, llvm::DIType*> debugTypes;
+    llvm::DICompileUnit* debugUnit = nullptr;
+    llvm::DILocalScope* debugScope = nullptr; ///< The function or block that is being made.
 
     // The function being generated.
     const Function* current = nullptr;
@@ -662,6 +665,12 @@ private:
                 made->setDLLStorageClass(llvm::GlobalValue::DLLExportStorageClass);
             }
         }
+        if (hasDebugInfo && global.declaration != nullptr) {
+            const SourceFile* file = global.module->file.get();
+            made->addDebugInfo(debug.createGlobalVariableExpression(debugUnit, llvm::StringRef(global.name), "", debugFileOf(file),
+                                                                    file->lineColumn(global.module->tree.source.tokens[global.declaration->name.token].range.begin).line,
+                                                                    debugType(global.type), !global.isExported));
+        }
         if (!global.section.empty()) {
             made->setSection(global.section);
             placed.push_back(made);
@@ -738,6 +747,7 @@ private:
         if (isAggregate(function.result)) {
             resultSlot = &*argument++;
         }
+        unsigned number = 0;
         for (const Local* parameter : function.parameters) {
             Value* value = &*argument++;
             value->setName(llvm::StringRef(parameter->name));
@@ -746,13 +756,13 @@ private:
                 store(value, slot, parameter->type);
                 value = slot;
             }
-            locals[parameter] = value;
+            showVariable(parameter, value, ++number);
         }
         for (unsigned i = 0; i < function.captures.size(); ++i) {
             Value* place = builder.CreateConstInBoundsGEP1_64(pointerType, argument, i);
             llvm::LoadInst* captured = builder.CreateLoad(pointerType, place, llvm::StringRef(function.captures[i]->name));
             captured->setMetadata(llvm::LLVMContext::MD_nonnull, llvm::MDNode::get(context, {}));
-            locals[function.captures[i]] = captured;
+            showVariable(function.captures[i], captured);
         }
         const std::string library = function.module != nullptr && function.module->isLibrary ? function.module->name : "";
         if ((library == "std.atomics" && defineAtomic(function)) || (library == "std.vectors" && defineVector(function))) {
@@ -994,11 +1004,11 @@ private:
     // ------------------------------------------------------------ debug information
 
     void startDebugInfo() {
-        if (mode != BuildMode::Debug) {
+        if (!hasDebugInfo) {
             return;
         }
-        debug.createCompileUnit(llvm::DISourceLanguageName(llvm::dwarf::DW_LANG_C11), debugFileOf(program.file), "crucio", false,
-                                "", 0, "", llvm::DICompileUnit::LineTablesOnly);
+        debugUnit = debug.createCompileUnit(llvm::DISourceLanguageName(llvm::dwarf::DW_LANG_C11), debugFileOf(program.file), "crucio",
+                                            mode != BuildMode::Debug, "", 0);
         module->addModuleFlag(llvm::Module::Warning, "Debug Info Version", llvm::DEBUG_METADATA_VERSION);
         if (module->getTargetTriple().isWindowsMSVCEnvironment()) {
             module->addModuleFlag(llvm::Module::Warning, "CodeView", 1);
@@ -1018,7 +1028,7 @@ private:
     }
 
     void startDebugScope(const Function& function) {
-        if (mode != BuildMode::Debug) {
+        if (!hasDebugInfo) {
             return;
         }
         llvm::DIFile* debugFile = debugFileOf(function.file);
@@ -1026,10 +1036,190 @@ private:
         const std::string name = function.owner != nullptr
                                      ? std::format("{}.{}", function.owner->name, function.name)
                                      : std::string(function.name);
-        debugScope = debug.createFunction(debugFile, name, function.linkName, debugFile, line,
-                                          debug.createSubroutineType(debug.getOrCreateTypeArray({})), line,
-                                          llvm::DINode::FlagPrototyped, llvm::DISubprogram::SPFlagDefinition);
-        code->setSubprogram(debugScope);
+        auto flags = llvm::DISubprogram::SPFlagDefinition;
+        if (mode != BuildMode::Debug) {
+            flags |= llvm::DISubprogram::SPFlagOptimized;
+        }
+        llvm::DISubprogram* made = debug.createFunction(debugFile, name, function.linkName, debugFile, line, debugSignature(function.type), line,
+                                                        llvm::DINode::FlagPrototyped, flags);
+        debugScope = made;
+        code->setSubprogram(made);
+    }
+
+    llvm::DISubroutineType* debugSignature(const Type* type) {
+        std::vector<llvm::Metadata*> parts = {debugType(type->element)};
+        for (const Type* parameter : type->parameters) {
+            parts.push_back(debugType(parameter));
+        }
+        return debug.createSubroutineType(debug.getOrCreateTypeArray(parts));
+    }
+
+    /// How a debugger shows a type. Null for void.
+    llvm::DIType* debugType(const Type* type) {
+        if (const auto known = debugTypes.find(type); known != debugTypes.end()) {
+            return known->second;
+        }
+        const std::string name = toString(type);
+        const auto basic = [&](unsigned encoding) { return debug.createBasicType(name, sizeOf(type) * 8, encoding); };
+        llvm::DIType* result = nullptr;
+        switch (type->kind) {
+        case TypeKind::Bool: result = basic(llvm::dwarf::DW_ATE_boolean); break;
+        case TypeKind::Integer: result = basic(type->isSigned ? llvm::dwarf::DW_ATE_signed : llvm::dwarf::DW_ATE_unsigned); break;
+        case TypeKind::Float: result = basic(llvm::dwarf::DW_ATE_float); break;
+        case TypeKind::Character: result = basic(type->bits == 8 ? llvm::dwarf::DW_ATE_unsigned_char : llvm::dwarf::DW_ATE_UTF); break;
+        case TypeKind::Pointer:
+            // What it points to may lead back here.
+            if (type->element->is(TypeKind::Struct) || type->element->is(TypeKind::Enum)) {
+                debugType(type->element);
+            }
+            result = debug.createPointerType(debugType(type->element), 64);
+            break;
+        case TypeKind::Function: result = debug.createPointerType(debugSignature(type), 64); break;
+        case TypeKind::Array:
+        case TypeKind::Vector: {
+            const llvm::DINodeArray range = debug.getOrCreateArray({debug.getOrCreateSubrange(0, static_cast<int64_t>(type->length))});
+            const auto bits = static_cast<uint32_t>(alignment(type).value() * 8);
+            result = type->is(TypeKind::Array) ? debug.createArrayType(sizeOf(type) * 8, bits, debugType(type->element), range)
+                                               : debug.createVectorType(sizeOf(type) * 8, bits, debugType(type->element), range);
+            break;
+        }
+        case TypeKind::Enum:
+            if (!type->enumeration->hasPayload) {
+                result = debugTag(type);
+                break;
+            }
+            return debugStruct(type, name);
+        case TypeKind::Optional:
+            if (type->isNullable()) {
+                result = debugType(type->element);
+                break;
+            }
+            return debugStruct(type, name);
+        case TypeKind::Slice:
+        case TypeKind::Capturing:
+        case TypeKind::InterfacePointer:
+        case TypeKind::Result:
+        case TypeKind::Struct: return debugStruct(type, name);
+        default: break;
+        }
+        return debugTypes[type] = result;
+    }
+
+    /// The names of an enum without its data.
+    llvm::DIType* debugTag(const Type* type) {
+        std::vector<llvm::Metadata*> names;
+        for (const Variant& variant : type->enumeration->variants) {
+            names.push_back(debug.createEnumerator(variant.name, llvm::APSInt(*variant.value, !type->enumeration->tag->isSigned)));
+        }
+        const uint64_t bits = sizeOf(type->enumeration->tag) * 8;
+        return debug.createEnumerationType(debugUnit, toString(type), nullptr, 0, bits, static_cast<uint32_t>(bits),
+                                           debug.getOrCreateArray(names), debugType(type->enumeration->tag));
+    }
+
+    /// The types with several parts.
+    llvm::DIType* debugStruct(const Type* type, const std::string& name) {
+        llvm::Type* made = lower(type);
+        const auto bits = static_cast<uint32_t>(alignment(type).value() * 8);
+        const bool isUnion = type->is(TypeKind::Struct) && type->structure->isUnion;
+        llvm::DICompositeType* whole =
+            isUnion ? debug.createUnionType(debugUnit, name, nullptr, 0, sizeOf(type) * 8, bits, llvm::DINode::FlagZero, {})
+                    : debug.createStructType(debugUnit, name, nullptr, 0, sizeOf(type) * 8, bits, llvm::DINode::FlagZero, nullptr, {});
+        debugTypes[type] = whole; // The parts may lead back here.
+        std::vector<llvm::Metadata*> parts;
+        const auto add = [&](std::string_view part, llvm::DIType* partType, uint64_t bytes, uint64_t offset) {
+            parts.push_back(debug.createMemberType(whole, llvm::StringRef(part), nullptr, 0, bytes * 8, 0, offset * 8, llvm::DINode::FlagZero, partType));
+        };
+        const auto offsetOf = [&](unsigned index) {
+            return layout.getStructLayout(llvm::cast<llvm::StructType>(made))->getElementOffset(index).getFixedValue();
+        };
+        llvm::DIType* const address = debug.createPointerType(nullptr, 64);
+        switch (type->kind) {
+        case TypeKind::Slice:
+            add("pointer", debug.createPointerType(debugType(type->element), 64), 8, 0);
+            add("length", debugType(program.types.usize), 8, 8);
+            break;
+        case TypeKind::Capturing:
+            add("function", address, 8, 0);
+            add("variables", address, 8, 8);
+            break;
+        case TypeKind::InterfacePointer:
+            add("value", address, 8, 0);
+            add("methods", address, 8, 8);
+            break;
+        case TypeKind::Optional:
+            add("value", debugType(type->element), sizeOf(type->element), 0);
+            add("isPresent", debugType(program.types.boolean), 1, offsetOf(1));
+            break;
+        case TypeKind::Result:
+            if (hasValue(type->element)) {
+                add("value", debugType(type->element), sizeOf(type->element), 0);
+            }
+            add("error", debugType(type->failure), sizeOf(type->failure), offsetOf(1));
+            add("hasFailed", debugType(program.types.boolean), 1, offsetOf(2));
+            break;
+        case TypeKind::Enum: {
+            // The debugger sees the data of all variants next to each other.
+            add("variant", debugTag(type), sizeOf(type->enumeration->tag), 0);
+            for (const Variant& variant : type->enumeration->variants) {
+                if (variant.payload.empty()) {
+                    continue;
+                }
+                llvm::StructType* data = payloadType(variant);
+                const llvm::StructLayout* places = layout.getStructLayout(data);
+                std::vector<llvm::Metadata*> items;
+                llvm::DICompositeType* group =
+                    debug.createStructType(debugUnit, std::format("{}.{}", name, variant.name), nullptr, 0, layout.getTypeAllocSize(data) * 8,
+                                           static_cast<uint32_t>(layout.getABITypeAlign(data).value() * 8), llvm::DINode::FlagZero, nullptr, {});
+                for (unsigned i = 0; i < variant.payload.size(); ++i) {
+                    const Type* item = variant.payload[i];
+                    items.push_back(debug.createMemberType(group, std::format("value{}", i), nullptr, 0, sizeOf(item) * 8, 0,
+                                                           places->getElementOffset(i).getFixedValue() * 8, llvm::DINode::FlagZero, debugType(item)));
+                }
+                debug.replaceArrays(group, debug.getOrCreateArray(items));
+                add(variant.name, group, layout.getTypeAllocSize(data), offsetOf(1));
+            }
+            break;
+        }
+        default:
+            for (unsigned i = 0; i < type->structure->fields.size(); ++i) {
+                const Field& field = type->structure->fields[i];
+                const uint64_t offset = type->structure->hasOwnLayout ? field.offset : offsetOf(i);
+                if (field.bitCount != 0) {
+                    parts.push_back(debug.createBitFieldMemberType(whole, llvm::StringRef(field.name), nullptr, 0, field.bitCount,
+                                                                   offset * 8 + field.firstBit, offset * 8, llvm::DINode::FlagZero, debugType(field.type)));
+                } else {
+                    add(field.name, debugType(field.type), sizeOf(field.type), offset);
+                }
+            }
+            break;
+        }
+        debug.replaceArrays(whole, debug.getOrCreateArray(parts));
+        return debugTypes[type] = whole;
+    }
+
+    /// Tells the debugger where a variable is. `number` counts the parameters
+    /// from 1.
+    void showVariable(const Local* local, Value* place, unsigned number = 0) {
+        locals[local] = place;
+        if (debugScope == nullptr || local->name.empty() || local->name == "_") {
+            return;
+        }
+        llvm::DIFile* debugFile = debugFileOf(current->file);
+        const LineColumn where = current->file->lineColumn(local->range.begin);
+        llvm::DIType* type = debugType(local->type);
+        llvm::DILocalVariable* variable =
+            number != 0 ? debug.createParameterVariable(debugScope, llvm::StringRef(local->name), number, debugFile, where.line, type, true)
+                        : debug.createAutoVariable(debugScope, llvm::StringRef(local->name), debugFile, where.line, type, true);
+        llvm::DIExpression* expression = debug.createExpression();
+        if (!llvm::isa<llvm::AllocaInst>(place)) {
+            // The address of what a function got is in a register, which is used again.
+            llvm::IRBuilder<> entry(allocations);
+            Value* slot = entry.CreateAlloca(pointerType);
+            builder.CreateStore(place, slot);
+            place = slot;
+            expression = debug.createExpression({llvm::dwarf::DW_OP_deref});
+        }
+        debug.insertDeclare(place, variable, expression, llvm::DILocation::get(context, where.line, where.column, debugScope), builder.GetInsertBlock());
     }
 
     void setLocation(SourceRange range) {
@@ -1822,7 +2012,7 @@ private:
         Value* error = errorOf(expr->a->type, result);
         Value* slot = allocate(failure, expr->local->name);
         isAggregate(failure) ? copy(slot, error, failure) : store(error, slot, failure);
-        locals[expr->local] = slot;
+        showVariable(expr->local, slot);
         if (expr->body != nullptr) {
             statement(expr->body);
         } else if (to != nullptr) {
@@ -1993,7 +2183,7 @@ private:
         } else {
             store(load(data, place), slot, data);
         }
-        locals[binding.local] = slot;
+        showVariable(binding.local, slot);
     }
 
     Value* switchValue(const Expr* expr) {
@@ -2588,17 +2778,25 @@ private:
         setLocation(stmt->range);
         switch (stmt->kind) {
         case StmtKind::Block:
+        {
+            llvm::DILocalScope* const outer = debugScope;
+            if (debugScope != nullptr) {
+                const LineColumn place = current->file->lineColumn(stmt->range.begin);
+                debugScope = debug.createLexicalBlock(debugScope, debugFileOf(current->file), place.line, place.column);
+            }
             scopes.emplace_back();
             for (const Stmt* inner : stmt->statements) {
                 statement(inner);
             }
             runDefers(scopes.size() - 1);
             scopes.pop_back();
+            debugScope = outer;
             break;
+        }
         case StmtKind::Local: {
             Value* slot = allocate(stmt->local->type, stmt->local->name);
             into(stmt->value, slot);
-            locals[stmt->local] = slot;
+            showVariable(stmt->local, slot);
             break;
         }
         case StmtKind::Assign: assign(stmt); break;
@@ -2860,7 +3058,7 @@ private:
         }
         builder.SetInsertPoint(body);
         store(load(type, counter), item, type);
-        locals[stmt->local] = item;
+        showVariable(stmt->local, item);
         loops[stmt] = {next, end, scopes.size()};
         statement(stmt->body);
         builder.CreateBr(next);
@@ -2920,10 +3118,10 @@ private:
         } else {
             store(load(type, place), item, type);
         }
-        locals[stmt->local] = item;
+        showVariable(stmt->local, item);
         if (stmt->index != nullptr) {
             builder.CreateStore(index, indexSlot);
-            locals[stmt->index] = indexSlot;
+            showVariable(stmt->index, indexSlot);
         }
         loops[stmt] = {next, end, scopes.size()};
         statement(stmt->body);

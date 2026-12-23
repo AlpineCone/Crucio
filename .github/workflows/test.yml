@@ -57,6 +57,9 @@ jobs:
       - id: build
         run: cmake --build build --config Release --parallel 4
       - run: ctest --test-dir build -C Release --output-on-failure
+      - name: Get GDB
+        if: matrix.name == 'Linux with GCC'
+        run: which gdb || (sudo apt-get update && sudo apt-get install -y gdb)
       - name: Programs, traps and errors
         run: $PYTHON tests/run.py $CRUCIO
       - name: Integer arithmetic

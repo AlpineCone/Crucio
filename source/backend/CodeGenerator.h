@@ -25,6 +25,7 @@ struct TargetOptions {
     std::string triple; ///< Empty for this machine.
     BuildMode mode = BuildMode::Debug;
     OutputKind kind = OutputKind::Executable;
+    bool hasDebugInfo = false; ///< Also in the release modes. Debug builds always have it.
     bool runsTests = false; ///< The program runs its tests instead of `main`.
 };
 

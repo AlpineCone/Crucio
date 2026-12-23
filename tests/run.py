@@ -11,6 +11,7 @@ import os
 import pathlib
 import platform
 import re
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -245,6 +246,42 @@ def bare(mode):
         [f"stopped with {result.returncode}, printed '{result.stdout}{result.stderr}'"]
 
 
+SEEN = """point = {x = 4, y = 2.5}
+numbers = {pointer = 0x length = 3}
+text = {pointer = 0x "hello", length = 5}
+shape = {variant = Square, Circle = {value0 = }, Square = {value0 = 3, value1 = 4}}
+maybe = {value = 6, isPresent = true}
+color = Green
+array = {7, 8, 9}
+either = {whole = 258,
+result = {value = 0, error = Bad, hasFailed = true}
+row = {1, 2, 3, 4}
+total = 123
+$1 = {number = 2, next = 0x0}
+$2 = 4
+$3 = {20, 30}
+#1  debugged.main () at debugged.cru:39"""
+
+
+def debugger():
+    """What GDB shows of a program, where it is installed."""
+    if platform.system() != "Linux" or shutil.which("gdb") is None:
+        return []
+    with tempfile.TemporaryDirectory() as folder:
+        output = os.path.join(folder, "program")
+        built = crucio("build", "-o", output, LIBRARIES / "debugged.cru")
+        if built.returncode or built.stderr:
+            return [built.stderr.strip()]
+        commands = ["set width 0", "break debugged.cru:30", "run", "info args", "info locals", "print *node->next", "print counter",
+                    "print numbers.pointer[1]@2", "backtrace"]
+        shown = subprocess.run(["gdb", "-nx", "-batch", *(part for each in commands for part in ("-ex", each)), output],
+                               capture_output=True, text=True, timeout=60).stdout
+    # Addresses and memory that was never set differ each time.
+    plain = re.sub(r"0x[0-9a-f]{3,}( in|,)?", "0x" , shown).replace("#1  0x ", "#1  ")
+    plain = re.sub(r"Circle = \{value0 = [^}]*\}", "Circle = {value0 = }", plain)
+    return [f"does not show '{line}', but\n{shown}" for line in SEEN.splitlines() if line not in plain][:1]
+
+
 def header():
     """The C header of names.cru must be names.h, and C and C++ must understand it."""
     with tempfile.TemporaryDirectory() as folder:
@@ -292,6 +329,7 @@ def main():
                 jobs[f"libraries ({kind}, {mode})"] = (library, kind, mode)
         for mode in MODES[:2]:
             jobs[f"without a system ({mode})"] = (bare, mode)
+        jobs["debugger"] = (debugger,)
         jobs["libraries (header)"] = (header,)
         chosen = {name: pool.submit(*job) for name, job in jobs.items() if wanted in name}
         failed = 0

@@ -1126,7 +1126,7 @@ val dependencies = [
 
 ### 17.4 Debug information
 
-`debug` builds contain full debug information: DWARF on Linux and macOS, and PDB on Windows. `--debug-info` adds it to release builds. Existing debuggers can step through Crucio code and show variables, structs, slices, optionals and enums.
+`debug` builds contain full debug information: DWARF on Linux and macOS, and PDB on Windows. `--debug-info` adds it to release builds. Existing debuggers can step through Crucio code and show variables, structs, slices, optionals and enums. An enum with data shows its `variant`, and the data of each variant under its name, of which only that one means something. An optional is a `value` and `isPresent`.
 
 ### 17.5 Documentation
 

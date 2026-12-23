@@ -32,6 +32,7 @@ constexpr std::string_view usage =
 #ifdef CRUCIO_HAS_BACKEND
     "options for build, run and test:\n"
     "  --mode <mode>    debug (the default), release-safe or release-fast\n"
+    "  --debug-info     let debuggers show the code of release modes too\n"
     "  -l<name>         link with a C library\n"
     "  -I<folder>       look for C headers here too\n"
     "  -D<name>=<value> define a macro for C\n"

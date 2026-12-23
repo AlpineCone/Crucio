@@ -1,0 +1,40 @@
+// What a debugger shows. The commands are in tests/debugging.py.
+import std.console;
+
+struct Point { int32 x; float64 y; }
+struct Node { int32 number; ?*Node next; }
+union Either { int32 whole; [4]uint8 bytes; }
+enum Color { Red, Green = 5 }
+enum Shape { Circle(float64 radius), Square(int32 a, int32 b), Nothing }
+enum Failure { Bad }
+
+var int32 counter = 3;
+
+!int32 half(int32 x) {
+    if (x % 2 != 0) { fail Failure.Bad; }
+    return x / 2;
+}
+
+int32 inspect(Point point, []int32 numbers, string text, *Node node, Shape shape, ?int32 maybe) {
+    val color = Color.Green;
+    val either = Either { whole = 258 };
+    val array = [7, 8, 9];
+    val result = half(5);
+    val row = cast<vector<int32, 4>>([1, 2, 3, 4]);
+    var total = 0;
+    for (i, number in numbers) {
+        val twice = number * 2;
+        total += twice + cast<int32>(i);
+    }
+    counter += 1;
+    console.printLine("{total} {text}"); // stop here
+    _ = result catch (_) 0;
+    return total + point.x + node.number + array[0] + row[1] + (if (color == .Green) 1 else 0) + (unsafe either.whole) + (maybe ?? 0);
+}
+
+void main() {
+    val last = Node { number = 2, next = null };
+    val first = Node { number = 1, next = &last };
+    val numbers = [10, 20, 30];
+    _ = inspect(Point { x = 4, y = 2.5 }, numbers[..], "hello", &first, .Square(3, 4), 6);
+}
