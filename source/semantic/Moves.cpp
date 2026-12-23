@@ -546,6 +546,13 @@ private:
             declare(stmt->local, stmt->value);
             break;
         case StmtKind::Assign: assign(stmt); break;
+        case StmtKind::Asm:
+            for (const AssemblyOperand& operand : stmt->operands) {
+                if (operand.value != nullptr) {
+                    visit(operand.value, Use::Look);
+                }
+            }
+            break;
         case StmtKind::Expr:
             visit(stmt->value, Use::Move);
             if (!isCopyable(stmt->value->type) && !stmt->inUnsafe) {

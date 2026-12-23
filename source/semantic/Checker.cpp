@@ -3121,8 +3121,10 @@ private:
         case NodeKind::UnsafeStmt: {
             const Node* inner = as<UnsafeStmt>(node)->body;
             if (inner->kind != NodeKind::Block) {
-                unsupported(node, "inline assembly is");
-                return nullptr;
+                const bool outer = std::exchange(body.inUnsafe, true);
+                Stmt* stmt = checkAssembly(*as<AsmStmt>(inner));
+                body.inUnsafe = outer;
+                return stmt;
             }
             const bool outer = std::exchange(body.inUnsafe, true);
             Stmt* stmt = checkBlock(*as<Block>(inner));
@@ -3137,7 +3139,7 @@ private:
             }
             return stmt;
         }
-        case NodeKind::AsmStmt: unsupported(node, "inline assembly is"); return nullptr;
+        case NodeKind::AsmStmt: return checkAssembly(*as<AsmStmt>(node));
         default: return checkComptime(*as<ComptimeStmt>(node));
         }
     }
@@ -3526,6 +3528,81 @@ private:
         }
         stmt->value = whole->b;
         return stmt;
+    }
+
+    /// The text of a string token.
+    std::string_view textOf(uint32_t token) {
+        const Token& read = module->tree.source.tokens[token];
+        std::string_view text = module->file->text(read.range);
+        const bool isRaw = read.kind == TokenKind::RawString;
+        const size_t quotes = isRaw ? 3 : 1;
+        text = text.size() < 2 * quotes ? std::string_view() : text.substr(quotes, text.size() - 2 * quotes);
+        return isRaw ? text : program.texts.emplace_back(unescape(text));
+    }
+
+    /// `asm("code") { in("reg") value, ... }`
+    Stmt* checkAssembly(const AsmStmt& node) {
+        const SourceRange range = rangeOf(&node);
+        if (!body.inUnsafe) {
+            errorWithHint(range, "inline assembly is unsafe, because the compiler does not know what it does",
+                          "write 'unsafe' before it");
+        }
+        Stmt* stmt = makeStmt(StmtKind::Asm, range);
+        std::vector<AssemblyOperand> operands;
+        bool isGood = true;
+        for (const AsmOperand& operand : node.operands) {
+            AssemblyOperand made{operand.kind, textOf(operand.place), nullptr};
+            const SourceRange where = module->tree.source.tokens[operand.place].range;
+            const bool isName = !made.place.empty() && std::ranges::all_of(made.place, [](char c) {
+                return (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '_';
+            });
+            if (!isName) {
+                error(where, "this is the name of a register in small letters, or \"reg\" for any");
+                isGood = false;
+            }
+            if (operand.kind == AsmOperand::Kind::In) {
+                made.value = settle(checkValue(operand.value, nullptr));
+            } else if (operand.kind != AsmOperand::Kind::Clobber) {
+                const Node* const outer = std::exchange(assignedNode, operand.kind == AsmOperand::Kind::Out ? operand.value : nullptr);
+                made.value = checkPlace(operand.value);
+                assignedNode = outer;
+                isGood &= requireMutable(made.value, "assign to");
+            }
+            if (made.value != nullptr && made.value->kind != ExprKind::Error) {
+                const Type* type = made.value->type;
+                if (!isAbstract(type) && !fitsRegister(type)) {
+                    error(made.value->range, "{} does not fit in a register", quoted(type));
+                    isGood = false;
+                }
+            }
+            isGood &= made.value == nullptr || made.value->kind != ExprKind::Error;
+            operands.push_back(made);
+        }
+        stmt->code = textOf(node.code);
+        stmt->operands = program.arena.copy(operands);
+        return checkAssemblyText(*stmt, module->tree.source.tokens[node.code].range) && isGood ? stmt : nullptr;
+    }
+
+    static bool fitsRegister(const Type* type) {
+        const Type* lane = laneOf(type);
+        const uint64_t bits = type->is(TypeKind::Vector) ? type->length * lane->bits : lane->bits;
+        if (type->is(TypeKind::Vector)) {
+            return lane->isNumber() && (bits == 64 || bits == 128 || bits == 256 || bits == 512);
+        }
+        return type->is(TypeKind::Pointer) || type->isNullable() || type->is(TypeKind::Function) ||
+               ((type->isNumber() || type->is(TypeKind::Character)) && bits <= 64);
+    }
+
+    /// Whether every `{0}` stands for an operand.
+    bool checkAssemblyText(const Stmt& stmt, SourceRange range) {
+        for (size_t at = stmt.code.find('{'); at != std::string_view::npos; at = stmt.code.find('{', at + 1)) {
+            const std::optional<AssemblyReference> found = readReference(stmt.code, at);
+            if (found && (found->operand >= stmt.operands.size() || stmt.operands[found->operand].value == nullptr)) {
+                error(range, "there is no operand {} for this", stmt.code.substr(at, found->length));
+                return false;
+            }
+        }
+        return true;
     }
 
     Stmt* checkCallStatement(const CallStmt& node) {
@@ -6238,6 +6315,18 @@ private:
         if (name == "expect") {
             return checkExpect(node);
         }
+        if (name == "volatileRead" || name == "volatileWrite") {
+            return checkVolatile(node, name);
+        }
+        if (name == "uninitialized") {
+            if (callee.arguments.size() != 1 || !node.arguments.empty()) {
+                error(range, "write the type, as in 'uninitialized<[1024]uint8>()'");
+                return errorExpr(range);
+            }
+            requireUnsafe(range, name);
+            const Type* type = resolveValueType(callee.arguments[0], "this gives");
+            return type->isError() ? errorExpr(range) : make(ExprKind::Uninitialized, type, range);
+        }
         if (name == "typeName" || name == "typeInfo" || name == "embed" || name == "compileError") {
             return checkComptimeCall(node, callee, name);
         }
@@ -6446,6 +6535,38 @@ private:
         return isOffset ? make(ExprKind::Offset, type, range, pointer, count)
                         : make(ExprKind::MakeSlice, types.slice(type->element, type->isMutable), range,
                                pointer, count);
+    }
+
+    Expr* checkVolatile(const CallExpr& node, std::string_view name) {
+        const SourceRange range = rangeOf(&node);
+        const bool isRead = name == "volatileRead";
+        if (node.arguments.size() != (isRead ? 1u : 2u)) {
+            error(range, "'{}' takes a pointer{}", name, isRead ? "" : " and a value");
+            return errorExpr(range);
+        }
+        requireUnsafe(range, name);
+        Expr* pointer = settle(checkValue(node.arguments[0], nullptr));
+        const Type* type = pointer->type->is(TypeKind::Pointer) ? pointer->type->element : nullptr;
+        Expr* value = isRead ? nullptr : checkValue(node.arguments[1], type);
+        if (pointer->type->isError() || (value != nullptr && value->type->isError())) {
+            return errorExpr(range);
+        }
+        if (type == nullptr || (!isRead && !pointer->type->isMutable)) {
+            error(pointer->range, "'{}' needs {}, not {}", name, isRead ? "a pointer" : "a pointer that can be written through",
+                  quoted(pointer->type));
+            return errorExpr(range);
+        }
+        const bool isPlain = isNumeric(type) || type->is(TypeKind::Character) || type->is(TypeKind::Pointer) || type->isNullable();
+        if (!isPlain || (!isAbstract(type) && type->bits > 64)) {
+            errorWithHint(pointer->range, std::format("{} cannot be read or written in one step", quoted(type)),
+                          "use a number of up to 64 bits, a character or a pointer");
+            return errorExpr(range);
+        }
+        if (isRead) {
+            return make(ExprKind::VolatileRead, type, range, pointer);
+        }
+        value = coerce(value, type);
+        return value->kind == ExprKind::Error ? value : make(ExprKind::VolatileWrite, types.voidType, range, pointer, value);
     }
 
     static Expr* place(Expr* expr, SourceRange range) {

@@ -7,6 +7,7 @@
 #include <llvm/ADT/APSInt.h>
 
 #include <deque>
+#include <optional>
 #include <string>
 
 namespace crucio {
@@ -203,6 +204,9 @@ enum class ExprKind : uint8_t {
     Switch,   ///< Picks one of `branches` by the value of a
     Try,      ///< The value of result a, or leaves the function with its error
     Catch,    ///< The value of result a; or with its error in `local`, b or `body`
+    VolatileRead,  ///< *a, always and exactly once
+    VolatileWrite, ///< *a = b, always and exactly once
+    Uninitialized, ///< Memory as it happens to be
     Offset,   ///< Pointer a, moved by b elements
     MakeSlice, ///< Pointer a and length b
     CallMethod, ///< The method `index` of the interface pointer that is the first argument
@@ -270,7 +274,43 @@ enum class StmtKind : uint8_t {
     Break,    ///< Leaves `loop`
     Continue, ///< Goes on with `loop`
     Defer,    ///< Runs body when the block ends, or only after an error
+    Asm,      ///< `code` of the processor, with `operands`
 };
+
+/// What inline assembly reads, writes or changes.
+struct AssemblyOperand {
+    AsmOperand::Kind kind = AsmOperand::Kind::In;
+    std::string_view place;  ///< A register, "reg" for any, or "memory".
+    Expr* value = nullptr;   ///< A place, except for In. Null for Clobber.
+};
+
+/// `{1}` or `{1:w}` in inline assembly.
+struct AssemblyReference {
+    size_t operand = 0;
+    char modifier = 0; ///< The letter after the ':', or 0.
+    size_t length = 0; ///< Of the whole text.
+};
+
+/// Reads one that starts at a '{'. Other braces belong to the assembly.
+inline std::optional<AssemblyReference> readReference(std::string_view text, size_t start) {
+    AssemblyReference result;
+    size_t at = start + 1;
+    for (; at < text.size() && text[at] >= '0' && text[at] <= '9' && at < start + 4; ++at) {
+        result.operand = result.operand * 10 + static_cast<size_t>(text[at] - '0');
+    }
+    if (at == start + 1) {
+        return std::nullopt;
+    }
+    if (at + 1 < text.size() && text[at] == ':' && text[at + 1] >= 'a' && text[at + 1] <= 'z') {
+        result.modifier = text[at + 1];
+        at += 2;
+    }
+    if (at >= text.size() || text[at] != '}') {
+        return std::nullopt;
+    }
+    result.length = at + 1 - start;
+    return result;
+}
 
 struct Stmt {
     StmtKind kind = StmtKind::Block;
@@ -284,6 +324,8 @@ struct Stmt {
     Stmt* body = nullptr;
     Stmt* elseBody = nullptr;
     Stmt* loop = nullptr;    ///< Break and Continue.
+    std::string_view code;   ///< Asm.
+    List<AssemblyOperand> operands;
     BinaryOperator binary = BinaryOperator::Add;
     bool isCompound = false;
     bool isInclusive = false; ///< ForRange.

@@ -177,7 +177,7 @@ From tightest to loosest:
 
 ### 4.2 Arithmetic
 
-- Both sides must have the same type after the implicit conversions of 2.3. Mixing signed and unsigned values of the same width is an error.
+- Both sides must have the same type after the implicit conversions of 2.4. Mixing signed and unsigned values of the same width is an error.
 - `+`, `-`, `*`, unary `-` and `/` trap when the result does not fit. `/` and `%` trap when dividing by zero.
 - `+%`, `-%` and `*%` wrap around in every build mode.
 - Integer division rounds toward zero, and `%` has the sign of the left side.
@@ -1132,7 +1132,7 @@ val dependencies = [
 
 ### 18.1 Volatile access
 
-`volatileRead(p)` and `volatileWrite(p, value)` happen exactly as often and in the order written. Both are unsafe. There is no volatile type, because only the access is special.
+`volatileRead(p)` and `volatileWrite(p, value)` happen exactly as often and in the order written. Both are unsafe. There is no volatile type, because only the access is special. The value is a number of up to 64 bits, a character or a pointer.
 
 ### 18.2 Inline assembly
 
@@ -1154,7 +1154,11 @@ void writePort(uint16 port, uint8 value) {
 
 - `in` reads a value, `out` writes a mutable variable, `inout` does both, and `clobber` names something the code changes.
 - The text in brackets is a register, or `"reg"` to let the compiler choose. `{0}` stands for the first operand.
-- x86 code uses Intel syntax.
+- A value is a number of up to 64 bits, a character, a pointer, or a vector of 8, 16, 32 or 64 bytes. An operand without a fixed register is a floating-point register for real numbers and vectors, and a general one for everything else.
+- `clobber("memory")` says that the code reads or writes memory that no operand names. The flags always count as changed.
+- `{0:w}` picks another name of the same register with the letters that LLVM has for the processor. On ARM the name that fits the type is the default, as `w0` for `int32` and `x0` for `int64`.
+- x86 code uses Intel syntax. Several lines are easiest to write between `"""`.
+- Unknown instructions and registers are reported when the object file is made.
 - Assembly cannot run at compile time.
 
 ### 18.3 Without an operating system

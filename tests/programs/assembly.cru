@@ -1,0 +1,90 @@
+// Inline assembly, volatile access and memory without a value.
+import std.console;
+
+struct Device { uint32 status; uint32 data; *int32 place; }
+int32 number = 5;
+
+uint64 addAll(uint64 a, uint64 b, uint64 c) {
+    var uint64 sum = a;
+    comptime if (target.architecture == .X64) {
+        unsafe asm("add {0}, {1}\nadd {0}, {2}") { inout("reg") sum, in("reg") b, in("reg") c };
+    } else {
+        unsafe asm("add {0}, {0}, {1}\nadd {0}, {0}, {2}") { inout("reg") sum, in("reg") b, in("reg") c };
+    }
+    return sum;
+}
+
+int32 parts(int32 a, *var int32 rest) {
+    var int32 quotient = 0;
+    comptime if (target.architecture == .X64) {
+        unsafe {
+            asm("cdq\nidiv {3}") { in("eax") a, out("eax") quotient, out("edx") *rest, in("reg") 7, clobber("memory") };
+        }
+    } else {
+        unsafe asm("""sdiv {0}, {1}, {2}
+                     msub {3}, {0}, {2}, {1}""") { out("reg") quotient, in("reg") a, in("reg") 7, out("reg") *rest };
+    }
+    return quotient;
+}
+
+float64 product(float64 a, float32 b, uint8 small) {
+    var float64 result = a;
+    var uint8 low = small;
+    comptime if (target.architecture == .X64) {
+        unsafe asm("mulsd {0}, {1}") { inout("reg") result, in("reg") cast<float64>(b) };
+        unsafe asm("inc {0}") { inout("reg") low };
+    } else {
+        unsafe asm("fmul {0}, {0}, {1}") { inout("reg") result, in("reg") cast<float64>(b) };
+        unsafe asm("add {0}, {0}, #1") { inout("reg") low };
+    }
+    return result + cast<float64>(low);
+}
+
+vector<int32, 4> addVectors(vector<int32, 4> a, vector<int32, 4> b) {
+    var vector<int32, 4> result = a;
+    comptime if (target.architecture == .X64) {
+        unsafe asm("paddd {0}, {1}") { inout("reg") result, in("reg") b };
+    } else {
+        unsafe asm("add {0}.4s, {0}.4s, {1}.4s") { inout("reg") result, in("reg") b };
+    }
+    return result;
+}
+
+int32 readThrough(*int32 place) {
+    var int32 result = 0;
+    comptime if (target.architecture == .X64) {
+        unsafe asm("mov {0}, dword ptr [{1}]") { out("reg") result, in("reg") place };
+    } else {
+        unsafe asm("ldr {0}, [{1}]") { out("reg") result, in("reg") place };
+    }
+    return result;
+}
+
+void main() {
+    console.printLine("{addAll(1, 20, 300)}"); // prints: 321
+    var rest = 0;
+    val quotient = parts(-100, &var rest);
+    console.printLine("{quotient} {rest}"); // prints: -14 -2
+    console.printLine("{product(2.5, 3, 1)}"); // prints: 9.5
+    val v = addVectors([1, 2, 3, 4], [10, 20, 30, 40]);
+    console.printLine("{v[0]} {v[3]}"); // prints: 11 44
+    console.printLine("{readThrough(&number)}"); // prints: 5
+    unsafe asm("nop");
+
+    var device = Device { status = 1, data = 2, place = &number };
+    unsafe {
+        volatileWrite(&var device.status, 7);
+        volatileWrite(&var device.data, volatileRead(&device.status) + 1);
+        console.printLine("{volatileRead(&device.data)} {*volatileRead(&device.place)}"); // prints: 8 5
+    }
+    var buffer = unsafe uninitialized<[64]uint8>();
+    buffer[3] = 9;
+    var count = unsafe uninitialized<int32>();
+    count = 4;
+    console.printLine("{buffer[3]} {count} {comptime filled()}"); // prints: 9 4 6
+}
+int32 filled() {
+    var [4]int32 numbers = unsafe uninitialized<[4]int32>();
+    for (i in 0..4) { numbers[i] = cast<int32>(i) * 2; }
+    return numbers[3];
+}

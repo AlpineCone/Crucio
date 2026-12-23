@@ -433,6 +433,9 @@ private:
             return isRunning() ? Value{.data = slice.slice().first} : Value{};
         }
         case ExprKind::MakeSlice: return makeSlice(expr);
+        case ExprKind::VolatileRead:
+        case ExprKind::VolatileWrite: fail(expr->range, "hardware cannot be reached while compiling"); return {};
+        case ExprKind::Uninitialized: return garbage(type);
         case ExprKind::Offset: fail(expr->range, "pointers cannot be moved while compiling"); return {};
         case ExprKind::Unary: return unary(expr);
         case ExprKind::Binary: {
@@ -1267,6 +1270,7 @@ private:
             break;
         }
         case StmtKind::Assign: assign(stmt); break;
+        case StmtKind::Asm: fail(stmt->range, "inline assembly cannot run while compiling"); break;
         case StmtKind::Expr: eval(stmt->value); break;
         case StmtKind::If: {
             const Value condition = eval(stmt->value);

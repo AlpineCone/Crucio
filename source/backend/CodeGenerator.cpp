@@ -7,6 +7,9 @@
 #include <llvm/Analysis/LoopAnalysisManager.h>
 #include <llvm/BinaryFormat/Dwarf.h>
 #include <llvm/IR/DIBuilder.h>
+#include <llvm/IR/DiagnosticInfo.h>
+#include <llvm/IR/DiagnosticPrinter.h>
+#include <llvm/IR/InlineAsm.h>
 #include <llvm/IR/IRBuilder.h>
 #include <llvm/IR/LegacyPassManager.h>
 #include <llvm/IR/MDBuilder.h>
@@ -52,6 +55,9 @@ bool isAggregate(const Type* type) {
 const Type* withoutEnum(const Type* type) {
     return type->is(TypeKind::Enum) && !type->enumeration->hasPayload ? type->enumeration->tag : type;
 }
+
+/// The metadata that lists where each piece of inline assembly stands.
+constexpr const char* assemblyPlaces = "crucio.assembly";
 
 bool hasValue(const Type* type) { return !type->is(TypeKind::Void) && !type->is(TypeKind::Never); }
 
@@ -1159,6 +1165,13 @@ private:
             value(expr);
             return;
         }
+        if (expr->kind == ExprKind::Uninitialized) {
+            if (mode == BuildMode::Debug) {
+                // Makes mistakes easier to notice.
+                builder.CreateMemSet(to, builder.getInt8(0xAA), sizeOf(expr->type), alignmentAt(to, expr->type));
+            }
+            return;
+        }
         if (!isAggregate(expr->type)) {
             store(value(expr), to, expr->type);
             return;
@@ -1392,6 +1405,21 @@ private:
         case ExprKind::SliceOf: return sliceOf(expr);
         case ExprKind::Length: return builder.CreateExtractValue(value(expr->a), 1);
         case ExprKind::Data: return builder.CreateExtractValue(value(expr->a), 0);
+        case ExprKind::VolatileRead: {
+            Value* pointer = value(expr->a);
+            return builder.CreateAlignedLoad(lower(type), pointer, alignment(type), true);
+        }
+        case ExprKind::VolatileWrite: {
+            Value* pointer = value(expr->a);
+            Value* number = value(expr->b);
+            builder.CreateAlignedStore(number, pointer, alignment(expr->b->type), true);
+            return nullptr;
+        }
+        case ExprKind::Uninitialized: {
+            Value* slot = allocate(type);
+            into(expr, slot);
+            return builder.CreateFreeze(load(type, slot));
+        }
         case ExprKind::Offset: {
             Value* pointer = value(expr->a);
             Value* count = value(expr->b);
@@ -2236,6 +2264,7 @@ private:
             break;
         }
         case StmtKind::Assign: assign(stmt); break;
+        case StmtKind::Asm: assembly(stmt); break;
         case StmtKind::Expr:
             isAggregate(stmt->value->type) ? static_cast<void>(address(stmt->value))
                                            : static_cast<void>(value(stmt->value));
@@ -2316,6 +2345,128 @@ private:
         }
         // The new value may be made from the old one.
         copy(to, address(stmt->value), type);
+    }
+
+    /// The class of registers that "reg" stands for, or one register.
+    std::string constraint(const AssemblyOperand& operand) {
+        if (operand.place != "reg") {
+            return std::format("{{{}}}", operand.place);
+        }
+        const bool isReal = operand.value->type->is(TypeKind::Vector) || operand.value->type->is(TypeKind::Float);
+        return !isReal ? "r" : module->getTargetTriple().isX86() ? "x" : "w";
+    }
+
+    void assembly(const Stmt* stmt) {
+        const bool isX86 = module->getTargetTriple().isX86();
+        // Small integers get a whole register on ARM, as C does it.
+        const auto registerType = [&](const Type* type) {
+            const bool isSmall = !isX86 && (type->is(TypeKind::Integer) || type->is(TypeKind::Character)) && type->bits < 32;
+            return isSmall ? builder.getInt32Ty() : lower(type);
+        };
+        const auto widenedTo = [&](Value* value, const Type* type) {
+            llvm::Type* wanted = registerType(type);
+            return wanted == value->getType() ? value : builder.CreateIntCast(value, wanted, type->isSigned);
+        };
+        std::vector<std::string> outputs;
+        std::vector<std::string> inputs;
+        std::vector<std::string> changed;
+        std::vector<llvm::Type*> results;
+        std::vector<Value*> arguments;
+        std::vector<std::pair<Value*, const Type*>> places;
+        // LLVM counts the outputs first.
+        std::vector<size_t> numbers(stmt->operands.size());
+        size_t outputCount = 0;
+        for (const AssemblyOperand& operand : stmt->operands) {
+            outputCount += operand.kind == AsmOperand::Kind::Out || operand.kind == AsmOperand::Kind::InOut;
+        }
+        for (size_t i = 0; i < stmt->operands.size(); ++i) {
+            const AssemblyOperand& operand = stmt->operands[i];
+            if (operand.kind == AsmOperand::Kind::Clobber) {
+                changed.push_back(std::format("~{{{}}}", operand.place));
+                continue;
+            }
+            const Type* type = operand.value->type;
+            if (operand.kind == AsmOperand::Kind::In) {
+                numbers[i] = outputCount + inputs.size();
+                inputs.push_back(constraint(operand));
+                arguments.push_back(widenedTo(value(operand.value), type));
+                continue;
+            }
+            numbers[i] = outputs.size();
+            Value* place = address(operand.value);
+            places.emplace_back(place, type);
+            results.push_back(registerType(type));
+            // The code may write an output before it has read all inputs. Who names
+            // the registers knows whether that matters.
+            outputs.push_back((operand.kind == AsmOperand::Kind::Out && operand.place == "reg" ? "=&" : "=") + constraint(operand));
+        }
+        for (size_t i = 0; i < stmt->operands.size(); ++i) {
+            if (stmt->operands[i].kind == AsmOperand::Kind::InOut) {
+                const auto& [place, type] = places[numbers[i]];
+                inputs.push_back(std::to_string(numbers[i]));
+                arguments.push_back(widenedTo(load(type, place), type));
+            }
+        }
+        for (const char* flags : {"dirflag", "fpsr", "flags"}) {
+            if (isX86) {
+                changed.push_back(std::format("~{{{}}}", flags));
+            }
+        }
+        if (!isX86) {
+            changed.emplace_back("~{cc}");
+        }
+        std::string constraints;
+        for (const auto* list : {&outputs, &inputs, &changed}) {
+            for (const std::string& each : *list) {
+                constraints += (constraints.empty() ? "" : ",") + each;
+            }
+        }
+        std::vector<llvm::Type*> parameters;
+        for (const Value* argument : arguments) {
+            parameters.push_back(argument->getType());
+        }
+        llvm::Type* result = results.empty()       ? builder.getVoidTy()
+                             : results.size() == 1 ? results[0]
+                                                   : llvm::StructType::get(context, results);
+        llvm::InlineAsm* instructions = llvm::InlineAsm::get(llvm::FunctionType::get(result, parameters, false),
+                                                     assemblyText(stmt, numbers, isX86), constraints, true, false,
+                                                     isX86 ? llvm::InlineAsm::AD_Intel : llvm::InlineAsm::AD_ATT);
+        setLocation(stmt->range);
+        llvm::CallInst* call = builder.CreateCall(instructions, arguments);
+        // Errors in the code come up when the object file is written.
+        llvm::NamedMDNode* known = module->getOrInsertNamedMetadata(assemblyPlaces);
+        call->setMetadata("srcloc", llvm::MDNode::get(context, llvm::ConstantAsMetadata::get(builder.getInt64(known->getNumOperands() + 1))));
+        const LineColumn where = current->file->lineColumn(stmt->range.begin);
+        known->addOperand(llvm::MDNode::get(context, llvm::MDString::get(context, std::format("{}:{}:{}", current->file->path(), where.line, where.column))));
+        for (size_t i = 0; i < places.size(); ++i) {
+            const auto& [place, type] = places[i];
+            Value* made = results.size() == 1 ? call : builder.CreateExtractValue(call, static_cast<unsigned>(i));
+            store(made->getType() == lower(type) ? made : builder.CreateTrunc(made, lower(type)), place, type);
+        }
+    }
+
+    /// The code with its operands as LLVM writes them.
+    static std::string assemblyText(const Stmt* stmt, const std::vector<size_t>& numbers, bool isX86) {
+        std::string text;
+        for (size_t at = 0; at < stmt->code.size(); ++at) {
+            const char letter = stmt->code[at];
+            const std::optional<AssemblyReference> found = letter == '{' ? readReference(stmt->code, at) : std::nullopt;
+            if (!found) {
+                text += letter == '$' ? "$$" : std::string(1, letter);
+                continue;
+            }
+            const Type* type = stmt->operands[found->operand].value->type;
+            // ARM has several names for a register, one for each size.
+            const char natural = isX86 || type->is(TypeKind::Vector) || type->is(TypeKind::Pointer) || type->isNullable() ? '\0'
+                                 : type->is(TypeKind::Float) ? (type->bits == 16 ? 'h' : type->bits == 32 ? 's' : 'd')
+                                 : type->bits <= 32 && type->bits != 0 ? 'w'
+                                                                       : '\0';
+            const char modifier = found->modifier != 0 ? found->modifier : natural;
+            text += modifier == '\0' ? std::format("${{{}}}", numbers[found->operand])
+                                     : std::format("${{{}:{}}}", numbers[found->operand], modifier);
+            at += found->length - 1;
+        }
+        return text;
     }
 
     void giveBack(const Stmt* stmt) {
@@ -2455,6 +2606,48 @@ void optimize(llvm::Module& module, llvm::TargetMachine& target, BuildMode mode)
     pipeline.run(module, modules);
 }
 
+/// The errors that LLVM finds in inline assembly.
+struct AssemblyErrors {
+    const llvm::Module& module;
+    std::string text{};
+};
+
+class AssemblyHandler : public llvm::DiagnosticHandler {
+public:
+    explicit AssemblyHandler(AssemblyErrors& errors) : errors(errors) {}
+
+    bool handleDiagnostics(const llvm::DiagnosticInfo& information) override {
+        if (information.getSeverity() != llvm::DS_Error) {
+            return true;
+        }
+        uint64_t cookie = 0;
+        std::string message;
+        if (const auto* source = llvm::dyn_cast<llvm::DiagnosticInfoSrcMgr>(&information)) {
+            cookie = source->getLocCookie();
+            message = source->getSMDiag().getMessage().str();
+        } else {
+            if (const auto* inlined = llvm::dyn_cast<llvm::DiagnosticInfoInlineAsm>(&information)) {
+                cookie = inlined->getLocCookie();
+            }
+            llvm::raw_string_ostream stream(message);
+            llvm::DiagnosticPrinterRawOStream printer(stream);
+            information.print(printer);
+        }
+        const llvm::NamedMDNode* places = errors.module.getNamedMetadata(assemblyPlaces);
+        if (places != nullptr && cookie > 0 && cookie <= places->getNumOperands()) {
+            const auto* place = llvm::cast<llvm::MDString>(places->getOperand(static_cast<unsigned>(cookie - 1))->getOperand(0));
+            message = std::format("in the assembly at {}: {}", std::string_view(place->getString()), message);
+        }
+        if (errors.text.find(message) == std::string::npos) { // Code can be there several times.
+            errors.text += (errors.text.empty() ? "" : "\n") + message;
+        }
+        return true;
+    }
+
+private:
+    AssemblyErrors& errors;
+};
+
 } // namespace
 
 std::unique_ptr<llvm::TargetMachine> createTarget(const TargetOptions& options, std::string& problem) {
@@ -2534,8 +2727,15 @@ bool writeObject(llvm::Module& module, llvm::TargetMachine& target, const std::s
         problem = "this target cannot write object files";
         return false;
     }
+    // Inline assembly is read only now.
+    AssemblyErrors errors{module, {}};
+    module.getContext().setDiagnosticHandler(std::make_unique<AssemblyHandler>(errors));
     passes.run(module);
     stream.close();
+    if (!errors.text.empty()) {
+        problem = errors.text;
+        return false;
+    }
     if (stream.has_error()) {
         problem = std::format("cannot write '{}': {}", path, stream.error().message());
         stream.clear_error();

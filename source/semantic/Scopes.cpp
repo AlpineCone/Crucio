@@ -342,6 +342,8 @@ private:
         case ExprKind::Data:
         case ExprKind::Never:
         case ExprKind::Fill: return visit(expr->a);
+        case ExprKind::VolatileRead: visit(expr->a); return unscoped;
+        case ExprKind::VolatileWrite: visit(expr->a); visit(expr->b); return unscoped;
         case ExprKind::Offset:
         case ExprKind::MakeSlice: {
             const Reach result = visit(expr->a);
@@ -667,6 +669,15 @@ private:
                 visit(stmt->value);
             } else {
                 store(stmt->target, stmt->value, stmt->inUnsafe);
+            }
+            break;
+        case StmtKind::Asm:
+            for (const AssemblyOperand& operand : stmt->operands) {
+                if (operand.kind == AsmOperand::Kind::In) {
+                    visit(operand.value);
+                } else if (operand.value != nullptr) {
+                    placeOf(operand.value);
+                }
             }
             break;
         case StmtKind::ForEach: {
