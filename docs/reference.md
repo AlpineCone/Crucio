@@ -992,6 +992,7 @@ pub extern "C" int32 crucioAdd(int32 a, int32 b) {
 - `extern "C"` without a body declares a C function, and with a body makes a Crucio function callable from C.
 - Structs, unions and vectors go to and from C by value as well, also through function pointers and in place of `...`. An array goes only inside a struct, as in C. C has no type for slices, results, enums with data and optionals other than those of pointers, so a function that C calls cannot have them.
 - Vector types such as `__m128` are the vectors of 2.3. The intrinsics that are functions can be called. Those that are macros cannot.
+- A bit-field is a field like others, except that it has no address. Storing a number that does not fit in its bits stops the program in the modes with checks.
 - Function-like macros, bit-field addresses and inline assembly are not imported. Using such a name gives an error that says why.
 - C++ headers are not read in the first version, except for what they declare as `extern "C"`. `.c` and `.cpp` files can be compiled into the same program.
 

@@ -81,7 +81,16 @@ class Record:
                 given.append(f"{field} = {value}")
                 self.unsafe = True
             elif choice < 0.52 and kind == "struct":
-                members.append(f"unsigned {field} : {r.randint(1, 31)};")
+                bits, scalar = r.choice([(32, "unsigned"), (32, "int"), (64, "long long"), (16, "unsigned short"), (1, "_Bool")])
+                width = r.randint(1, bits)
+                value = {"_Bool": r.choice(["true", "false"]), "int": str(r.randint(-(1 << width - 1), (1 << width - 1) - 1)),
+                         "long long": str(r.randint(-(1 << width - 1) + (width == 64), (1 << width - 1) - 1))}.get(
+                    scalar, str(r.randint(0, (1 << width) - 1)))
+                if r.random() < 0.2:
+                    members.append(f"unsigned : {r.randint(0, 9)};")
+                members.append(f"{scalar} {field} : {width};")
+                self.leaves.append((field, value))
+                given.append(f"{field} = {value}")
             else:
                 scalar = r.choice(list(SCALARS))
                 value = SCALARS[scalar](r)

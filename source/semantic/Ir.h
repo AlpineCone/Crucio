@@ -54,6 +54,8 @@ struct Field {
     bool isEscaping = false; ///< Has `@escapes`: holds only pointers to what lives always.
     uint64_t offset = 0;   ///< Known when `isPlaced` is set.
     bool isShared = false; ///< In a union: other fields use the same memory.
+    unsigned bitCount = 0; ///< Of a bit-field of C. 0 for all others.
+    unsigned firstBit = 0; ///< In the byte at `offset`.
 };
 
 /// What stands for a parameter of generic code. Exactly one of the two is set.
@@ -283,6 +285,21 @@ struct AssemblyOperand {
     std::string_view place;  ///< A register, "reg" for any, or "memory".
     Expr* value = nullptr;   ///< A place, except for In. Null for Clobber.
 };
+
+/// The bit-field that this place is, or null.
+inline const Field* bitFieldOf(const Expr* place) {
+    if (place->kind != ExprKind::Field || !place->a->type->is(TypeKind::Struct)) {
+        return nullptr;
+    }
+    const Field& field = place->a->type->structure->fields[place->index];
+    return field.bitCount != 0 ? &field : nullptr;
+}
+
+/// Whether a bit-field can hold a number.
+inline bool fitsBits(const llvm::APSInt& value, const Field& field) {
+    return field.type->isSigned ? value.getSignificantBits() <= field.bitCount
+                                : !value.isNegative() && value.getActiveBits() <= field.bitCount;
+}
 
 /// `{1}` or `{1:w}` in inline assembly.
 struct AssemblyReference {

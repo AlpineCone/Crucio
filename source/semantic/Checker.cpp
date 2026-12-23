@@ -3516,6 +3516,9 @@ private:
         stmt->target = target;
         if (!node.isCompound) {
             stmt->value = coerce(checkValue(node.value, target->type), target->type);
+            if (const Field* field = bitFieldOf(target)) {
+                checkBits(*field, stmt->value);
+            }
             return stmt;
         }
         stmt->isCompound = true;
@@ -3574,7 +3577,7 @@ private:
                 const Node* const outer = std::exchange(assignedNode, operand.kind == AsmOperand::Kind::Out ? operand.value : nullptr);
                 made.value = checkPlace(operand.value);
                 assignedNode = outer;
-                isGood &= requireMutable(made.value, "assign to");
+                isGood &= requireMutable(made.value, "assign to") && requireAligned(made.value);
             }
             if (made.value != nullptr && made.value->kind != ExprKind::Error) {
                 const Type* type = made.value->type;
@@ -4494,12 +4497,27 @@ private:
 
     /// Reports a pointer into a packed struct. All pointers are aligned.
     bool requireAligned(const Expr* place) {
+        if (const Field* field = bitFieldOf(place)) {
+            errorWithHint(place->range, std::format("the bit-field '{}' has no address", field->name),
+                          "copy it into a variable first");
+            return false;
+        }
         if (isAlignedPlace(place)) {
             return true;
         }
         errorWithHint(place->range, std::format("a pointer to {} must be aligned, and this place in a packed struct is not",
                                                 quoted(place->type)),
                       "copy it into a variable first");
+        return false;
+    }
+
+    /// Reports a known number that a bit-field cannot hold. The program checks
+    /// all others when it runs.
+    bool checkBits(const Field& field, const Expr* value) {
+        if (field.bitCount == 0 || value->kind != ExprKind::Integer || fitsBits(*value->integer, field)) {
+            return true;
+        }
+        error(value->range, "{} does not fit in the {} bits of '{}'", llvm::toString(*value->integer, 10), field.bitCount, field.name);
         return false;
     }
 
@@ -7365,9 +7383,15 @@ private:
                 error(rangeOf(item.name), "the field '{}' is given twice", item.name.text);
                 good = false;
             }
+            if (!checkBits(*found, value)) {
+                good = false;
+            }
+            const auto firstBit = [](const Field& field) { return field.offset * 8 + field.firstBit; };
+            const auto endBit = [&](const Field& field) {
+                return firstBit(field) + (field.bitCount != 0 ? field.bitCount : layoutOf(field.type).size * 8);
+            };
             for (size_t i = 0; found->isShared && i < fields.size(); ++i) {
-                if (given[i] != nullptr && i != index && fields[i].offset < found->offset + layoutOf(found->type).size &&
-                    found->offset < fields[i].offset + layoutOf(fields[i].type).size) {
+                if (given[i] != nullptr && i != index && firstBit(fields[i]) < endBit(*found) && firstBit(*found) < endBit(fields[i])) {
                     error(rangeOf(item.name), "'{}' and '{}' share the same memory, so only one can be given",
                           fields[i].name, found->name);
                     good = false;

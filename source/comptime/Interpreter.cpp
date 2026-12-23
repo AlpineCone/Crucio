@@ -466,7 +466,7 @@ private:
             std::ranges::stable_sort(order, {}, [&](size_t i) { return expr->items[i]->range.begin; });
             for (const size_t i : order) {
                 parts[i] = eval(expr->items[i]);
-                if (!isRunning()) {
+                if (!isRunning() || !checkBits(type->structure->fields[i], parts[i], expr->items[i]->range)) {
                     return {};
                 }
             }
@@ -1374,6 +1374,15 @@ private:
         frame->temporaries.resize(first);
     }
 
+    /// Whether a value fits, if this is a bit-field.
+    bool checkBits(const Field& field, const Value& value, SourceRange range) {
+        if (field.bitCount == 0 || fitsBits(value.number(), field)) {
+            return true;
+        }
+        fail(range, std::format("the value does not fit in the {} bits of '{}'", field.bitCount, field.name));
+        return false;
+    }
+
     void assign(const Stmt* stmt) {
         const Reference to = place(stmt->target);
         if (!isRunning()) {
@@ -1390,6 +1399,9 @@ private:
         }
         if (to.object->global != nullptr) {
             fail(stmt->range, "a global cannot be changed while compiling");
+            return;
+        }
+        if (const Field* field = bitFieldOf(stmt->target); field != nullptr && !checkBits(*field, value, stmt->range)) {
             return;
         }
         replace(*to.object, *to.place, std::move(value));

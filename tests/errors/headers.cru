@@ -21,8 +21,9 @@ void main() {
     _ = c.Event { type = 1, whole = 2 };   // error: 'type' and 'whole' share the same memory
     _ = c.Tagged { number = 1, low = 2 };
     _ = c.Tagged { number = 1, real = 2 }; // error: 'number' and 'real' share the same memory
-    _ = c.Flags {}.a;                      // error: the field 'a' cannot be used: bit-fields are not supported yet
-    _ = c.Flags { a = 1 };                 // error: the field 'a' cannot be used: bit-fields are not supported yet
+    val flags = c.Flags {};
+    _ = &flags.a;                           // error: the bit-field 'a' has no address
+    _ = c.Flags { a = 8 };                 // error: 8 does not fit in the 3 bits of 'a'
     _ = event == event;                    // error: does not work on
     var int32 x = 1;
     val pointer = unsafe c.hide(&var x);
@@ -45,3 +46,11 @@ void main() {
     _ = crammed.more[..];                  // error on Unix: a pointer to
     _ = &crammed.kind;
 }
+
+uint32 tooLarge(uint32 number) {
+    var flags = c.Flags { b = number };
+    flags.b += 1;
+    return flags.b;
+}
+uint32 computed = comptime tooLarge(31);    // error: the value does not fit in the 5 bits of 'b'
+uint32 literal = comptime tooLarge(32);     // error: the value does not fit in the 5 bits of 'b'

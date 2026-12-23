@@ -1043,6 +1043,30 @@ private:
         }
         return place;
     }
+    /// The bytes that a bit-field touches, as one number, and where they are.
+    std::pair<llvm::IntegerType*, Value*> bytesOf(const Field& field, Value* base) {
+        const unsigned bytes = (field.firstBit + field.bitCount + 7) / 8;
+        return {builder.getIntNTy(bytes * 8), builder.CreateConstInBoundsGEP1_64(builder.getInt8Ty(), base, field.offset)};
+    }
+    Value* loadBits(const Field& field, Value* base) {
+        const auto [whole, place] = bytesOf(field, base);
+        Value* bits = builder.CreateLShr(builder.CreateAlignedLoad(whole, place, llvm::Align(1)), field.firstBit);
+        return builder.CreateIntCast(builder.CreateTrunc(bits, builder.getIntNTy(field.bitCount)), lower(field.type), field.type->isSigned);
+    }
+    void storeBits(Value* value, const Field& field, Value* base, SourceRange range) {
+        const auto [whole, place] = bytesOf(field, base);
+        Value* bits = builder.CreateIntCast(value, builder.getIntNTy(field.bitCount), false);
+        setLocation(range);
+        if (value->getType()->getIntegerBitWidth() > field.bitCount) {
+            require(builder.CreateICmpEQ(builder.CreateIntCast(bits, value->getType(), field.type->isSigned), value), range,
+                    std::format("the value does not fit in the {} bits of '{}'", field.bitCount, field.name));
+        }
+        const APInt mask = APInt::getBitsSet(whole->getBitWidth(), field.firstBit, field.firstBit + field.bitCount);
+        Value* others = builder.CreateAnd(builder.CreateAlignedLoad(whole, place, llvm::Align(1)), llvm::ConstantInt::get(context, ~mask));
+        Value* moved = builder.CreateShl(builder.CreateZExt(bits, whole), field.firstBit);
+        builder.CreateAlignedStore(builder.CreateOr(others, moved), place, llvm::Align(1));
+    }
+
     /// `type` is that of the element.
     Value* element(const Type* type, Value* base, Value* index) {
         return withAlignment(builder.CreateInBoundsGEP(lower(type), base, index), type, alignmentAt(base, type));
@@ -1137,10 +1161,21 @@ private:
             const List<Field> known = expr->type->structure->fields;
             if (expr->type->structure->hasOwnLayout) {
                 std::vector<Part> parts;
+                std::map<uint64_t, uint8_t> bytes;
                 for (size_t i = 0; i < expr->items.size(); ++i) {
-                    if (expr->items[i] != nullptr) {
+                    if (expr->items[i] != nullptr && known[i].bitCount != 0) {
+                        // Bit-fields can share a byte.
+                        const APInt number = llvm::cast<llvm::ConstantInt>(constant(expr->items[i]))->getValue().zextOrTrunc(known[i].bitCount);
+                        for (unsigned bit = 0; bit < known[i].bitCount; ++bit) {
+                            const unsigned at = known[i].firstBit + bit;
+                            bytes[known[i].offset + at / 8] |= static_cast<uint8_t>(number[bit] ? 1u << (at % 8) : 0u);
+                        }
+                    } else if (expr->items[i] != nullptr) {
                         parts.push_back({known[i].offset, constant(expr->items[i])});
                     }
+                }
+                for (const auto& [offset, byte] : bytes) {
+                    parts.push_back({offset, builder.getInt8(byte)});
                 }
                 std::ranges::stable_sort(parts, {}, &Part::offset);
                 return compose(parts, layout.getTypeAllocSize(type));
@@ -1407,7 +1442,11 @@ private:
             }
             std::ranges::stable_sort(order, {}, [&](unsigned i) { return expr->items[i]->range.begin; });
             for (const unsigned i : order) {
-                into(expr->items[i], member(type, to, i));
+                if (const Field& field = type->structure->fields[i]; field.bitCount != 0) {
+                    storeBits(value(expr->items[i]), field, to, expr->items[i]->range);
+                } else {
+                    into(expr->items[i], member(type, to, i));
+                }
             }
             return;
         }
@@ -1581,6 +1620,9 @@ private:
         case ExprKind::Element:
         case ExprKind::SliceElement:
         case ExprKind::Temporary: {
+            if (const Field* field = bitFieldOf(expr)) {
+                return loadBits(*field, address(expr->a));
+            }
             Value* place = address(expr);
             return load(type, place);
         }
@@ -2265,7 +2307,12 @@ private:
         switch (type->kind) {
         case TypeKind::Struct:
             for (unsigned i = 0; i < type->structure->fields.size(); ++i) {
-                compare(type->structure->fields[i].type, member(type, left, i), member(type, right, i));
+                const Field& field = type->structure->fields[i];
+                if (field.bitCount != 0) {
+                    check(builder.CreateICmpEQ(loadBits(field, left), loadBits(field, right)));
+                } else {
+                    compare(field.type, member(type, left, i), member(type, right, i));
+                }
             }
             break;
         case TypeKind::Array: elements(type->element, left, right, size(type->length)); break;
@@ -2560,6 +2607,17 @@ private:
 
     void assign(const Stmt* stmt) {
         const Type* type = stmt->target->type;
+        if (const Field* field = bitFieldOf(stmt->target)) {
+            Value* base = address(stmt->target->a);
+            Value* old = stmt->isCompound ? loadBits(*field, base) : nullptr;
+            Value* made = value(stmt->value);
+            setLocation(stmt->range);
+            if (stmt->isCompound) {
+                made = binary(stmt->binary, type, old, stmt->value, made, stmt->range);
+            }
+            storeBits(made, *field, base, stmt->range);
+            return;
+        }
         // The place is found first, as it is written first.
         Value* to = address(stmt->target);
         if (stmt->isCompound) {

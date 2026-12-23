@@ -1,0 +1,36 @@
+// The bit-fields of C structs.
+import c "parts/bits.h" as c;
+import std.console;
+
+c.Bits kept = c.Bits { low = 5, isOn = true, signed_ = -3, wide = (1 << 40) - 1 };
+c.Bits inComptime = comptime changed(kept);
+
+c.Bits changed(c.Bits start) {
+    var bits = start;
+    bits.low += 2;
+    bits.signed_ = -bits.signed_;
+    bits.isOn = !bits.isOn;
+    return bits;
+}
+void show(c.Bits bits) { console.printLine("{bits.low} {bits.isOn} {bits.signed_} {bits.wide} {bits.after}"); }
+
+void main() {
+    show(kept); // prints: 5 true -3 1099511627775 0
+    show(inComptime); // prints: 7 false 3 1099511627775 0
+    var bits = changed(kept);
+    show(bits); // prints: 7 false 3 1099511627775 0
+    val pointer = &var bits;
+    pointer.wide -= 1;
+    pointer.after = 9;
+    pointer.signed_ = -8;
+    show(bits); // prints: 7 false -8 1099511627774 9
+    console.printLine("{c.sumOfBits(bits)}"); // prints: 1099511627782
+    console.printLine("{kept == inComptime} {changed(kept) == inComptime}"); // prints: false true
+    var list = [bits, kept];
+    for (*var item in &var list) { item.low = 1; }
+    console.printLine("{list[0].low} {list[1].low} {list[1].signed_}"); // prints: 1 1 -3
+    val packet = c.Packet { version = 4, length = 5, total = 0xABC };
+    console.printLine("{unsafe packet.first} {unsafe packet.version}"); // prints: 69 4
+    comptime for (field in typeInfo<c.Bits>().fields) { console.print("{field.name} "); }
+    console.printLine(""); // prints: low isOn signed_ wide after
+}

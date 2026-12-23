@@ -363,19 +363,22 @@ private:
             const std::string_view name = member->getIdentifier() != nullptr ? view(member->getName()) : "";
             std::string problem;
             const Type* type = nullptr;
-            if (member->isBitField()) {
-                problem = "bit-fields are not supported yet";
-            } else {
-                type = map(member->getType(), problem);
+            if (member->isUnnamedBitField()) {
+                continue;
             }
+            type = map(member->getType(), problem);
             if (type == nullptr) {
                 info.hidden[name] = problem;
-                info.hidesPointer |= !member->isBitField();
+                info.hidesPointer = true;
                 continue;
             }
             Field field{.name = name, .type = type, .isPublic = true};
             field.offset = offset;
             field.isShared = isShared;
+            if (member->isBitField()) {
+                field.bitCount = member->getBitWidthValue();
+                field.firstBit = static_cast<unsigned>(bit % 8);
+            }
             fields.push_back(field);
         }
     }
@@ -410,7 +413,7 @@ private:
         Layout whole{0, 1};
         for (const Field& field : fields) {
             const Layout layout = layoutOf(field.type);
-            if (field.isShared || padded(whole.size, layout.alignment) != field.offset) {
+            if (field.isShared || field.bitCount != 0 || padded(whole.size, layout.alignment) != field.offset) {
                 return false;
             }
             whole.size = field.offset + layout.size;
