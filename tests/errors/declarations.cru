@@ -44,4 +44,6 @@ struct Outer { Late late = Late {}; Inner inner = Inner {}; }
 struct Late { int32 y = 6; }
 Outer outer = Outer {};
 int32 useAll() { return list[0] + count + outer.late.y; }
+extern "Rust" int32 abs(int32 x);                // error: 'extern' needs "C" here, and not "Rust"
+extern "" { int32 readNumber(); }                // error: 'extern' needs "C" here
 int32 main(int32 x) { return x; }                 // error: 'main' takes no parameters

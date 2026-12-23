@@ -460,11 +460,22 @@ private:
         }
     }
 
+    /// The text after `extern`. No other language has its rules here.
+    void checkLanguage(uint32_t token) {
+        const SourceRange range = module->tree.source.tokens[token].range;
+        if (const std::string_view text = module->file->text(range); text != "\"C\"") {
+            error(range, "'extern' needs \"C\" here, and not {}", text);
+        }
+    }
+
     void declareItem(const Node* item, bool isExtern) {
         switch (item->kind) {
         case NodeKind::ErrorNode: break;
         case NodeKind::FunctionDecl: {
             const auto& declaration = *as<FunctionDecl>(item);
+            if (declaration.externToken != 0) {
+                checkLanguage(declaration.externToken);
+            }
             Function* function = declareFunction(declaration, nullptr, isExtern);
             if (declaration.name) {
                 declare(declaration.name, {.function = function, .isPublic = declaration.modifiers.isPublic});
@@ -513,6 +524,7 @@ private:
             break;
         }
         case NodeKind::ExternBlock:
+            checkLanguage(as<ExternBlock>(item)->language);
             for (const Node* member : as<ExternBlock>(item)->members) {
                 declareItem(member, true);
             }
@@ -3689,7 +3701,9 @@ private:
                 // One register can bring a value in and another one out.
                 const bool isIn = operand.kind != AsmOperand::Kind::Out;
                 const bool isOut = operand.kind != AsmOperand::Kind::In;
-                if (found.problem.empty() && ((isIn && !ins.insert(found.family).second) | (isOut && !outs.insert(found.family).second)) != 0) {
+                const bool isTakenIn = isIn && !ins.insert(found.family).second;
+                const bool isTakenOut = isOut && !outs.insert(found.family).second;
+                if (found.problem.empty() && (isTakenIn || isTakenOut)) {
                     found.problem = std::format("the register '{}' is used twice", made.place);
                 }
                 if (!found.problem.empty()) {
