@@ -1,6 +1,6 @@
 # Crucio language reference
 
-The compiler does everything in this document except for what is about tools, which comes next: `crucio format`, `crucio doc`, thread sanitizer builds, and linking for other systems without their libraries. The [README](../README.md) lists smaller gaps.
+The compiler does everything in this document except for thread sanitizer builds. The [README](../README.md) lists smaller gaps.
 
 [grammar.lark](grammar.lark) is the formal grammar. It decides what parses, and this document decides what a program that parses means. `tools/check_grammar.py` checks that every sample here parses in exactly one way.
 
@@ -17,7 +17,7 @@ Three words have a fixed meaning in this document:
 - Names use letters, digits and `_`, and do not start with a digit. `_` alone discards a value.
 - White space has no meaning except to separate tokens and to tell `@align(16)` from `@escapes (T)`.
 
-Style is fixed and `crucio format` applies it: PascalCase for types and enum values, camelCase for functions, parameters, locals and fields. A name that breaks the style is a warning, unless it is one of C, in `extern "C"`. The standard library puts every opening brace of a block on its own line, and prefers long names that explain themselves.
+Style is fixed: PascalCase for types and enum values, camelCase for functions, parameters, locals and fields. A name that breaks the style is a warning, unless it is one of C, in `extern "C"`. The standard library puts every opening brace of a block on its own line, and prefers long names that explain themselves.
 
 ### Keywords
 
@@ -1174,6 +1174,15 @@ Project project = Project {
 ### 17.5 Documentation
 
 `crucio doc` turns `///` comments into pages. They are written in Markdown, and names in backticks become links. Code samples in them are compiled by `crucio test`. The editor shows the same text on hover.
+
+### 17.6 Formatting
+
+`crucio format` puts files into the usual style: all Crucio files in the current folder, or those files and folders that it is given. It prints the names of the files that it changed. `--check` changes nothing and fails if there is something to change, and `-` reads one file and prints the result, for editors.
+
+- It changes only spaces and line breaks, so a program means the same afterwards. Where a long line is split is up to the writer.
+- Every level is indented by four spaces, and what continues a line by four more. Statements get lines of their own, unless the whole block is in one line. There is never more than one empty line.
+- Opening braces are at the end of a line, or all on their own lines. A file keeps what it uses more often.
+- Comments at the ends of lines that follow each other stay lined up.
 
 ## 18. Hardware access
 

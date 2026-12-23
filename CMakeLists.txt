@@ -19,6 +19,7 @@ add_library(crucioCompiler STATIC
   source/syntax/Lexer.cpp
   source/syntax/Parser.cpp
   source/syntax/Token.cpp
+  source/syntax/Format.cpp
   source/syntax/Walk.cpp
   source/text/Diagnostics.cpp
   source/text/SourceFile.cpp)
@@ -38,7 +39,7 @@ if(WIN32)
   add_link_options(/STACK:8388608)
 endif()
 
-add_executable(crucio source/driver/Files.cpp source/driver/Main.cpp)
+add_executable(crucio source/driver/Files.cpp source/driver/Format.cpp source/driver/Main.cpp)
 target_link_libraries(crucio PRIVATE crucioCompiler)
 
 # Without LLVM the result can only check syntax. Set CMAKE_PREFIX_PATH to an

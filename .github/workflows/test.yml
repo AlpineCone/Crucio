@@ -65,6 +65,9 @@ jobs:
       - name: Projects and packages
         if: "!cancelled() && steps.build.outcome == 'success'"
         run: $PYTHON tests/projects.py $CRUCIO
+      - name: Style of files
+        if: "!cancelled() && steps.build.outcome == 'success'"
+        run: $PYTHON tests/formats.py $CRUCIO
       - name: Programs without the libraries of the system
         if: "!cancelled() && steps.build.outcome == 'success'"
         run: CRUCIO_TEST_OPTIONS=--self-contained $PYTHON tests/run.py $CRUCIO

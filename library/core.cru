@@ -702,7 +702,7 @@ DecimalNumber toDecimal(*BinaryNumber number, Rounding rounding)
     // Reading rounds a number in the middle to an even mantissa.
     int32 edge = if (number.mantissa % 2 == 0) 0 else 1;
     while (if (isShortest) numerator.compareAfterAdding(&distanceAbove, &denominator) >= edge
-           else numerator.compareWith(&denominator) >= 0)
+        else numerator.compareWith(&denominator) >= 0)
     {
         denominator.multiplyBy(10);
         result.pointPosition += 1;

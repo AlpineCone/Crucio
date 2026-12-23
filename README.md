@@ -37,7 +37,7 @@ The compiler builds and runs programs. What works so far:
 - Programs without an operating system, with `--linker-script`
 - Debug information with types and variables, for GDB, LLDB and Visual Studio
 
-These parts of the reference are still missing: `crucio format` and `crucio doc`, and thread sanitizer builds.
+These parts of the reference are still missing: `crucio doc` and thread sanitizer builds.
 
 From C headers, `long double` on x86-64, atomic types and function pointers with `...` cannot be used yet.
 
@@ -61,6 +61,7 @@ On Windows, give the first command the folder with forward slashes, build with `
 ctest --test-dir build                       # the parser
 python tests/run.py build/crucio             # programs, traps and error messages
 python tests/projects.py build/crucio        # projects and packages from Git
+python tests/formats.py build/crucio         # crucio format
 python tests/arithmetic.py build/crucio      # integer arithmetic against exact results
 python tests/formatting.py build/crucio      # numbers as text against exact results
 python tests/containers.py build/crucio     # lists, maps and sets against those of Python

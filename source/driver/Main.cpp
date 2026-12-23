@@ -1,4 +1,5 @@
 #include "driver/Files.h"
+#include "driver/Format.h"
 #include "syntax/Parser.h"
 #include "text/Diagnostics.h"
 
@@ -34,6 +35,8 @@ constexpr std::string_view usage =
 #else
     "  check <files>    report syntax errors\n"
 #endif
+    "  format [files]   put files and those in folders into the usual style; without any, those here.\n"
+    "                   With --check, only list them. With -, read one and print the result\n"
     "  tree <files>     print the syntax tree, for debugging the compiler\n"
     "  help             show this text\n"
     "\n"
@@ -69,6 +72,9 @@ int run(const std::vector<std::string>& arguments) {
     if (command == "help" || command == "--help") {
         std::cout << usage;
         return 0;
+    }
+    if (command == "format") {
+        return formatFiles({arguments.begin() + 1, arguments.end()});
     }
 #ifdef CRUCIO_HAS_BACKEND
     if (command == "create") {

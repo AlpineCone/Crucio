@@ -125,7 +125,7 @@ pub vector<bool, count> areLessOrEqual<T : Number, usize count>(vector<T, count>
 /// Takes each element from the first vector where the condition is true, and
 /// from the second one where it is false.
 pub vector<T, count> chooseElements<T : Number, usize count>(vector<bool, count> conditions, vector<T, count> first,
-                                                             vector<T, count> second)
+    vector<T, count> second)
 {
     var vector<T, count> result = second;
     for (index in 0..count)
