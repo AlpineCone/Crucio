@@ -1264,6 +1264,25 @@ Project project = Project
 
 `debug` builds contain full debug information: DWARF on Linux and macOS, and PDB on Windows. `--debug-info` adds it to release builds. Existing debuggers can step through Crucio code and show variables, structs, slices, optionals and enums. An enum with data shows its `variant`, and the data of each variant under its name, of which only that one means something. An optional is a `value` and `isPresent`.
 
+`crucio debug-adapter` is the debugger of Crucio itself. It speaks the [Debug Adapter Protocol](https://microsoft.github.io/debug-adapter-protocol/) over its standard input and output, and works in the same way on every system. An editor starts a program with the request `launch`:
+
+| Argument | |
+| --- | --- |
+| `program` | A Crucio file, or the folder of a project |
+| `output` | Which program of the project, if it builds several |
+| `args` | A list of what the program gets as its arguments |
+| `cwd` | The folder in which it starts |
+| `options` | A list of options for the compiler, as after `crucio run`, such as `-lm` |
+| `stopOnEntry` | Whether to stop at the first statement |
+
+- The program is always built in debug mode and for this system, with a check in front of each statement of its own modules. That makes it slower than other debug builds. The standard library and C code run as a whole, and a program that runs already cannot be joined.
+- Breakpoints can have a condition, a number of hits, and a message to print instead of stopping, in which each `{expression}` becomes its value. A line without a statement moves the breakpoint to the next one that has one.
+- Expressions can have names of variables, constants, fields, elements, `cast`, and all operators. They go through pointers and optionals by themselves. Of functions, only `count`, `length`, `isEmpty`, `text` and `items` of the types in the standard library work.
+- Numbers, bools, characters, pointers, texts, enums without data and optionals of these can get a new value.
+- A failed check, a crash and memory that does not belong to the program stop it as well, with the reason. When one thread stops, each other one waits at its next statement.
+- `pause` takes effect at the next statement of the program.
+- The request `crucio/input` gives its `text` to the standard input of the program, and closes that if `isLast` is true.
+
 ### 17.5 Documentation
 
 `crucio doc` turns the comments of a project into web pages. They have a search, and need no server.

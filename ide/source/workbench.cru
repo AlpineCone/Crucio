@@ -682,7 +682,7 @@ pub resource struct Workbench
         for (*var file in &var self.openFiles.mutableItems()[..])
         {
             self.breakpoints.follow(file.document.path(), file.document.lineChanges.items());
-            file.document.lineChanges.clear();
+            file.clearLineChanges();
         }
         val session = self.debugger() ?? return;
         val length = self.output.length();
@@ -796,7 +796,7 @@ pub resource struct Workbench
         {
             .NewFile, .NewFolder, .CloseProject, .GoTo, .FindEverywhere => self.folder().length > 0,
             .Save, .Cut, .Paste, .Replace, .ToggleComment, .FormatFile, .RenameSymbol, .ShowFixes, .Suggest => self.canChangeFile(),
-            .CloseFile, .Copy, .SelectAll, .Find, .GoToDefinition, .FindUses => self.currentFile() != null,
+            .CloseFile, .FoldFunctions, .UnfoldAll, .Copy, .SelectAll, .Find, .GoToDefinition, .FindUses => self.currentFile() != null,
             .SaveAll => self.hasChanges(),
             .Undo => self.canUndoOrRedo(true),
             .Redo => self.canUndoOrRedo(false),
@@ -1059,6 +1059,8 @@ pub resource struct Workbench
                 self.findText.selectAll();
             }
             .ToggleComment => document.toggleComments(),
+            .FoldFunctions => file.foldFunctions(),
+            .UnfoldAll => file.folding.openAll(),
             .ToggleBreakpoint => self.toggleBreakpoint(document.path(), place.line),
             .BreakpointCondition, .BreakpointMessage =>
             {

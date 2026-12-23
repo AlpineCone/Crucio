@@ -7,6 +7,7 @@ import std.texts;
 import areas;
 import breakpoints;
 import documents;
+import folding;
 import highlighting;
 import icons;
 import options;
@@ -23,6 +24,9 @@ pub resource struct OpenFile
     pub float32 scrollY = 0;
     collections.List<highlighting.Highlight> highlights;
     int64 highlightedVersion = 0;
+    /// Which bodies are hidden.
+    pub folding.Folding folding;
+    usize seenChanges = 0;
     /// The version that the compiler knows.
     pub int64 sentVersion = 0;
     usize shownCursor = 0;
@@ -40,7 +44,52 @@ pub resource struct OpenFile
 
     pub Self create(documents.Document document)
     {
-        return Self { document = document, highlights = collections.List<highlighting.Highlight>.create(), stops = collections.List<snippets.Stop>.create() };
+        return Self { document = document, highlights = collections.List<highlighting.Highlight>.create(), folding = folding.Folding.create(), stops = collections.List<snippets.Stop>.create() };
+    }
+
+    /// Looks at the text again if it has changed.
+    pub void refresh(*var self)
+    {
+        if (self.highlightedVersion != self.document.version)
+        {
+            highlighting.findHighlights(self.document.text(), &var self.highlights);
+            self.folding.update(&self.document, self.highlights.items(), self.document.lineChanges.items()[self.seenChanges..]);
+            self.highlightedVersion = self.document.version;
+            self.seenChanges = self.document.lineChanges.count();
+        }
+    }
+
+    /// Forgets how the lines moved, after everything has followed them.
+    pub void clearLineChanges(*var self)
+    {
+        self.refresh();
+        self.document.lineChanges.clear();
+        self.seenChanges = 0;
+    }
+
+    /// Hides or shows the body that starts in a line.
+    pub void toggleFold(*var self, usize header)
+    {
+        val fold = self.folding.foldAt(header) ?? return;
+        self.folding.toggle(header, self.document.lineCount());
+        val line = self.document.lineOf(self.document.cursor);
+        if (self.folding.isClosed(header) && line >= fold.first && line <= fold.last)
+        {
+            self.document.moveTo(self.document.lineRange(header).end, false);
+        }
+    }
+
+    pub void foldFunctions(*var self)
+    {
+        self.refresh();
+        self.folding.closeFunctions(self.document.lineCount());
+        val line = self.document.lineOf(self.document.cursor);
+        if (self.folding.isHidden(line))
+        {
+            val header = self.folding.lineAt(self.folding.rowOf(line));
+            self.document.moveTo(self.document.lineRange(header).end, false);
+        }
+        self.showsCursor = true;
     }
 
     /// Goes to the first place of a suggestion that was just written.
@@ -90,6 +139,7 @@ pub resource struct OpenFile
     {
         self.document.release();
         self.highlights.release();
+        self.folding.release();
         self.stops.release();
     }
 }
@@ -171,16 +221,25 @@ pub struct CursorPlace
     pub float32 y = 0;
 }
 
+usize largestLine = 1 << 40;
+
 struct View
 {
     areas.Area code;
     float32 cellWidth;
     float32 left; // Where the first cell is.
     float32 top; // Where the first line is.
+    []usize rows; // The lines that can be seen, or nothing if that is all of them.
 
     float32 lineTop(*self, usize line)
     {
-        return self.top + cast<float32>(line) * theme.lineHeight;
+        return self.top + cast<float32>(folding.rowIn(self.rows, line)) * theme.lineHeight;
+    }
+
+    /// The line that is shown in a row.
+    usize lineAt(*self, usize row)
+    {
+        return if (row < self.rows.length) self.rows[row] else if (self.rows.length > 0) largestLine else row;
     }
 
     float32 cellLeft(*self, usize cell)
@@ -196,7 +255,7 @@ usize positionAtMouse(*documents.Document document, *View view, float32 x, float
     {
         return 0;
     }
-    val index = cast<usize>(line);
+    val index = view.lineAt(cast<usize>(line));
     if (index >= document.lineCount())
     {
         return document.text().length;
@@ -212,7 +271,7 @@ pub ?usize positionBelowMouse(*OpenFile file, areas.Area area, float32 cellWidth
     {
         return null;
     }
-    val line = cast<usize>((y - view.top) / theme.lineHeight);
+    val line = view.lineAt(cast<usize>(areas.positive(y - view.top) / theme.lineHeight));
     if (line >= file.document.lineCount())
     {
         return null;
@@ -242,7 +301,7 @@ View viewOf(*OpenFile file, areas.Area area, float32 cellWidth)
 {
     var code = area;
     _ = code.cutLeft(gutterWidth(file, cellWidth));
-    return View { code = code, cellWidth = cellWidth, left = code.x + 4 - file.scrollX, top = code.y + 6 - file.scrollY };
+    return View { code = code, cellWidth = cellWidth, left = code.x + 4 - file.scrollX, top = code.y + 6 - file.scrollY, rows = file.folding.rows.items() };
 }
 
 /// Where the cursor is now.
@@ -256,7 +315,7 @@ pub CursorPlace placeOfPosition(*OpenFile file, areas.Area area, float32 cellWid
 void scrollToCursor(*var OpenFile file, *View view)
 {
     val place = file.document.placeOf(file.document.cursor);
-    val top = cast<float32>(place.line) * theme.lineHeight;
+    val top = cast<float32>(file.folding.rowOf(place.line)) * theme.lineHeight;
     val left = cast<float32>(cellOf(file.document.lineText(place.line), place.column)) * view.cellWidth;
     if (top < file.scrollY + theme.lineHeight)
     {
@@ -276,6 +335,53 @@ void scrollToCursor(*var OpenFile file, *View view)
     }
 }
 
+/// The keys that move the cursor go around what is hidden.
+void jumpOverHidden(*var OpenFile file, usize before, bool extends)
+{
+    val document = &var file.document;
+    val place = document.placeOf(document.cursor);
+    if (!file.folding.isHidden(place.line))
+    {
+        return;
+    }
+    val row = file.folding.rowOf(place.line);
+    val isBackwards = document.cursor < before;
+    if (!isBackwards && row + 1 < file.folding.rowCount(document.lineCount()))
+    {
+        val target = documents.Place { line = file.folding.lineAt(row + 1), column = place.column };
+        document.moveTo(document.positionOf(target), extends);
+        return;
+    }
+    val target = documents.Place { line = file.folding.lineAt(row), column = place.column };
+    document.moveTo(document.positionOf(target), extends);
+}
+
+/// Shows what stands for a hidden body. Returns whether people want to see it.
+bool showFoldedBody(*var widgets.Interface ui, *OpenFile file, *View view, folding.Fold fold)
+{
+    val header = file.document.lineText(fold.header);
+    val last = texts.trimSpaces(file.document.lineText(fold.last));
+    val top = view.lineTop(fold.header);
+    val left = view.cellLeft(cellOf(header, header.length)) + view.cellWidth;
+    val label = if (fold.hidesBrace) "{ … }" else "…";
+    val place = areas.Area { x = left, y = top + 2, width = ui.canvas.widthOf(label, .Code, theme.codeSize) + 10, height = theme.lineHeight - 4 };
+    val touch = ui.touch(widgets.widgetNumber("folded", fold.header), place.sharedWith(view.code));
+    if (touch.isOver)
+    {
+        ui.mouseShape = .Hand;
+        ui.explain(widgets.widgetNumber("folded", fold.header), place, "Show what is in it");
+    }
+    ui.canvas.fillRound(place, 4, if (touch.isOver) theme.hovered else theme.raised);
+    _ = ui.canvas.write(areas.Area { x = left + 5, y = top, width = place.width, height = theme.lineHeight }, label, .Code, theme.codeSize, theme.weakText);
+    // What follows the brace at the end, such as ");".
+    if (texts.startsWith(last, "}"))
+    {
+        val rest = if (fold.hidesBrace) last[1..] else last;
+        _ = ui.canvas.write(areas.Area { x = place.right() + view.cellWidth * 0.5, y = top, width = 200, height = theme.lineHeight }, rest, .Code, theme.codeSize, theme.text);
+    }
+    return touch.isClicked;
+}
+
 /// Shows a file in this area, and changes it with everything that was typed.
 pub EditorRequest showEditor(*var widgets.Interface ui, *var OpenFile file, areas.Area area, []problems.Problem found, string wanted, Marks marks)
 {
@@ -286,9 +392,15 @@ pub EditorRequest showEditor(*var widgets.Interface ui, *var OpenFile file, area
 
     val typedVersion = document.version;
     val typedCursor = document.cursor;
+    file.refresh();
     if (ui.focused == 0)
     {
         _ = ui.typeInto(document, false);
+        file.refresh();
+        if (document.version == typedVersion && document.cursor != typedCursor)
+        {
+            jumpOverHidden(file, typedCursor, ui.isShiftDown);
+        }
     }
     if (document.version != typedVersion || document.cursor != typedCursor)
     {
@@ -301,6 +413,10 @@ pub EditorRequest showEditor(*var widgets.Interface ui, *var OpenFile file, area
         file.scrollY -= ui.wheel * 3 * theme.lineHeight;
         file.scrollX = areas.positive(file.scrollX + ui.sideWheel * 6 * cellWidth);
     }
+    if (file.showsCursor && file.folding.isHidden(document.lineOf(document.cursor)))
+    {
+        file.folding.openAround(document.lineOf(document.cursor), document.lineCount());
+    }
     var view = viewOf(file, area, cellWidth);
     if (file.showsCursor)
     {
@@ -308,7 +424,7 @@ pub EditorRequest showEditor(*var widgets.Interface ui, *var OpenFile file, area
         file.showsCursor = false;
     }
     // Lines at the end can be brought to the middle, if there are many.
-    val textHeight = cast<float32>(document.lineCount() + 1) * theme.lineHeight;
+    val textHeight = cast<float32>(file.folding.rowCount(document.lineCount()) + 1) * theme.lineHeight;
     val whole = if (textHeight > area.height) textHeight + area.height * 0.5 else textHeight;
     file.scrollY = mathematics.limitToRange(file.scrollY, 0, areas.positive(whole - area.height));
     view = viewOf(file, area, cellWidth);
@@ -374,14 +490,11 @@ pub EditorRequest showEditor(*var widgets.Interface ui, *var OpenFile file, area
         }
     }
 
-    if (file.highlightedVersion != document.version)
-    {
-        highlighting.findHighlights(document.text(), &var file.highlights);
-        file.highlightedVersion = document.version;
-    }
-
-    val firstLine = cast<usize>(areas.positive(area.y - view.top) / theme.lineHeight);
-    val lastLine = mathematics.minimumOf(firstLine + cast<usize>(area.height / theme.lineHeight) + 2, document.lineCount());
+    val firstRow = cast<usize>(areas.positive(area.y - view.top) / theme.lineHeight);
+    val lastRow = mathematics.minimumOf(firstRow + cast<usize>(area.height / theme.lineHeight) + 2, file.folding.rowCount(document.lineCount()));
+    val firstLine = if (firstRow < lastRow) view.lineAt(firstRow) else 0;
+    val lastLine = if (firstRow < lastRow) view.lineAt(lastRow - 1) + 1 else 0;
+    var ?usize toggledFold = null;
     val cursorLine = document.lineOf(document.cursor);
     val selection = document.selection();
     val word = document.wordAt(document.cursor);
@@ -400,8 +513,9 @@ pub EditorRequest showEditor(*var widgets.Interface ui, *var OpenFile file, area
         ui.canvas.fill(areas.Area { x = area.x, y = view.lineTop(stoppedLine), width = area.width, height = theme.lineHeight }, stopColor.withAlpha(50));
     }
     ui.canvas.limitTo(view.code);
-    for (line in firstLine..lastLine)
+    for (index in firstRow..lastRow)
     {
+        val line = view.lineAt(index);
         val text = document.lineText(line);
         val range = document.lineRange(line);
         val top = view.lineTop(line);
@@ -420,7 +534,16 @@ pub EditorRequest showEditor(*var widgets.Interface ui, *var OpenFile file, area
             ui.canvas.fill(areas.Area { x = view.cellLeft(start), y = top, width = view.cellWidth * cast<float32>(end - start), height = theme.lineHeight }, theme.selection);
         }
     }
-    showText(ui, file, &view, firstLine, lastLine);
+    showText(ui, file, &view, firstRow, lastRow);
+    for (index in firstRow..lastRow)
+    {
+        val line = view.lineAt(index);
+        val fold = if (file.folding.isClosed(line)) file.folding.foldAt(line) else null;
+        if (fold != null && showFoldedBody(ui, file, &view, fold))
+        {
+            toggledFold = line;
+        }
+    }
     if (stoppedLine != null && stoppedLine < document.lineCount() && marks.mistake.length > 0)
     {
         val text = document.lineText(stoppedLine);
@@ -431,7 +554,7 @@ pub EditorRequest showEditor(*var widgets.Interface ui, *var OpenFile file, area
     {
         if (problem.path() == document.path())
         {
-            underline(ui, document, &view, problem, firstLine, lastLine);
+            underline(ui, file, &view, problem, firstLine, lastLine);
         }
     }
 
@@ -462,14 +585,15 @@ pub EditorRequest showEditor(*var widgets.Interface ui, *var OpenFile file, area
     var gutter = area;
     gutter = gutter.cutLeft(gutterWidth(file, cellWidth));
     ui.canvas.limitTo(gutter);
-    for (line in firstLine..lastLine)
+    for (index in firstRow..lastRow)
     {
+        val line = view.lineAt(index);
         val top = view.lineTop(line);
         var row = areas.Area { x = gutter.x, y = top, width = gutter.width, height = theme.lineHeight };
         val mark = row.cutLeft(markWidth);
         // A click next to the number lets the program stop here.
         val point = breakpointAt(marks.breakpoints, document.path(), line);
-        val number = areas.Area { x = row.x, y = top, width = row.width - 6, height = theme.lineHeight };
+        val number = areas.Area { x = row.x, y = top, width = row.width - 15, height = theme.lineHeight };
         val visible = number.sharedWith(area);
         var isOverNumber = false;
         if (texts.endsWith(document.path(), ".cru") && visible.height > 0)
@@ -495,7 +619,16 @@ pub EditorRequest showEditor(*var widgets.Interface ui, *var OpenFile file, area
         {
             val color = if (point == null) theme.bad.withAlpha(90) else colorOfBreakpoint(point);
             val size = mathematics.minimumOf<float32>(theme.lineHeight - 7, 14);
-            ui.canvas.fillRound(areas.Area { x = number.right() - size - 6, y = top + (theme.lineHeight - size) / 2, width = size, height = size }, size / 2, color);
+            ui.canvas.fillRound(areas.Area { x = number.right() - size, y = top + (theme.lineHeight - size) / 2, width = size, height = size }, size / 2, color);
+        }
+        if (file.folding.foldAt(line) != null)
+        {
+            val isClosed = file.folding.isClosed(line);
+            val look = widgets.ButtonLook { iconColor = if (isClosed) theme.text else theme.faintText, iconSize = 11, hint = if (isClosed) "Show what is in it" else "Hide what is in it" };
+            if (ui.button(widgets.widgetNumber("fold", line), areas.Area { x = gutter.right() - 15, y = top, width = 15, height = theme.lineHeight }, if (isClosed) .ChevronRight else .ChevronDown, "", look))
+            {
+                toggledFold = line;
+            }
         }
         var digits = ['\0'; 20];
         val numberText = textBuffers.formatIntoBuffer(&var digits[..], "{line + 1}") ?? "";
@@ -538,11 +671,18 @@ pub EditorRequest showEditor(*var widgets.Interface ui, *var OpenFile file, area
     {
         if (problem.path() == document.path())
         {
-            val y = scrollArea.y + scrollArea.height * cast<float32>(problem.start.line) * theme.lineHeight / whole;
+            val y = scrollArea.y + scrollArea.height * cast<float32>(file.folding.rowOf(problem.start.line)) * theme.lineHeight / whole;
             ui.canvas.fill(areas.Area { x = scrollArea.right() - 4, y = y, width = 4, height = 3 }, colorOf(problem.severity));
         }
     }
     ui.canvas.limitTo(null);
+    val changedFold = toggledFold;
+    if (changedFold != null)
+    {
+        ui.focused = 0;
+        file.toggleFold(changedFold);
+        ui.drawAgainAt(ui.now);
+    }
     return request;
 }
 
@@ -626,17 +766,18 @@ usize firstHighlight([]highlighting.Highlight highlights, usize position)
     return low;
 }
 
-void showText(*var widgets.Interface ui, *OpenFile file, *View view, usize firstLine, usize lastLine)
+void showText(*var widgets.Interface ui, *OpenFile file, *View view, usize firstRow, usize lastRow)
 {
     val highlights = file.highlights.items();
-    if (firstLine >= lastLine)
+    if (firstRow >= lastRow)
     {
         return;
     }
-    var next = firstHighlight(highlights, file.document.lineRange(firstLine).start);
+    var next = firstHighlight(highlights, file.document.lineRange(view.lineAt(firstRow)).start);
     val right = view.code.right();
-    for (line in firstLine..lastLine)
+    for (index in firstRow..lastRow)
     {
+        val line = view.lineAt(index);
         val range = file.document.lineRange(line);
         val text = file.document.text()[range.start..range.end];
         val top = view.lineTop(line);
@@ -676,11 +817,15 @@ pub usize lengthOf(char32 character)
 }
 
 /// Draws a wave below what a problem is about.
-void underline(*var widgets.Interface ui, *documents.Document document, *View view, *problems.Problem problem, usize firstLine, usize lastLine)
+void underline(*var widgets.Interface ui, *OpenFile file, *View view, *problems.Problem problem, usize firstLine, usize lastLine)
 {
     for (line in mathematics.maximumOf(problem.start.line, firstLine)..mathematics.maximumOf(mathematics.minimumOf(problem.end.line + 1, lastLine), mathematics.maximumOf(problem.start.line, firstLine)))
     {
-        val text = document.lineText(line);
+        if (file.folding.isHidden(line))
+        {
+            continue;
+        }
+        val text = file.document.lineText(line);
         val start = cellOf(text, if (line == problem.start.line) problem.start.column else 0);
         val end = mathematics.maximumOf(cellOf(text, if (line == problem.end.line) problem.end.column else text.length), start + 1);
         val y = view.lineTop(line) + theme.lineHeight - 4;

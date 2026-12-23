@@ -92,6 +92,9 @@ Start `crucio-ide`, or press **Run** in it. Everything works with the mouse, and
 - Suggestions fit the place, and the search forgives typing errors.
 - Pop-ups explain every name, also those from C headers, with links to the types in them, their size and their alignment.
 - It builds, runs and tests projects, goes to declarations and uses, and renames things everywhere.
+- The debugger stops a program with one click next to a line, steps through it, and shows and changes its variables.
+- Files and folders can be made, renamed and moved to the trash everywhere.
+- The bodies of functions, types and blocks can be hidden with the arrow next to the line number.
 - Colors, fonts and sizes can be changed in the settings.
 
 To build it, SDL is needed first. The start of the file `get_sdl.py` says what that takes on Linux:
@@ -112,6 +115,14 @@ Any editor with support for the Language Server Protocol can use Crucio. It has 
 vim.filetype.add({ extension = { cru = "crucio" } })
 vim.lsp.config.crucio = { cmd = { "crucio", "language-server" }, filetypes = { "crucio" }, root_markers = { "project.cru" } }
 vim.lsp.enable("crucio")
+```
+
+`crucio debug-adapter` is the debugger, for editors with support for the Debug Adapter Protocol. With [nvim-dap](https://github.com/mfussenegger/nvim-dap), that is:
+
+```lua
+local dap = require("dap")
+dap.adapters.crucio = { type = "executable", command = "crucio", args = { "debug-adapter" } }
+dap.configurations.crucio = { { type = "crucio", request = "launch", name = "Debug", program = "${workspaceFolder}" } }
 ```
 
 ## Documentation
@@ -162,6 +173,7 @@ python tests/documentation.py build/crucio   # crucio doc
 python tests/guide.py build/crucio           # every sample in the guide and in this file
 python tests/ide.py build/crucio             # the IDE, without a screen
 python tests/languageServer.py build/crucio  # crucio language-server, also with broken code
+python tests/debugger.py build/crucio        # crucio debug-adapter: steps, variables, crashes and threads
 python tests/arithmetic.py build/crucio      # integer arithmetic against exact results
 python tests/formatting.py build/crucio      # numbers as text against exact results
 python tests/jsonTexts.py build/crucio       # JSON against that of Python

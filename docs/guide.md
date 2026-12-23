@@ -2198,9 +2198,28 @@ The processors are `x86_64` and `aarch64`, and the systems `linux`, `windows` an
 
 `--kind` makes a `static-library`, a `shared-library` or an `object` in place of a program. In a project, that is the `kind` of an output.
 
-### Debuggers
+### The debugger
 
-Debug builds can be opened in GDB, LLDB and Visual Studio, which show variables with their Crucio types. `--debug-info` adds the same to the release modes.
+A debugger stops a program where you want, and shows what is in it. In the IDE:
+
+![A program that has stopped in the IDE, with its variables below](images/debugger.png)
+
+1. Click next to a line number. The red dot is a *breakpoint*: the program stops before it runs this line.
+2. Press **Debug**. The IDE builds the program in debug mode and starts it.
+3. When it stops, the page **Debugger** shows all variables and how the program got there. Rest the mouse on a name in the code to see its value.
+4. The buttons at the top go on: to the next breakpoint, to the next line, into the function that the line calls, or out of this one.
+
+There is more in the same places:
+
+- A click with the right mouse button next to a line number gives a breakpoint a condition, such as `count > 10`, or lets it print a message instead of stopping.
+- The pen next to a variable gives it another value.
+- Below the variables, you can type an expression to watch. It can use fields, elements, `count()` of a list and all operators, but not your own functions.
+- When a check fails or the program crashes, it stops there first, so that you can see why.
+- **Pause** stops a program that does not come to an end. It stops at the next line that it runs, so not while it waits for input.
+
+Steps go through your own code. The standard library and C run as a whole.
+
+Other editors can do the same with `crucio debug-adapter`, which speaks the Debug Adapter Protocol. Debug builds can also be opened in GDB, LLDB and Visual Studio, which show variables with their Crucio types and know C as well. `--debug-info` adds the same to the release modes.
 
 ## 27. Close to the hardware
 
