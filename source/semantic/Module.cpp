@@ -59,6 +59,8 @@ public:
                     module.imports[import] = follow(module, *import);
                 } else if (const auto* header = as<HeaderImportDecl>(item)) {
                     module.imports[header] = findHeader(module, *header);
+                } else if (as<TestDecl>(item) != nullptr) {
+                    module.testing = library("std.testing");
                 }
             }
         }
@@ -91,6 +93,23 @@ private:
         return &header;
     }
 
+    /// A module that the compiler brings along, or null.
+    Module* library(const std::string& name) {
+        if (const auto found = known.find(name); found != known.end()) {
+            return found->second;
+        }
+        for (const LibraryModule* each = libraryModules; each->name != nullptr; ++each) {
+            if (each->name == name) {
+                std::string path = name + ".cru";
+                std::ranges::replace(path.begin(), path.end() - 4, '.', '/');
+                Module& module = add(name, path, each->text);
+                module.isLibrary = true;
+                return &module;
+            }
+        }
+        return nullptr;
+    }
+
     Module* follow(Module& from, const ImportDecl& import) {
         std::string name;
         std::filesystem::path path = root;
@@ -108,13 +127,11 @@ private:
             return found->second;
         }
         if (import.path[0].text == "std") {
+            if (Module* const found = library(name)) {
+                return found;
+            }
             std::string all;
             for (const LibraryModule* each = libraryModules; each->name != nullptr; ++each) {
-                if (each->name == name) {
-                    Module& module = add(name, path.lexically_relative(root).generic_string() + ".cru", each->text);
-                    module.isLibrary = true;
-                    return &module;
-                }
                 all += std::format("{}'{}'", all.empty() ? "" : ", ", each->name);
             }
             from.diagnostics.error(range, std::format("the standard library has no '{}'", name), "it has " + all);

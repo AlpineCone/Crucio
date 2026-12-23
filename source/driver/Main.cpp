@@ -21,6 +21,7 @@ constexpr std::string_view usage =
 #ifdef CRUCIO_HAS_BACKEND
     "  build <files>    build a program from one Crucio file, C and C++ files and libraries\n"
     "  run <files> ...  build a program and run it with the arguments after the Crucio file\n"
+    "  test <file> [x]  run the tests in a program, or only those with x in their name\n"
     "  check <files>    report errors without building\n"
 #else
     "  check <files>    report syntax errors\n"
@@ -29,7 +30,7 @@ constexpr std::string_view usage =
     "  help             show this text\n"
     "\n"
 #ifdef CRUCIO_HAS_BACKEND
-    "options for build and run:\n"
+    "options for build, run and test:\n"
     "  --mode <mode>    debug (the default), release-safe or release-fast\n"
     "  -l<name>         link with a C library\n"
     "  -I<folder>       look for C headers here too\n"
@@ -54,6 +55,9 @@ int run(const std::vector<std::string>& arguments) {
         return 0;
     }
 #ifdef CRUCIO_HAS_BACKEND
+    if (command == "test") {
+        return test({arguments.begin() + 1, arguments.end()});
+    }
     if (command == "build" || command == "run") {
         return build({arguments.begin() + 1, arguments.end()}, command == "run");
     }

@@ -23,6 +23,7 @@ struct Module {
     bool hasSyntaxErrors = false;
     /// The modules it imports. Null after an import that failed.
     std::map<const Node*, Module*> imports;
+    Module* testing = nullptr; ///< `std.testing` if it has tests.
 };
 
 /// Reads a file. Returns false if that is not possible.

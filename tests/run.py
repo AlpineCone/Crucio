@@ -140,6 +140,50 @@ def memory(code, message):
 LIBRARIES = TESTS / "libraries"
 
 
+def test_blocks(mode):
+    """A file with tests, of which some fail in every possible way."""
+    path = str(LIBRARIES / "testBlocks.cru")
+    result = crucio("test", "--mode", mode, path)
+    said = result.stderr.replace(path, "file").replace(os.path.dirname(path) + os.sep, "")
+    expected = """file:15:27: expected add(2, 2) == 5
+    left:  4
+    right: 5
+file:16:5: expected "a" == "b"
+    left:  a
+    right: b
+file:18:5: expected x
+file:19:5: expected add(1, 1) == 2 && x
+file:11:43: expected add(a, b) == c
+    left:  3
+    right: 2
+failed: add is wrong
+
+file:11:43: expected add(a, b) == c
+    left:  0
+    right: 1
+the test ended with the error Problem.Worse
+failed: error
+
+"""
+    problems = []
+    if not said.startswith(expected):
+        problems.append(f"printed {said}")
+    is_debug = mode == "debug"
+    for text, is_wanted in (("the test stopped the program", True), ("did not release all of its memory: 1 allocations", is_debug)):
+        if (text in said) != is_wanted:
+            problems.append(f"'{text}' is {'missing' if is_wanted else 'too much'}: {said}")
+    wanted = f"7 tests, {4 if is_debug else 3} failed"
+    if result.stdout.strip() != wanted or result.returncode != 1:
+        problems.append(f"{result.stdout.strip()!r} and exit code {result.returncode} instead of {wanted!r}")
+    for name, output, code in (("works", "1 test, 0 failed", 0), ("after", "1 test, 0 failed", 0), ("nothing", "0 tests, 0 failed", 1)):
+        result = crucio("test", "--mode", mode, path, name)
+        if result.stdout.strip() != output or result.returncode != code:
+            problems.append(f"{name}: {result.stdout.strip()!r} and exit code {result.returncode}, {result.stderr}")
+    if crucio("run", "--mode", mode, path).stdout.strip() != "main":
+        problems.append("the program itself does not run")
+    return problems
+
+
 def processes(mode):
     """A program that starts itself, with arguments that are hard to pass on."""
     with tempfile.TemporaryDirectory() as folder:
@@ -223,6 +267,7 @@ def main():
                 jobs[f"traps.txt:{number} ({mode}): {code}"] = (trap, code, message, mode)
         for mode in MODES:
             jobs[f"processes ({mode})"] = (processes, mode)
+            jobs[f"test blocks ({mode})"] = (test_blocks, mode)
         for number, code, message in traps("memory.txt"):
             jobs[f"memory.txt:{number}: {code}"] = (memory, code, message)
         for kind in ("static-library", "shared-library"):

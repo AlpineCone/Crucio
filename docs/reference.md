@@ -1003,12 +1003,18 @@ void main() {
 ## 16. Tests
 
 ```crucio
+int32 add(int32 a, int32 b) { return a + b; }
+
 test "add works" {
     expect(add(2, 3) == 5);
 }
 ```
 
-`crucio test` runs every `test` block. Other builds leave them out.
+`crucio test app.cru` runs the `test` blocks in a file and in everything it imports. `crucio test app.cru add` runs only those with "add" in their name. Other builds check the tests for errors, and leave them out of the program.
+
+- `expect` takes a condition. If that is false, it shows where that was and both sides of a comparison, and the test goes on. It is built in, for modules with a `test`, and functions that tests call can use it as well.
+- A test is like a function that returns `!void`, so it can use `try`. It fails if it ends with an error, if an `expect` in it was false, if it stops the program, or if it does not release all memory in a debug build. The other tests still run.
+- The exit code is 0 if all tests are good.
 
 ## 17. Programs and projects
 

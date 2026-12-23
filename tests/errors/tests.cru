@@ -1,0 +1,8 @@
+test "a" {
+    expect(1);                 // error: a condition is a bool
+    expect();                  // error: 'expect' takes one condition
+    val x = 1;
+    return x;                  // error: returns nothing
+}
+test "b" { unknown(); }        // error: 'unknown'
+int32 expect() { return 1; }   // error: is the name of a built-in function

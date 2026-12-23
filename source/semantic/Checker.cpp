@@ -515,9 +515,84 @@ private:
             declareType(item, declaration);
             break;
         }
-        case NodeKind::TestDecl: unsupported(item, "tests are"); break;
+        case NodeKind::TestDecl: declareTest(*as<TestDecl>(item)); break;
         default: blocks.emplace_back(module, as<ComptimeDecl>(item)->body); break;
         }
+    }
+
+    /// A test is a function that returns `!void`, and whose name is a text.
+    void declareTest(const TestDecl& test) {
+        const auto at = [&](auto* node) {
+            node->firstToken = test.name;
+            node->endToken = test.name + 1;
+            return node;
+        };
+        auto* nothing = at(program.arena.create<NamedType>());
+        nothing->path = program.arena.copy(std::vector<Name>{{"void", test.name}});
+        auto* result = at(program.arena.create<ResultType>());
+        result->value = nothing;
+        std::string_view text = module->file->text(module->tree.source.tokens[test.name].range);
+        text = text.size() < 2 ? text : text.substr(1, text.size() - 2);
+        auto* declaration = program.arena.create<FunctionDecl>();
+        declaration->firstToken = test.firstToken;
+        declaration->endToken = test.endToken;
+        declaration->name = {text, test.name};
+        declaration->result = result;
+        declaration->body = test.body;
+        Function* function = declareFunction(*declaration, nullptr, false);
+        function->isTest = true;
+        program.tests.push_back(function);
+    }
+
+    /// `expect(a == b)` tells the library what both sides are, if that is false.
+    Expr* checkExpect(const CallExpr& node) {
+        const SourceRange range = rangeOf(&node);
+        if (module->testing == nullptr) {
+            error(range, "'expect' is only for modules with tests");
+            return errorExpr(range);
+        }
+        if (node.arguments.size() != 1) {
+            errorWithHint(range, "'expect' takes one condition", "write it as in 'expect(count == 3)'");
+            return errorExpr(range);
+        }
+        Expr* condition = checkCondition(node.arguments[0]);
+        if (condition->kind == ExprKind::Error) {
+            return condition;
+        }
+        Expr* left = nullptr;
+        Expr* right = nullptr;
+        if (condition->kind == ExprKind::Binary && isWritable(condition->a->type) && isWritable(condition->b->type)) {
+            const auto keep = [&](Expr*& side) {
+                side = temporary(side);
+                Expr* again = make(ExprKind::Local, side->type, side->range);
+                again->local = side->local;
+                return again;
+            };
+            left = keep(condition->a);
+            right = keep(condition->b);
+        }
+        const SourceRange code = rangeOf(node.arguments[0]);
+        const auto [line, column] = module->file->lineColumn(range.begin);
+        const auto text = [&](std::string value) { return textExpr(std::move(value), types.string, range); };
+        Function* function = symbolsOf[module->testing].at("checkExpectation").function;
+        resolveSignature(*function);
+        Expr* call = make(ExprKind::Call, types.voidType, range, functionValue(*function, range, true));
+        call->items = program.arena.copy(std::vector<Expr*>{
+            condition, text(std::format("{}:{}:{}", module->file->path(), line, column)), text(std::string(module->file->text(code))),
+            booleanExpr(left != nullptr, range), formatOf(left, range), formatOf(right, range)});
+        return call;
+    }
+
+    /// A text with only this value in it, or an empty one for null.
+    Expr* formatOf(Expr* value, SourceRange range) {
+        Expr* part = value != nullptr ? formatPart(value, optionsExpr({})) : partExpr("Text", {textExpr("", types.string, range)}, range);
+        const Type* partType = coreType("FormatPart");
+        Expr* array = make(ExprKind::Array, types.array(partType, 1), range);
+        array->items = program.arena.copy(std::vector<Expr*>{part});
+        Expr* format = structExpr(coreType("Format"), {make(ExprKind::ArraySlice, types.slice(partType, false), range,
+                                                            temporary(array))});
+        format->range = range;
+        return format;
     }
 
     // ------------------------------------------------------------ generic code
@@ -2493,6 +2568,12 @@ private:
     }
 
     void checkMain() {
+        for (const Module& each : set.modules) {
+            if (each.testing != nullptr) {
+                program.startTest = symbolsOf[each.testing].at("startTest").function;
+                program.endTest = symbolsOf[each.testing].at("endTest").function;
+            }
+        }
         const auto found = symbols().find("main");
         if (found != symbols().end() && found->second.function != nullptr && found->second.function->isTemplate) {
             error(found->second.range, "'main' cannot be generic");
@@ -5745,6 +5826,7 @@ private:
         constexpr std::string_view names[] = {
             "cast", "truncate", "bitCast", "sizeOf", "alignOf", "typeInfo", "typeName", "embed",
             "compileError", "uninitialized", "offset", "sliceFrom", "volatileRead", "volatileWrite",
+            "expect",
         };
         return std::ranges::contains(names, name);
     }
@@ -5953,6 +6035,9 @@ private:
         const bool isCast = name == "cast" || name == "truncate";
         if (name == "offset" || name == "sliceFrom") {
             return checkPointerCall(node, name);
+        }
+        if (name == "expect") {
+            return checkExpect(node);
         }
         if (name == "typeName" || name == "typeInfo" || name == "embed" || name == "compileError") {
             return checkComptimeCall(node, callee, name);

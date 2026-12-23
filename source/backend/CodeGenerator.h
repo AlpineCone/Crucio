@@ -24,6 +24,7 @@ struct TargetOptions {
     std::string triple; ///< Empty for this machine.
     BuildMode mode = BuildMode::Debug;
     OutputKind kind = OutputKind::Executable;
+    bool runsTests = false; ///< The program runs its tests instead of `main`.
 };
 
 /// Returns null and sets `problem` if the target is unknown.

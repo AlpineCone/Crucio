@@ -186,6 +186,7 @@ struct DebugAllocator : Allocator
 {
     bool isWatchingEnd = false;
     usize allocatedCount = 0;
+    usize usedCount = 0;
     @escapes ?*var BlockHeader newestUsed = null;
 
     // Released memory is kept for a while, the oldest first.
@@ -236,6 +237,7 @@ struct DebugAllocator : Allocator
             }
             self.newestUsed = header;
             self.allocatedCount += 1;
+            self.usedCount += 1;
             return memory;
         }
     }
@@ -292,6 +294,7 @@ struct DebugAllocator : Allocator
             }
             self.newestReleased = header;
             self.releasedSize += size;
+            self.usedCount -= 1;
         }
         while (self.releasedSize > releasedLimit)
         {
@@ -359,6 +362,14 @@ void checkReleased(*var BlockHeader header)
             reportMistake("something wrote to this memory after it was released", header);
         }
     }
+}
+
+/// How many allocations were not released yet. Only debug builds count them.
+pub usize allocationsInUse()
+{
+    debugAllocatorLock.take();
+    defer debugAllocatorLock.giveBack();
+    return debugAllocator.usedCount;
 }
 
 /// Runs when the program ends without an error.

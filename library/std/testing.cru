@@ -1,0 +1,96 @@
+// What 'crucio test' and 'expect' use. Programs do not need this module.
+
+import std.console;
+import std.files;
+import std.memory;
+import std.processes;
+import std.texts;
+
+var usize startedTest = 0;
+var usize failedChecks = 0; // Of the test that runs.
+var usize allocationsBefore = 0;
+
+/// 'expect' calls this. The two sides are those of a comparison, or empty.
+pub void checkExpectation(bool isGood, string place, string code, bool isComparison, Format left, Format right)
+{
+    if (isGood)
+    {
+        return;
+    }
+    failedChecks += 1;
+    console.printErrorLine("{place}: expected {code}");
+    if (isComparison)
+    {
+        console.printErrorLine("    left:  {left}");
+        console.printErrorLine("    right: {right}");
+    }
+}
+
+/// The start of the program calls this before each test. The compiler runs it
+/// with the number of the first test and a file. That file always has the number
+/// of the test that runs, so the compiler knows which one stopped the program.
+pub bool startTest(usize index, string name)
+{
+    if (!isWanted(index, name))
+    {
+        return false;
+    }
+    startedTest = index;
+    failedChecks = 0;
+    allocationsBefore = memory.allocationsInUse();
+    return true;
+}
+
+bool isWanted(usize index, string name)
+{
+    val arguments = processes.programArguments();
+    defer arguments.release();
+    val given = arguments.items();
+    if (given.length > 0)
+    {
+        val firstTest = texts.readInteger<usize>(given[0]) catch (_) 0;
+        if (index < firstTest || (given.length > 2 && !texts.contains(name, given[2])))
+        {
+            return false;
+        }
+    }
+    writeProgress("{index}", given);
+    return true;
+}
+
+/// The error is empty if the test had none.
+pub void endTest(string name, string error)
+{
+    if (error.length > 0)
+    {
+        console.printErrorLine("the test ended with the error {error}");
+    }
+    val allocations = memory.allocationsInUse();
+    if (allocations > allocationsBefore)
+    {
+        console.printErrorLine("the test did not release all of its memory: {allocations - allocationsBefore} allocations are left");
+    }
+    val isGood = failedChecks == 0 && error.length == 0 && allocations <= allocationsBefore;
+    val arguments = processes.programArguments();
+    defer arguments.release();
+    writeProgress("{startedTest} {if (isGood) 1 else 0}", arguments.items());
+    if (!isGood)
+    {
+        console.printErrorLine("failed: {name}\n");
+    }
+}
+
+/// The results so far stand in the file, one in each line.
+void writeProgress(Format text, []string arguments)
+{
+    if (arguments.length < 2)
+    {
+        return;
+    }
+    var file = files.openForAppending(arguments[1]) catch (_) { return; };
+    defer file.close();
+    var writer = files.FileWriter.forFile(&var file);
+    text.writeTo(&var writer);
+    writer.writeText("\n");
+    _ = writer.finish();
+}

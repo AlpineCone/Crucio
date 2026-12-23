@@ -232,7 +232,10 @@ bool compile(const Options& options) {
         return false;
     }
     const Program& program = analysis.program;
-    if (options.target.kind == OutputKind::Executable && !options.writesLlvm && program.main == nullptr) {
+    if (options.target.runsTests && program.tests.empty()) {
+        return fail("'" + options.source + "' and what it imports have no tests");
+    }
+    if (options.target.kind == OutputKind::Executable && !options.writesLlvm && !options.target.runsTests && program.main == nullptr) {
         return fail("'" + options.source + "' has no function 'main'");
     }
     if (options.makesLibrary() && !writeHeader(options, program)) {
@@ -336,6 +339,84 @@ bool checkProgram(const std::string& path) {
     options.source = path;
     Analysis analysis;
     return analyze(options, analysis);
+}
+
+int test(const std::vector<std::string>& arguments) {
+    Options options;
+    if (!parseOptions(arguments, true, options)) {
+        return 2;
+    }
+    if (options.programArguments.size() > 1) {
+        fail("after the file there can be a part of the names of the tests to run");
+        return 2;
+    }
+    options.target.runsTests = true;
+    llvm::SmallString<128> path;
+    llvm::SmallString<128> progress;
+    if (llvm::sys::fs::createTemporaryFile("crucio-test", llvm::Triple(tripleOf(options)).isOSWindows() ? "exe" : "", path) ||
+        llvm::sys::fs::createTemporaryFile("crucio-test", "txt", progress)) {
+        fail("cannot make a temporary file");
+        return 1;
+    }
+    const llvm::scope_exit cleanup([&] {
+        llvm::sys::fs::remove(path);
+        llvm::sys::fs::remove(progress);
+    });
+    options.output = std::string(path);
+    if (!compile(options)) {
+        return 1;
+    }
+
+    // A test that stops the program is known from the file with the progress.
+    // The program is started again then for the tests behind that one.
+    size_t good = 0;
+    size_t bad = 0;
+    size_t first = 0;
+    while (true) {
+        std::string problem;
+        const std::string start = std::to_string(first);
+        std::vector<llvm::StringRef> command = {options.output, start, progress};
+        command.insert(command.end(), options.programArguments.begin(), options.programArguments.end());
+        const int result = llvm::sys::ExecuteAndWait(options.output, command, std::nullopt, {}, 0, 0, &problem);
+        std::string lines;
+        if (!readSource(std::string(progress), lines)) {
+            fail("the tests could not be run" + (problem.empty() ? "" : ": " + problem));
+            return 1;
+        }
+        // "3" is a test that was started, and "3 1" one that ended well.
+        good = 0;
+        bad = 0;
+        std::optional<size_t> running;
+        for (size_t at = 0; at < lines.size();) {
+            const size_t end = std::min(lines.find('\n', at), lines.size());
+            const llvm::StringRef line = llvm::StringRef(lines).slice(at, end);
+            const auto [number, state] = line.split(' ');
+            if (state.empty()) {
+                bad += running.has_value() ? 1 : 0;
+                size_t value = 0;
+                running = number.getAsInteger(10, value) ? 0 : value;
+            } else {
+                running.reset();
+                (state == "1" ? good : bad) += 1;
+            }
+            at = end + 1;
+        }
+        if (!running.has_value()) {
+            if (result != 0) {
+                fail("the program with the tests stopped" + (problem.empty() ? "" : ": " + problem));
+                return 1;
+            }
+            break;
+        }
+        std::cerr << "the test stopped the program\n\n";
+        first = *running + 1;
+    }
+    std::cout << good + bad << (good + bad == 1 ? " test, " : " tests, ") << bad << " failed\n";
+    if (good + bad == 0) {
+        fail("no test has '" + options.programArguments[0] + "' in its name");
+        return 1;
+    }
+    return bad == 0 ? 0 : 1;
 }
 
 int build(const std::vector<std::string>& arguments, bool runs) {

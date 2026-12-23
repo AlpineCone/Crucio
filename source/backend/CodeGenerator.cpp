@@ -58,7 +58,7 @@ bool hasValue(const Type* type) { return !type->is(TypeKind::Void) && !type->is(
 class Generator {
 public:
     Generator(const Program& program, llvm::LLVMContext& context, llvm::TargetMachine& target, const TargetOptions& options)
-        : program(program), context(context), mode(options.mode), kind(options.kind),
+        : program(program), context(context), mode(options.mode), kind(options.kind), runsTests(options.runsTests),
           module(std::make_unique<llvm::Module>(program.file->path(), context)), builder(context),
           layout(target.createDataLayout()), debug(*module) {
         module->setDataLayout(layout);
@@ -80,7 +80,7 @@ public:
         for (const bool hasBody : {true, false}) {
             for (const Function& function : program.functions) {
                 const bool isUnused = function.declaration != nullptr && function.declaration->body != nullptr && function.body == nullptr;
-                const bool isReal = !function.isTemplate && !function.isAbstract && !isUnused;
+                const bool isReal = !function.isTemplate && !function.isAbstract && !isUnused && (runsTests || !function.isTest);
                 if (isReal && !function.module->isLibrary && (function.body != nullptr) == hasBody) {
                     codeOf(function);
                 }
@@ -90,6 +90,10 @@ public:
             if (global.module == nullptr || !global.module->isLibrary) {
                 defineGlobal(global);
             }
+        }
+        if (runsTests && !program.tests.empty()) {
+            codeOf(*program.startTest);
+            codeOf(*program.endTest);
         }
         // This finds the functions of the library that the program needs.
         for (size_t i = 0; i < pendingFunctions.size(); ++i) {
@@ -101,7 +105,9 @@ public:
             pendingComparisons.pop_back();
             defineComparison(type, compare);
         }
-        if (program.main != nullptr && (kind == OutputKind::Executable || kind == OutputKind::Object)) {
+        if (runsTests) {
+            defineStart();
+        } else if (program.main != nullptr && (kind == OutputKind::Executable || kind == OutputKind::Object)) {
             defineStart();
         }
         debug.finalize();
@@ -113,6 +119,7 @@ private:
     llvm::LLVMContext& context;
     BuildMode mode;
     OutputKind kind;
+    bool runsTests;
     std::unique_ptr<llvm::Module> module;
     llvm::IRBuilder<> builder;
     llvm::DataLayout layout;
@@ -597,6 +604,11 @@ private:
                 builder.CreateStore(start->getArg(1), place);
             }
         }
+        if (runsTests) {
+            runTests();
+            finish();
+            return;
+        }
         llvm::Function* main = functions[program.main];
         Value* result = program.main->isFallible ? nullptr : builder.CreateCall(main);
         const Type* type = program.main->result;
@@ -608,6 +620,59 @@ private:
             builder.CreateRet(type->is(TypeKind::Void) ? builder.getInt32(0) : result);
         }
         finish();
+    }
+
+    /// Runs all tests, and tells the library about each of them.
+    void runTests() {
+        const auto slice = [&](std::string_view value) {
+            return llvm::ConstantStruct::get(sliceType, {llvm::cast<llvm::Constant>(text(value)), builder.getInt64(value.size())});
+        };
+        uint64_t number = 0;
+        for (const Function* test : program.tests) {
+            llvm::Constant* name = slice(test->name);
+            BasicBlock* chosen = block("chosen");
+            BasicBlock* next = block("next");
+            builder.CreateCondBr(builder.CreateCall(functions[program.startTest], {builder.getInt64(number++), name}), chosen, next);
+            builder.SetInsertPoint(chosen);
+            const Type* type = test->result;
+            llvm::AllocaInst* error = builder.CreateAlloca(sliceType);
+            builder.CreateStore(slice(""), error);
+            Value* result = nullptr;
+            if (isAggregate(type)) {
+                result = allocate(type);
+                builder.CreateCall(functions[test], {result});
+            } else {
+                result = builder.CreateCall(functions[test]);
+            }
+            BasicBlock* ended = block("ended");
+            if (type->is(TypeKind::Result)) {
+                BasicBlock* failed = block("failed");
+                builder.CreateCondBr(hasFailed(type, result), failed, ended);
+                builder.SetInsertPoint(failed);
+                forEachError(type, result, [&](const std::string& each) { builder.CreateStore(slice(each), error); });
+            }
+            builder.CreateBr(ended);
+            builder.SetInsertPoint(ended);
+            builder.CreateCall(functions[program.endTest], {name, builder.CreateLoad(sliceType, error)});
+            builder.CreateBr(next);
+            builder.SetInsertPoint(next);
+        }
+        builder.CreateRet(builder.getInt32(0));
+    }
+
+    /// Makes code that runs only for the error that a result has.
+    void forEachError(const Type* type, Value* result, const std::function<void(const std::string&)>& make) {
+        const Type* failure = type->failure;
+        Value* tag = loadTag(failure, errorOf(type, result));
+        for (const Variant& variant : failure->enumeration->variants) {
+            BasicBlock* match = block("match");
+            BasicBlock* next = block("next");
+            builder.CreateCondBr(builder.CreateICmpEQ(tag, tagOf(variant)), match, next);
+            builder.SetInsertPoint(match);
+            make(std::format("{}.{}", variant.origin->name, variant.name));
+            builder.CreateBr(next);
+            builder.SetInsertPoint(next);
+        }
     }
 
     /// Runs a main function that returns `!void`, and prints its error.
@@ -623,17 +688,7 @@ private:
         BasicBlock* ended = block("ended");
         builder.CreateCondBr(hasFailed(type, result), failed, ended);
         builder.SetInsertPoint(failed);
-        const Type* failure = type->failure;
-        Value* tag = loadTag(failure, errorOf(type, result));
-        for (const Variant& variant : failure->enumeration->variants) {
-            BasicBlock* match = block("match");
-            BasicBlock* next = block("next");
-            builder.CreateCondBr(builder.CreateICmpEQ(tag, tagOf(variant)), match, next);
-            builder.SetInsertPoint(match);
-            print(std::format("error: {}.{}\n", variant.origin->name, variant.name));
-            builder.CreateBr(next);
-            builder.SetInsertPoint(next);
-        }
+        forEachError(type, result, [&](const std::string& each) { print(std::format("error: {}\n", each)); });
         builder.CreateRet(builder.getInt32(1));
         builder.SetInsertPoint(ended);
         builder.CreateRet(builder.getInt32(0));

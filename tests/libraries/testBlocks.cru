@@ -1,0 +1,34 @@
+// Run by run.py, which knows the lines.
+import std.collections;
+import std.console;
+import std.processes;
+
+int32 add(int32 a, int32 b) { return a + b; }
+
+enum Problem { Bad, Worse }
+Problem!int32 risky(int32 x) { if (x > 1) { fail .Worse; } return x; }
+
+void isAdded(int32 a, int32 b, int32 c) { expect(add(a, b) == c); }
+
+test "add works" { expect(add(2, 3) == 5); isAdded(1, 1, 2); }
+
+test "add is wrong" {     expect(add(2, 2) == 5);
+    expect("a" == "b");
+    val x = false;
+    expect(x);
+    expect(add(1, 1) == 2 && x);
+    isAdded(1, 2, 2);
+}
+test "error" { isAdded(0, 0, 1); expect(try risky(1) == 1); expect(try risky(5) == 1); }
+test "stops" { processes.exitProgram(3); }
+test "leak" { var list = collections.List<int32>.create(); list.append(1); unsafe { _ = list; } }
+test "after" { expect(add(0, 0) != 1); }
+test "values" {
+    val some = [1.5, 2.5];
+    expect(some[0] + some[1] == 4.0);
+    expect(some[0] != some[1]);
+    val none = [1, 2] == [1, 3];
+    expect(!none);
+}
+
+void main() { console.printLine("main"); }

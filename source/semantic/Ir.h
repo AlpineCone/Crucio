@@ -303,6 +303,7 @@ struct Function {
     State signature = State::New;
     State check = State::New;        ///< Of the body.
     std::vector<Local*> parameters;
+    bool isTest = false;
     std::vector<Local*> captures; ///< Of an inline function: the variables around it that it uses.
     std::vector<Expr*> defaults; ///< One for each parameter. May be null.
     const Type* type = nullptr;
@@ -354,6 +355,9 @@ struct Program {
     std::deque<GenericArguments> scopes;
     std::deque<MethodTable> tables;
     Function* main = nullptr; ///< May be null.
+    std::vector<Function*> tests;
+    Function* startTest = nullptr; ///< In `std.testing`. Null if there are no tests.
+    Function* endTest = nullptr;
 };
 
 } // namespace crucio
