@@ -22,7 +22,9 @@ pub enum Command
     Copy,
     Paste,
     SelectAll,
+    GoTo,
     Find,
+    FindEverywhere,
     Replace,
     ToggleComment,
     FormatFile,
@@ -34,6 +36,7 @@ pub enum Command
     ToggleFiles,
     ToggleBottom,
     ToggleColors,
+    Settings,
     LargerText,
     SmallerText,
     Run,
@@ -63,7 +66,9 @@ pub enum Command
             .Copy => "Copy",
             .Paste => "Paste",
             .SelectAll => "Select all",
+            .GoTo => "Go to file or name…",
             .Find => "Find…",
+            .FindEverywhere => "Find in all files…",
             .Replace => "Replace…",
             .ToggleComment => "Turn into comment",
             .FormatFile => "Clean up style",
@@ -75,6 +80,7 @@ pub enum Command
             .ToggleFiles => "Files",
             .ToggleBottom => "Problems and output",
             .ToggleColors => "Light colors",
+            .Settings => "Settings…",
             .LargerText => "Larger text",
             .SmallerText => "Smaller text",
             .Run => "Run",
@@ -102,7 +108,7 @@ pub enum Command
             .Cut => .Cut,
             .Copy => .Copy,
             .Paste => .Paste,
-            .Find, .Replace, .FindUses => .Search,
+            .GoTo, .Find, .FindEverywhere, .Replace, .FindUses => .Search,
             .FormatFile => .Clean,
             .ShowFixes => .Bulb,
             .Run => .Run,
@@ -111,6 +117,7 @@ pub enum Command
             .Build => .Check,
             .DeleteFile => .Close,
             .About => .Information,
+            .Settings => .Settings,
             else => null,
         };
     }
@@ -132,14 +139,17 @@ pub enum Command
             .Paste => Shortcut { code = sdl.SDLK_V, name = "Ctrl+V" },
             .SelectAll => Shortcut { code = sdl.SDLK_A, name = "Ctrl+A" },
             .Find => Shortcut { code = sdl.SDLK_F, name = "Ctrl+F" },
+            .FindEverywhere => Shortcut { code = sdl.SDLK_F, hasShift = true, name = "Ctrl+Shift+F" },
+            .GoTo => Shortcut { code = sdl.SDLK_P, name = "Ctrl+P" },
             .Replace => Shortcut { code = sdl.SDLK_H, name = "Ctrl+H" },
             .ToggleComment => Shortcut { code = sdl.SDLK_SLASH, name = "Ctrl+/" },
-            .FormatFile => Shortcut { code = sdl.SDLK_F, hasShift = true, name = "Ctrl+Shift+F" },
+            .FormatFile => Shortcut { code = sdl.SDLK_I, hasShift = true, name = "Ctrl+Shift+I" },
             .GoToDefinition => Shortcut { code = sdl.SDLK_F12, hasControl = false, name = "F12" },
             .FindUses => Shortcut { code = sdl.SDLK_F12, hasControl = false, hasShift = true, name = "Shift+F12" },
             .RenameSymbol => Shortcut { code = sdl.SDLK_F2, hasControl = false, name = "F2" },
             .ShowFixes => Shortcut { code = sdl.SDLK_PERIOD, name = "Ctrl+." },
             .Suggest => Shortcut { code = sdl.SDLK_SPACE, name = "Ctrl+Space" },
+            .Settings => Shortcut { code = sdl.SDLK_COMMA, name = "Ctrl+," },
             .LargerText => Shortcut { code = sdl.SDLK_EQUALS, name = "Ctrl+=" },
             .SmallerText => Shortcut { code = sdl.SDLK_MINUS, name = "Ctrl+-" },
             .Run => Shortcut { code = sdl.SDLK_F5, hasControl = false, name = "F5" },
@@ -198,9 +208,9 @@ pub []?Command commandsOf(MenuKind menu)
 }
 
 []?Command fileMenu = [.NewProject, .OpenFolder, null, .NewFile, .NewFolder, null, .Save, .SaveAll, .CloseFile, null, .CloseProject, .Quit];
-[]?Command editMenu = [.Undo, .Redo, null, .Cut, .Copy, .Paste, .SelectAll, null, .Find, .Replace];
+[]?Command editMenu = [.Undo, .Redo, null, .Cut, .Copy, .Paste, .SelectAll, null, .Find, .Replace, .FindEverywhere, null, .GoTo];
 []?Command codeMenu = [.GoToDefinition, .FindUses, .RenameSymbol, null, .ShowFixes, .Suggest, .ToggleComment, .FormatFile];
-[]?Command viewMenu = [.ToggleFiles, .ToggleBottom, null, .ToggleColors, .LargerText, .SmallerText];
+[]?Command viewMenu = [.ToggleFiles, .ToggleBottom, null, .ToggleColors, .LargerText, .SmallerText, null, .Settings];
 []?Command runMenu = [.Run, .Stop, null, .Test, .Build];
 []?Command helpMenu = [.About];
 []?Command inCodeMenu = [.Cut, .Copy, .Paste, null, .GoToDefinition, .FindUses, .RenameSymbol, .ShowFixes, null, .ToggleComment, .FormatFile];
@@ -212,6 +222,6 @@ pub string titleOf(MenuKind menu)
 }
 
 pub []Command allCommands = [
-    .NewFile, .OpenFolder, .Save, .SaveAll, .CloseFile, .Undo, .Redo, .Cut, .Copy, .Paste, .SelectAll, .Find, .Replace, .ToggleComment,
-    .FormatFile, .GoToDefinition, .FindUses, .RenameSymbol, .ShowFixes, .Suggest, .LargerText, .SmallerText, .Run, .Stop,
+    .NewFile, .OpenFolder, .Save, .SaveAll, .CloseFile, .Undo, .Redo, .Cut, .Copy, .Paste, .SelectAll, .GoTo, .Find, .FindEverywhere, .Replace, .ToggleComment,
+    .FormatFile, .GoToDefinition, .FindUses, .RenameSymbol, .ShowFixes, .Suggest, .Settings, .LargerText, .SmallerText, .Run, .Stop,
 ];

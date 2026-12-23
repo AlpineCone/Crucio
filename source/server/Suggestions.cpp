@@ -261,12 +261,14 @@ json::Value Answers::suggestions(const std::string& path, EditorPosition positio
     } else if (found.place == Suggestions::Place::Value) {
         std::ranges::for_each(inFunctions, addSnippet);
         for (const std::string_view name : builtinNames) {
-            items.push_back(json::Object{{"label", std::string(name)}, {"kind", 3}, {"sortText", std::format("5{}", name)}});
+            suggested.items.push_back({.kind = NameKind::Builtin, .name = std::string(name)});
+            items.push_back(json::Object{{"label", std::string(name)}, {"kind", 3}, {"sortText", std::format("5{}", name)}, {"data", static_cast<int64_t>(suggested.items.size() - 1)}});
         }
     }
     if (found.place == Suggestions::Place::Type || startsLine || start.ends_with('<') || start == "pub ") {
         for (const std::string_view name : typeNames) {
-            items.push_back(json::Object{{"label", std::string(name)}, {"kind", 22}, {"sortText", std::format("4{}", name)}});
+            suggested.items.push_back({.kind = NameKind::Type, .name = std::string(name), .type = view->analysis.program.types.find(name)});
+            items.push_back(json::Object{{"label", std::string(name)}, {"kind", 22}, {"sortText", std::format("4{}", name)}, {"data", static_cast<int64_t>(suggested.items.size() - 1)}});
         }
     }
     // Modules that are not imported yet.
@@ -291,7 +293,7 @@ json::Value Answers::details(json::Object item) {
     if (suggested.view != nullptr && index && *index >= 0 && static_cast<size_t>(*index) < suggested.items.size()) {
         const Definition& definition = suggested.items[static_cast<size_t>(*index)];
         if (item.getString("label") == llvm::StringRef(definition.name)) {
-            item["documentation"] = json::Object{{"kind", "markdown"}, {"value", json::fixUTF8(describe(*suggested.view, definition))}};
+            item["documentation"] = json::Object{{"kind", "markdown"}, {"value", json::fixUTF8(describe(*suggested.view, definition).text)}};
         }
     }
     return item;

@@ -11,8 +11,10 @@ import documents;
 import editor;
 import fileTree;
 import problems;
+import projectSearch;
 import settings;
 import snippets;
+import options;
 import theme;
 import c "SDL3/SDL.h" as sdl;
 
@@ -26,6 +28,7 @@ pub enum BottomPage
     Problems,
     Output,
     Uses,
+    Search,
 }
 
 /// A window in the middle that asks for something.
@@ -42,6 +45,8 @@ pub enum Dialog
     CloseChanged,
     QuitChanged,
     LeaveChanged, // Another project, or none, comes next.
+    Settings,
+    GoTo,
     About,
 }
 
@@ -101,6 +106,8 @@ pub resource struct Workbench
     pub documents.Document findText;
     pub documents.Document replaceText;
     pub bool wantsFindFocus = false;
+    pub projectSearch.ProjectSearch search;
+    pub bool wantsSearchFocus = false;
     pub bool wantsDialogFocus = false;
     pub bool wantsQuit = false;
 
@@ -109,6 +116,10 @@ pub resource struct Workbench
     pub bool showsFixes = false;
     pub usize suggestionStart = 0;
     pub usize chosenSuggestion = 0;
+    /// Whether the parameters of the function around the cursor are shown.
+    pub bool showsCall = false;
+    /// The file that is saved once more when its style is clean, or nothing.
+    texts.TextBuilder cleanedPath;
     void() onChange;
 
     @escapes pub Self create(string compiler, string settingsPath, @escapes void() onChange)
@@ -126,10 +137,12 @@ pub resource struct Workbench
             dialogPath = texts.TextBuilder.create(),
             browsedFolder = texts.TextBuilder.create(),
             nextFolder = texts.TextBuilder.create(),
+            cleanedPath = texts.TextBuilder.create(),
             settings = settings.Settings.create(settingsPath),
             status = texts.TextBuilder.create(),
             findText = documents.Document.create("", ""),
             replaceText = documents.Document.create("", ""),
+            search = projectSearch.ProjectSearch.create(),
             onChange = onChange,
         };
         result.compiler.writeText(compiler);
@@ -141,6 +154,7 @@ pub resource struct Workbench
     {
         self.compiler.release();
         self.nextFolder.release();
+        self.cleanedPath.release();
         self.settings.release();
         self.folderText.release();
         self.tree.release();
@@ -159,6 +173,7 @@ pub resource struct Workbench
         self.status.release();
         self.findText.release();
         self.replaceText.release();
+        self.search.release();
     }
 
     pub string folder(*self)
@@ -179,6 +194,12 @@ pub resource struct Workbench
     pub []problems.Problem problems(*self)
     {
         return if (self.assistants.isEmpty()) [] else self.assistants.items()[0].problems.items();
+    }
+
+    /// How much of the window the panel at the bottom takes.
+    pub float32 shownBottomHeight(*self)
+    {
+        return if (self.showsBottom) self.settings.bottomHeight else 0;
     }
 
     pub bool isRunning(*self)
@@ -227,6 +248,7 @@ pub resource struct Workbench
         self.folderText.writeText(copy.text());
         self.openFiles.clearEach(void(editor.OpenFile file) { file.release(); });
         self.current = 0;
+        self.search.start("");
         replaceValue(&var self.tree, fileTree.FileTree.create(copy.text())).release();
         self.assistants.clearEach(void(assistant.Assistant each) { each.release(); });
         if (copy.length() == 0)
@@ -492,6 +514,15 @@ pub resource struct Workbench
             val changes = replaceValue(&var helper.changes, collections.List<assistant.TextChange>.create());
             defer changes.releaseEach(void(assistant.TextChange change) { change.release(); });
             self.applyChanges(changes.items());
+            for (i, *file in self.openFiles.items())
+            {
+                if (self.cleanedPath.length() > 0 && file.document.path() == self.cleanedPath.text() && file.document.isChanged())
+                {
+                    self.saveFile(i);
+                    break;
+                }
+            }
+            self.cleanedPath.clear();
         }
     }
 
@@ -594,7 +625,7 @@ pub resource struct Workbench
     {
         return switch (command)
         {
-            .NewFile, .NewFolder, .CloseProject => self.folder().length > 0,
+            .NewFile, .NewFolder, .CloseProject, .GoTo, .FindEverywhere => self.folder().length > 0,
             .Save, .Cut, .Paste, .Replace, .ToggleComment, .FormatFile, .RenameSymbol, .ShowFixes, .Suggest => self.canChangeFile(),
             .CloseFile, .Copy, .SelectAll, .Find, .GoToDefinition, .FindUses => self.currentFile() != null,
             .SaveAll => self.hasChanges(),
@@ -654,7 +685,17 @@ pub resource struct Workbench
                 defer path.release();
                 self.ask(if (command == .RenameFile) .RenameFile else .DeleteFile, path.text(), files.fileNameOf(path.text()));
             }
-            .Save => self.saveFile(self.current),
+            .Save =>
+            {
+                self.saveFile(self.current);
+                val path = self.openFiles.items()[self.current].document.path();
+                if (options.cleansOnSave && isCrucio(path))
+                {
+                    self.cleanedPath.clear();
+                    self.cleanedPath.writeText(path);
+                    self.executeInFile(.FormatFile);
+                }
+            }
             .SaveAll => self.saveAll(),
             .CloseFile =>
             {
@@ -681,7 +722,7 @@ pub resource struct Workbench
             .CloseProject => self.changeFolder(""),
             .ToggleColors =>
             {
-                theme.chooseColors(!theme.isLight);
+                theme.choosePalette(if (theme.isLight) .Dark else .Light);
                 self.settings.save();
             }
             .Run => self.runCompiler("run", ""),
@@ -708,7 +749,32 @@ pub resource struct Workbench
             {
                 self.dialog = .About;
             }
+            .Settings =>
+            {
+                self.dialog = .Settings;
+            }
+            .GoTo =>
+            {
+                self.dialog = .GoTo;
+            }
+            .FindEverywhere => self.findEverywhere(),
             else => self.executeInFile(command),
+        }
+    }
+
+    /// Shows the page that searches in all files, for what is selected.
+    void findEverywhere(*var self)
+    {
+        self.showsBottom = true;
+        self.bottomPage = .Search;
+        self.wantsSearchFocus = true;
+        self.search.wanted.selectAll();
+        val file = self.currentFile() ?? return;
+        val selected = file.document.selectedText();
+        if (selected.length > 0 && !texts.contains(selected, "\n"))
+        {
+            self.search.wanted.insert(selected);
+            self.search.wanted.selectAll();
         }
     }
 
@@ -817,6 +883,19 @@ pub resource struct Workbench
         helper.askForSuggestions(file.document.path(), file.document.placeOf(file.document.cursor));
     }
 
+    /// Asks for the parameters of the function that is called at the cursor.
+    pub void askForParameters(*var self)
+    {
+        val file = self.currentFile() ?? return;
+        val helper = self.helper() ?? return;
+        if (isCrucio(file.document.path()))
+        {
+            self.talkToCompiler();
+            self.showsCall = true;
+            helper.askForParameters(file.document.path(), file.document.placeOf(file.document.cursor));
+        }
+    }
+
     /// Writes the suggestion in the place of the word that was started.
     pub void acceptSuggestion(*var self, *assistant.Suggestion suggestion)
     {
@@ -851,6 +930,10 @@ pub resource struct Workbench
             file.fillIn(stops.items(), range.start + suggestion.addedImport().length, writtenLength);
         }
         file.showsCursor = true;
+        if (options.showsParameters && texts.contains(suggestion.code(), "($0)"))
+        {
+            self.askForParameters();
+        }
     }
 
     // -------------------------------------------------------- finding
@@ -1077,7 +1160,7 @@ pub resource struct Workbench
                     self.leaveFolder();
                 }
             }
-            .About, .None => {}
+            .About, .Settings, .GoTo, .None => {}
         }
     }
 

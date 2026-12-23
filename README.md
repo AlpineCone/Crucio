@@ -58,7 +58,7 @@ On Windows, give the first command the folder with forward slashes, build with `
 
 ## IDE
 
-The folder `ide` has an editor for Crucio that is written in Crucio, with SDL for its window. Everything in it can be done with the mouse. It shows mistakes while you type, offers fixes for them, and builds, runs and tests projects.
+The folder `ide` has an editor for Crucio that is written in Crucio, with SDL for its window. Everything in it can be done with the mouse. Pop-ups explain names, with the sizes of types and links to other types, and the settings change colors and fonts. It shows mistakes while you type, offers fixes for them, and builds, runs and tests projects.
 
 ```
 cd ide

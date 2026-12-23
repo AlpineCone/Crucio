@@ -283,6 +283,52 @@ pub resource struct Interface
         return self.canvas.widthOf(label, .Text, theme.textSize) + (if (hasIcon) 42 else 24);
     }
 
+    /// A switch with a title and a line about it. Returns true if it was changed.
+    pub bool toggle(*var self, uint64 widget, areas.Area area, string title, string about, *var bool isOn)
+    {
+        val touch = self.touch(widget, area);
+        if (touch.isOver)
+        {
+            self.mouseShape = .Hand;
+            self.canvas.fillRound(area, 6, theme.bar);
+        }
+        if (touch.isClicked)
+        {
+            *isOn = !*isOn;
+        }
+        var rest = textIn(area, 10);
+        val knob = rest.cutRight(36);
+        val track = areas.Area { x = knob.x, y = knob.y + knob.height / 2 - 10, width = 36, height = 20 };
+        self.canvas.fillRound(track, 10, if (*isOn) theme.accent else theme.hovered);
+        self.canvas.fillRound(areas.Area { x = if (*isOn) track.right() - 18 else track.x + 2, y = track.y + 2, width = 16, height = 16 }, 8, if (*isOn) theme.onAccent else theme.text);
+        _ = rest.cutTop(5);
+        _ = self.canvas.write(rest.cutTop(19), title, .Text, theme.textSize, theme.text);
+        _ = self.canvas.write(rest.cutTop(17), about, .Text, theme.smallSize, theme.weakText);
+        return touch.isClicked;
+    }
+
+    /// A number with a button on each side. Returns -1, 0 or 1 for the way to change it.
+    pub float32 stepper(*var self, string name, areas.Area area, string title, string value)
+    {
+        var rest = area;
+        var result = 0;
+        if (self.button(widgetNumber(name, 1), rest.cutRight(28), .Plus, "", ButtonLook { fill = theme.raised, iconSize = 12 }))
+        {
+            result = 1;
+        }
+        val middle = rest.cutRight(56);
+        val width = self.canvas.widthOf(value, .Text, theme.textSize);
+        _ = self.canvas.write(areas.Area { x = middle.x + (middle.width - width) / 2, y = middle.y, width = width + 2, height = middle.height }, value, .Text, theme.textSize, theme.text);
+        val less = rest.cutRight(28);
+        if (self.button(widgetNumber(name, 0), less, null, "", ButtonLook { fill = theme.raised }))
+        {
+            result = -1;
+        }
+        self.canvas.fill(areas.Area { x = less.x + 9, y = less.y + less.height / 2 - 0.5, width = 10, height = 1 }, theme.text);
+        _ = self.canvas.write(rest, title, .Text, theme.textSize, theme.text);
+        return cast<float32>(result);
+    }
+
     /// The bar at the side that shows which part of something long can be seen.
     /// Returns the new position.
     pub float32 scrollBar(*var self, uint64 widget, areas.Area area, float32 position, float32 seen, float32 whole)
@@ -301,7 +347,7 @@ pub resource struct Interface
             result = mathematics.limitToRange((self.mouseY - area.y - length / 2) / room * largest, 0, largest);
         }
         val thumb = areas.Area { x = area.x + 3, y = area.y + room * result / largest, width = area.width - 6, height = length };
-        self.canvas.fillRound(thumb, thumb.width / 2, if (touch.isHeld || touch.isOver) theme.faintText else theme.raised);
+        self.canvas.fillRound(thumb, thumb.width / 2, if (touch.isHeld || touch.isOver) theme.weakText else theme.faintText.withAlpha(120));
         return result;
     }
 
@@ -320,6 +366,27 @@ pub resource struct Interface
             return 0;
         }
         return if (isUpright) self.mouseX - area.x else self.mouseY - area.y;
+    }
+
+    /// Writes a name, with a color for the letters that were typed.
+    pub void writeMarked(*var self, areas.Area area, string label, uint64 letters)
+    {
+        _ = self.canvas.write(area, label, .Code, theme.textSize, theme.text);
+        val cell = self.canvas.codeWidth(theme.textSize);
+        var column = 0;
+        for (i in 0..mathematics.minimumOf<usize>(label.length, 64))
+        {
+            if (documents.isInsideCharacter(label[i]))
+            {
+                continue;
+            }
+            val x = area.x + cast<float32>(column) * cell;
+            column += 1;
+            if (letters >> cast<uint32>(i) & 1 != 0 && x + cell <= area.right())
+            {
+                self.canvas.writeCharacter(cast<char32>(label[i]), x, area.y, area.height, theme.textSize, theme.accent);
+            }
+        }
     }
 
     /// A field for one line of text. Returns true when Enter is pressed.
@@ -522,7 +589,7 @@ pub struct ButtonLook
     /// The button that most people want.
     pub Self strong()
     {
-        return Self { fill = theme.accent, color = theme.white, isStrong = true };
+        return Self { fill = theme.accent, color = theme.onAccent, isStrong = true };
     }
 
     /// One that stands out from what is behind it.
@@ -530,6 +597,18 @@ pub struct ButtonLook
     {
         return Self { fill = theme.raised };
     }
+}
+
+pub areas.Color colorOfIcon(icons.Icon icon)
+{
+    return switch (icon)
+    {
+        .Function => theme.ofWord(.Function),
+        .Type => theme.ofWord(.Type),
+        .Field, .Variable => theme.ofWord(.Number),
+        .Module => theme.accent,
+        else => theme.weakText,
+    };
 }
 
 /// The place for a text in an area, with space on both sides.

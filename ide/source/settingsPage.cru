@@ -1,0 +1,510 @@
+// The page where people choose colors, fonts and how the editor behaves. Everything
+// changes at once, so that they see it.
+
+import std.mathematics;
+import std.textBuffers;
+import std.texts;
+import areas;
+import canvas;
+import documents;
+import explanations;
+import fontFiles;
+import options;
+import settings;
+import theme;
+import widgets;
+import workbench;
+
+enum Page
+{
+    Colors,
+    Fonts,
+    Editor,
+
+    string title(*self)
+    {
+        return switch (*self) { .Colors => "Colors", .Fonts => "Fonts and sizes", .Editor => "Editor" };
+    }
+}
+
+string sample = """
+```crucio
+/// How far a point is from the start.
+pub float64 lengthOf(@escapes *Point point)
+{
+    val square = point.x * point.x + 0.5; // Not yet done.
+    return if (square > 0) rootOf(square) else fail("none");
+}
+```
+""";
+
+pub resource struct SettingsPage
+{
+    Page page = .Colors;
+    theme.Role role = .Accent;
+    // The color that is being changed. Gray has no hue, so this remembers it.
+    areas.Hue hue = areas.Hue { hue = 0, saturation = 0, value = 0 };
+    ?areas.Color hueColor = null;
+    pub documents.Document number;
+    fontFiles.FontSearch fonts;
+    explanations.Explanation preview;
+    float32 rolesScroll = 0;
+    float32 codeFontScroll = 0;
+    float32 textFontScroll = 0;
+    float32 choicesScroll = 0;
+
+    pub Self create()
+    {
+        var result = Self { number = documents.Document.create("", ""), fonts = fontFiles.FontSearch.create(), preview = explanations.Explanation.create() };
+        result.preview.setText(sample);
+        return result;
+    }
+
+    pub void release(self)
+    {
+        self.number.release();
+        self.fonts.release();
+        self.preview.release();
+    }
+
+    pub void show(*var self, *var widgets.Interface ui, *var workbench.Workbench bench, float32 width, float32 height)
+    {
+        val pageWidth = mathematics.minimumOf<float32>(820, width - 30);
+        val pageHeight = mathematics.minimumOf<float32>(620, height - 30);
+        val area = areas.Area { x = mathematics.roundDown((width - pageWidth) / 2), y = mathematics.roundDown((height - pageHeight) / 2), width = pageWidth, height = pageHeight };
+        ui.drawShadow(area, 10);
+        ui.canvas.outline(area, 10, theme.border, theme.panel);
+        var rest = area.inside(20);
+        var side = rest.cutLeft(150);
+        _ = rest.cutLeft(20);
+        _ = ui.canvas.write(side.cutTop(26), "Settings", .Bold, 16, theme.text);
+        _ = side.cutTop(12);
+        for (page in [Page.Colors, .Fonts, .Editor])
+        {
+            val row = side.cutTop(32);
+            val touch = ui.touch(widgets.widgetNumber("settingsPage", cast<usize>(page)), row);
+            if (touch.isOver)
+            {
+                ui.mouseShape = .Hand;
+            }
+            if (page == self.page || touch.isOver)
+            {
+                ui.canvas.fillRound(row, 6, if (page == self.page) theme.selected else theme.raised);
+            }
+            if (touch.isClicked)
+            {
+                self.page = page;
+                ui.focused = 0;
+            }
+            _ = ui.canvas.write(widgets.textIn(row, 12), page.title(), .Text, theme.textSize, theme.text);
+            _ = side.cutTop(3);
+        }
+        val done = side.cutBottom(30);
+        if (ui.button(widgets.widgetNumber("settingsDone"), done, null, "Done", widgets.ButtonLook.strong()) || ui.takeKey(27))
+        {
+            bench.settings.save();
+            bench.dialog = .None;
+            ui.focused = 0;
+        }
+        _ = side.cutBottom(8);
+        if (ui.button(widgets.widgetNumber("settingsUsual"), side.cutBottom(30), null, "Back to usual", widgets.ButtonLook { fill = theme.raised, hint = "Undo all changes on this page" }))
+        {
+            self.goBackToUsual(ui, bench);
+        }
+        switch (self.page)
+        {
+            .Colors => self.showColors(ui, rest),
+            .Fonts => self.showFonts(ui, bench, rest),
+            .Editor => self.showChoices(ui, rest),
+        }
+    }
+
+    void goBackToUsual(*var self, *var widgets.Interface ui, *var workbench.Workbench bench)
+    {
+        switch (self.page)
+        {
+            .Colors => theme.choosePalette(theme.palette),
+            .Fonts =>
+            {
+                theme.chooseSize(14);
+                theme.chooseSpacing(1.5);
+                theme.chooseScale(1);
+                _ = ui.canvas.useFontFile(.Code, "");
+                _ = ui.canvas.useFontFile(.Text, "");
+                bench.settings.codeFont.clear();
+                bench.settings.textFont.clear();
+            }
+            .Editor =>
+            {
+                for (i, choice in settings.choices)
+                {
+                    *settings.placeOfChoice(i) = choice.name != "cleansOnSave";
+                }
+                options.explainDelay = 400;
+            }
+        }
+    }
+
+    // -------------------------------------------------------- colors
+
+    void showColors(*var self, *var widgets.Interface ui, areas.Area area)
+    {
+        var rest = area;
+        var cards = rest.cutTop(78);
+        val count = cast<float32>(theme.palettes.length);
+        val cardWidth = (cards.width - 8 * (count - 1)) / count;
+        for (palette in theme.palettes)
+        {
+            self.showPalette(ui, cards.cutLeft(cardWidth), palette);
+            _ = cards.cutLeft(8);
+        }
+        _ = rest.cutTop(14);
+        self.showPreview(ui, rest.cutBottom(166));
+        _ = rest.cutBottom(12);
+        self.showRoles(ui, rest.cutLeft(rest.width * 0.5));
+        _ = rest.cutLeft(18);
+        self.showPicker(ui, rest);
+    }
+
+    void showPalette(*var self, *var widgets.Interface ui, areas.Area area, theme.Palette palette)
+    {
+        val touch = ui.touch(widgets.widgetNumber("palette", cast<usize>(palette)), area);
+        if (touch.isOver)
+        {
+            ui.mouseShape = .Hand;
+        }
+        if (touch.isClicked)
+        {
+            theme.choosePalette(palette);
+        }
+        val isChosen = theme.palette == palette;
+        ui.canvas.fillRound(area, 7, if (isChosen) theme.accent else if (touch.isOver) theme.hovered else theme.border);
+        val inner = area.inside(if (isChosen) 2 else 1);
+        ui.canvas.fillRound(inner, 6, theme.colorInPalette(palette, .Background));
+        var rest = widgets.textIn(inner, 9);
+        _ = rest.cutTop(9);
+        // Some lines, as if there was code.
+        val lines = [[theme.Role.Keyword, theme.Role.Function, theme.Role.Text], [theme.Role.Type, theme.Role.Text, theme.Role.String], [theme.Role.Comment, theme.Role.Comment, theme.Role.Accent]];
+        for (line, roles in lines)
+        {
+            var row = rest.cutTop(9);
+            for (i, role in roles)
+            {
+                val part = row.cutLeft(cast<float32>(12 + (line * 7 + i * 5) % 15));
+                ui.canvas.fillRound(areas.Area { x = part.x, y = part.y + 2, width = part.width, height = 4 }, 2, theme.colorInPalette(palette, role));
+                _ = row.cutLeft(4);
+            }
+        }
+        _ = ui.canvas.write(rest, palette.title(), .Text, theme.smallSize, theme.colorInPalette(palette, .Text));
+    }
+
+    void showPreview(*var self, *var widgets.Interface ui, areas.Area area)
+    {
+        ui.canvas.outline(area, 6, theme.border, theme.background);
+        val inner = area.inside(12);
+        self.preview.layOut(&ui.canvas, inner.width);
+        _ = self.preview.show(ui, inner, "preview");
+    }
+
+    void showRoles(*var self, *var widgets.Interface ui, areas.Area area)
+    {
+        ui.canvas.outline(area, 6, theme.border, theme.background);
+        var rest = area.inside(4);
+        float32 rowHeight = 25;
+        val whole = cast<float32>(theme.roleCount + 2) * rowHeight;
+        if (ui.isOver(rest))
+        {
+            self.rolesScroll -= ui.wheel * 3 * rowHeight;
+        }
+        self.rolesScroll = mathematics.limitToRange(self.rolesScroll, 0, areas.positive(whole - rest.height));
+        self.rolesScroll = ui.scrollBar(widgets.widgetNumber("rolesScroll"), rest.cutRight(12), self.rolesScroll, rest.height, whole);
+        ui.canvas.limitTo(rest);
+        var y = rest.y - self.rolesScroll;
+        for (i in 0..theme.roleCount)
+        {
+            val role = cast<theme.Role>(i);
+            if (i == 0 || role == theme.firstOfCode)
+            {
+                _ = ui.canvas.write(areas.Area { x = rest.x + 8, y = y, width = rest.width - 8, height = rowHeight }, if (i == 0) "The window" else "Code", .Bold, theme.smallSize, theme.weakText);
+                y += rowHeight;
+            }
+            var row = areas.Area { x = rest.x, y = y, width = rest.width, height = rowHeight };
+            y += rowHeight;
+            val touch = ui.touch(widgets.widgetNumber("role", i), row.sharedWith(rest));
+            if (touch.isOver)
+            {
+                ui.mouseShape = .Hand;
+            }
+            if (touch.isClicked)
+            {
+                self.role = role;
+                self.hueColor = null;
+                ui.focused = 0;
+            }
+            if (role == self.role || touch.isOver)
+            {
+                ui.canvas.fillRound(row, 4, if (role == self.role) theme.selected else theme.raised);
+            }
+            val swatch = row.cutLeft(38);
+            ui.canvas.outline(areas.Area { x = swatch.x + 8, y = swatch.y + 5, width = 24, height = 15 }, 3, theme.faintText, theme.colorOf(role));
+            if (theme.isOwnColor(role))
+            {
+                _ = ui.canvas.write(row.cutRight(56), "changed", .Text, theme.smallSize, theme.weakText);
+            }
+            _ = ui.canvas.write(row, role.title(), .Text, theme.textSize, theme.text);
+        }
+        ui.canvas.limitTo(null);
+    }
+
+    /// Lets people choose a color by pointing at it.
+    void showPicker(*var self, *var widgets.Interface ui, areas.Area area)
+    {
+        var rest = area;
+        val current = theme.colorOf(self.role);
+        if (self.hueColor == null || self.hueColor != current)
+        {
+            val hue = current.toHue();
+            // Black, white and gray keep the hue that was there before.
+            self.hue = areas.Hue { hue = if (hue.saturation == 0 || hue.value == 0) self.hue.hue else hue.hue, saturation = hue.saturation, value = hue.value };
+            self.hueColor = current;
+            self.writeNumber(current);
+        }
+        _ = ui.canvas.write(rest.cutTop(22), self.role.title(), .Bold, theme.textSize, theme.text);
+        var last = rest.cutBottom(30);
+        _ = rest.cutBottom(8);
+        val hues = rest.cutBottom(16);
+        _ = rest.cutBottom(8);
+        val square = rest;
+
+        // From white to the full color, and down to black.
+        ui.canvas.fillBetween(square, areas.Color.fromNumber(0xFFFFFF), areas.Color.fromHue(self.hue.hue, 1, 1));
+        ui.canvas.fillBetween(square, areas.Color.fromNumber(0).withAlpha(0), areas.Color.fromNumber(0), true);
+        for (part in 0..6)
+        {
+            val hue = cast<float32>(part) * 60;
+            ui.canvas.fillBetween(partOf(hues, part, 6), areas.Color.fromHue(hue, 1, 1), areas.Color.fromHue(hue + 60, 1, 1));
+        }
+        var isChanged = false;
+        val touch = ui.touch(widgets.widgetNumber("square"), square);
+        if (touch.isHeld)
+        {
+            self.hue.saturation = mathematics.limitToRange((ui.mouseX - square.x) / square.width, 0, 1);
+            self.hue.value = 1 - mathematics.limitToRange((ui.mouseY - square.y) / square.height, 0, 1);
+            isChanged = true;
+        }
+        val hueTouch = ui.touch(widgets.widgetNumber("hues"), hues);
+        if (hueTouch.isHeld)
+        {
+            self.hue.hue = mathematics.limitToRange((ui.mouseX - hues.x) / hues.width * 360, 0, 359.9);
+            isChanged = true;
+        }
+        if (isChanged)
+        {
+            ui.focused = 0;
+            self.useColor(areas.Color.fromHue(self.hue.hue, self.hue.saturation, self.hue.value));
+            self.writeNumber(theme.colorOf(self.role));
+        }
+        val x = square.x + self.hue.saturation * square.width;
+        val y = square.y + (1 - self.hue.value) * square.height;
+        ui.canvas.outline(areas.Area { x = x - 6, y = y - 6, width = 12, height = 12 }, 6, areas.Color.fromNumber(if (self.hue.value > 0.5) 0 else 0xFFFFFF), theme.colorOf(self.role));
+        ui.canvas.outline(areas.Area { x = hues.x + self.hue.hue / 360 * hues.width - 3, y = hues.y - 2, width = 6, height = hues.height + 4 }, 3, areas.Color.fromNumber(0), areas.Color.fromNumber(0xFFFFFF));
+
+        val version = self.number.version;
+        _ = ui.textField(widgets.widgetNumber("colorNumber"), last.cutLeft(96), &var self.number, "#5B8DEF");
+        if (self.number.version != version)
+        {
+            val written = readColor(self.number.text());
+            if (written != null)
+            {
+                self.useColor(written);
+                self.hue = written.toHue();
+            }
+        }
+        _ = last.cutLeft(8);
+        if (theme.isOwnColor(self.role) && ui.button(widgets.widgetNumber("usualColor"), last.cutLeft(ui.buttonWidth("Usual color", false)), null, "Usual color", widgets.ButtonLook.solid()))
+        {
+            theme.useUsualColor(self.role);
+            self.hueColor = null;
+            ui.focused = 0;
+        }
+    }
+
+    void useColor(*var self, areas.Color color)
+    {
+        theme.chooseColor(self.role, color);
+        self.hueColor = color;
+    }
+
+    void writeNumber(*var self, areas.Color color)
+    {
+        var letters = ['#'; 7];
+        for (i in 0..6)
+        {
+            letters[i + 1] = "0123456789ABCDEF"[color.toNumber() >> cast<uint32>(20 - 4 * i) & 15];
+        }
+        replaceValue(&var self.number, documents.Document.create("", letters[..])).release();
+    }
+
+    // -------------------------------------------------------- fonts
+
+    void showFonts(*var self, *var widgets.Interface ui, *var workbench.Workbench bench, areas.Area area)
+    {
+        self.fonts.goOn();
+        if (!self.fonts.isDone)
+        {
+            ui.drawAgainAt(ui.now + 1);
+        }
+        var rest = area;
+        var sizes = rest.cutTop(98);
+        var letters = ['\0'; 32];
+        val size = ui.stepper("codeSize", sizes.cutTop(28), "Size of code", textBuffers.formatIntoBuffer(&var letters[..], "{theme.codeSize:.0}") ?? "");
+        theme.changeSize(size);
+        _ = sizes.cutTop(7);
+        val spacing = ui.stepper("lineSpacing", sizes.cutTop(28), "Height of a line of code", textBuffers.formatIntoBuffer(&var letters[..], "{theme.lineSpacing:.1}") ?? "");
+        theme.chooseSpacing(theme.lineSpacing + spacing / 10);
+        _ = sizes.cutTop(7);
+        val scale = ui.stepper("interfaceScale", sizes.cutTop(28), "Size of the whole window", textBuffers.formatIntoBuffer(&var letters[..], "{theme.interfaceScale * 100:.0} %") ?? "");
+        theme.chooseScale(mathematics.roundToNearest((theme.interfaceScale + scale / 10) * 10) / 10);
+        _ = rest.cutTop(14);
+        self.showPreview(ui, rest.cutBottom(166));
+        _ = rest.cutBottom(12);
+        val left = rest.cutLeft((rest.width - 16) / 2);
+        _ = rest.cutLeft(16);
+        val codeFont = self.showFontList(ui, left, "Font for code", bench.settings.codeFont.text(), true);
+        if (codeFont != null)
+        {
+            self.useFont(ui, bench, .Code, codeFont);
+        }
+        val textFont = self.showFontList(ui, rest, "Font for everything else", bench.settings.textFont.text(), false);
+        if (textFont != null)
+        {
+            self.useFont(ui, bench, .Text, textFont);
+        }
+    }
+
+    /// 0 is the usual font, and the others follow in the order of the files.
+    void useFont(*var self, *var widgets.Interface ui, *var workbench.Workbench bench, canvas.FontKind kind, usize index)
+    {
+        val path = if (index == 0) "" else self.fonts.found.items()[index - 1].path();
+        if (!ui.canvas.useFontFile(kind, path))
+        {
+            bench.say("This font cannot be used here.");
+            return;
+        }
+        val place = if (kind == .Code) &var bench.settings.codeFont else &var bench.settings.textFont;
+        place.clear();
+        place.writeText(path);
+    }
+
+    ?usize showFontList(*var self, *var widgets.Interface ui, areas.Area area, string title, string chosen, bool isForCode)
+    {
+        var rest = area;
+        _ = ui.canvas.write(rest.cutTop(24), title, .Bold, theme.textSize, theme.text);
+        ui.canvas.outline(rest, 6, theme.border, theme.background);
+        rest = rest.inside(4);
+        float32 rowHeight = 25;
+        var float32 count = 1;
+        for (*file in self.fonts.found.items())
+        {
+            count += if (file.isForCode || !isForCode) 1 else 0;
+        }
+        val whole = count * rowHeight;
+        val scroll = if (isForCode) &var self.codeFontScroll else &var self.textFontScroll;
+        if (ui.isOver(rest))
+        {
+            *scroll -= ui.wheel * 3 * rowHeight;
+        }
+        *scroll = mathematics.limitToRange(*scroll, 0, areas.positive(whole - rest.height));
+        *scroll = ui.scrollBar(widgets.widgetNumber(title), rest.cutRight(12), *scroll, rest.height, whole);
+        ui.canvas.limitTo(rest);
+        var ?usize clicked = null;
+        var y = rest.y - *scroll;
+        for (i in 0..self.fonts.found.count() + 1)
+        {
+            if (i > 0 && isForCode && !self.fonts.found.items()[i - 1].isForCode)
+            {
+                continue;
+            }
+            val row = areas.Area { x = rest.x, y = y, width = rest.width, height = rowHeight };
+            y += rowHeight;
+            if (row.bottom() < rest.y || row.y > rest.bottom())
+            {
+                continue;
+            }
+            val path = if (i == 0) "" else self.fonts.found.items()[i - 1].path();
+            val touch = ui.touch(widgets.widgetNumber(title, i + 1), row.sharedWith(rest));
+            if (touch.isOver)
+            {
+                ui.mouseShape = .Hand;
+            }
+            if (touch.isClicked)
+            {
+                clicked = i;
+            }
+            if (path == chosen || touch.isOver)
+            {
+                ui.canvas.fillRound(row, 4, if (path == chosen) theme.selected else theme.raised);
+            }
+            val usual = if (isForCode) "JetBrains Mono (usual)" else "Inter (usual)";
+            _ = ui.canvas.write(widgets.textIn(row, 8), if (i == 0) usual else self.fonts.found.items()[i - 1].name(), .Text, theme.textSize, theme.text);
+        }
+        ui.canvas.limitTo(null);
+        return clicked;
+    }
+
+    // -------------------------------------------------------- choices
+
+    void showChoices(*var self, *var widgets.Interface ui, areas.Area area)
+    {
+        var rest = area;
+        float32 rowHeight = 48;
+        val whole = cast<float32>(settings.choices.length) * rowHeight + 44;
+        if (ui.isOver(rest))
+        {
+            self.choicesScroll -= ui.wheel * 60;
+        }
+        self.choicesScroll = mathematics.limitToRange(self.choicesScroll, 0, areas.positive(whole - rest.height));
+        self.choicesScroll = ui.scrollBar(widgets.widgetNumber("choicesScroll"), rest.cutRight(12), self.choicesScroll, rest.height, whole);
+        ui.canvas.limitTo(rest);
+        var y = rest.y - self.choicesScroll;
+        for (i, choice in settings.choices)
+        {
+            val row = areas.Area { x = rest.x, y = y, width = rest.width - 6, height = rowHeight - 2 };
+            y += rowHeight;
+            if (row.bottom() > rest.y && row.y < rest.bottom())
+            {
+                _ = ui.toggle(widgets.widgetNumber("choice", i), row, choice.title, choice.about, settings.placeOfChoice(i));
+            }
+        }
+        var letters = ['\0'; 32];
+        val row = areas.Area { x = rest.x + 10, y = y + 6, width = rest.width - 26, height = 28 };
+        val change = ui.stepper("explainDelay", row, "How long the mouse rests before a name is explained", textBuffers.formatIntoBuffer(&var letters[..], "{options.explainDelay / 1000:.1} s") ?? "");
+        options.explainDelay = mathematics.limitToRange(options.explainDelay + change * 100, 100, 2000);
+        ui.canvas.limitTo(null);
+    }
+}
+
+/// One field of a grid, without gaps between them.
+areas.Area partOf(areas.Area area, int32 column, int32 columns)
+{
+    val width = area.width / cast<float32>(columns);
+    return areas.Area { x = area.x + width * cast<float32>(column), y = area.y, width = width, height = area.height };
+}
+
+/// Reads a color such as "#FF8800".
+?areas.Color readColor(string text)
+{
+    val trimmed = texts.trimSpaces(text);
+    val digits = if (texts.startsWith(trimmed, "#")) trimmed[1..] else trimmed;
+    if (digits.length != 6)
+    {
+        return null;
+    }
+    return areas.Color.fromNumber(texts.readIntegerWithBase<uint32>(digits, 16) catch (_) return null);
+}
+
+test "colors as text"
+{
+    expect(readColor(" #ff8800") == areas.Color.fromNumber(0xFF8800));
+    expect(readColor("12345") == null && readColor("#12345x") == null);
+}

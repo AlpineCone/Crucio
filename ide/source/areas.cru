@@ -1,5 +1,7 @@
 // Places on the screen, and colors.
 
+import std.mathematics;
+
 /// All of this program counts in points. The canvas makes pixels of them.
 pub struct Area
 {
@@ -92,6 +94,47 @@ pub struct Color
         return Self { red = truncate<uint8>(number >> 16), green = truncate<uint8>(number >> 8), blue = truncate<uint8>(number) };
     }
 
+    pub uint32 toNumber(*self)
+    {
+        return cast<uint32>(self.red) << 16 | cast<uint32>(self.green) << 8 | self.blue;
+    }
+
+    /// From 0 for black to 255 for white, as people see it.
+    pub int32 brightness(*self)
+    {
+        return (299 * cast<int32>(self.red) + 587 * cast<int32>(self.green) + 114 * cast<int32>(self.blue)) / 1000;
+    }
+
+    /// Adds the same to red, green and blue. Less than 0 makes it darker.
+    pub Self brighter(*self, int32 step)
+    {
+        return Self { red = stepped(self.red, step), green = stepped(self.green, step), blue = stepped(self.blue, step), alpha = self.alpha };
+    }
+
+    /// From a hue between 0 and 360, and how colorful and how bright it is, between 0 and 1.
+    pub Self fromHue(float32 hue, float32 saturation, float32 value)
+    {
+        val sector = hue / 60;
+        return Self { red = partOfHue(sector + 5, saturation, value), green = partOfHue(sector + 3, saturation, value), blue = partOfHue(sector + 1, saturation, value) };
+    }
+
+    /// The opposite of 'fromHue'.
+    pub Hue toHue(*self)
+    {
+        val red = cast<float32>(self.red) / 255;
+        val green = cast<float32>(self.green) / 255;
+        val blue = cast<float32>(self.blue) / 255;
+        val largest = mathematics.maximumOf(red, mathematics.maximumOf(green, blue));
+        val range = largest - mathematics.minimumOf(red, mathematics.minimumOf(green, blue));
+        var float32 hue = 0;
+        if (range > 0)
+        {
+            hue = if (largest == red) (green - blue) / range else if (largest == green) 2 + (blue - red) / range else 4 + (red - green) / range;
+            hue = 60 * (if (hue < 0) hue + 6 else hue);
+        }
+        return Hue { hue = hue, saturation = if (largest > 0) range / largest else 0, value = largest };
+    }
+
     /// The same color, through which more can be seen.
     pub Self withAlpha(*self, uint8 alpha)
     {
@@ -99,7 +142,35 @@ pub struct Color
     }
 }
 
+pub struct Hue
+{
+    pub float32 hue;
+    pub float32 saturation;
+    pub float32 value;
+}
+
+uint8 stepped(uint8 part, int32 step)
+{
+    return cast<uint8>(mathematics.limitToRange(cast<int32>(part) + step, 0, 255));
+}
+
+uint8 partOfHue(float32 place, float32 saturation, float32 value)
+{
+    val k = if (place >= 6) place - 6 else place;
+    val part = mathematics.limitToRange(mathematics.minimumOf(k, 4 - k), 0, 1);
+    return cast<uint8>((value - value * saturation * part) * 255 + 0.5);
+}
+
 pub usize positiveDifference(usize first, usize second)
 {
     return if (first > second) first - second else 0;
+}
+
+test "hues"
+{
+    for (number in [cast<uint32>(0xFF0000), 0x00FF00, 0x0000FF, 0xFFFFFF, 0x000000, 0x5B8DEF, 0xE5B454, 0x123456])
+    {
+        val hue = Color.fromNumber(number).toHue();
+        expect(Color.fromHue(hue.hue, hue.saturation, hue.value).toNumber() == number);
+    }
 }

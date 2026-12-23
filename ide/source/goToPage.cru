@@ -1,0 +1,278 @@
+// The box that goes to a file, or to anything that has a name in the project.
+
+import std.collections;
+import std.files;
+import std.mathematics;
+import std.texts;
+import areas;
+import assistant;
+import documents;
+import fileTree;
+import icons;
+import search;
+import theme;
+import widgets;
+import workbench;
+import c "SDL3/SDL.h" as sdl;
+
+/// Something to go to.
+struct Entry
+{
+    bool isFile;
+    usize index; // In the files or in the symbols.
+    int32 score;
+    uint64 letters;
+}
+
+usize mostEntries = 200;
+float32 rowHeight = 28;
+
+pub resource struct GoToPage
+{
+    pub documents.Document wanted;
+    texts.TextList paths;
+    collections.List<Entry> entries;
+    usize chosen = 0;
+    float32 scroll = 0;
+    bool isOpen = false;
+    int64 askedVersion = -1;
+    uint32 symbolsVersion = 0;
+
+    pub Self create()
+    {
+        return Self { wanted = documents.Document.create("", ""), paths = texts.TextList.create(), entries = collections.List<Entry>.create() };
+    }
+
+    pub void release(self)
+    {
+        self.wanted.release();
+        self.paths.release();
+        self.entries.release();
+    }
+
+    pub void show(*var self, *var widgets.Interface ui, *var workbench.Workbench bench, float32 width, float32 height)
+    {
+        val field = widgets.widgetNumber("goTo");
+        if (!self.isOpen)
+        {
+            self.isOpen = true;
+            self.askedVersion = -1;
+            self.wanted.selectAll();
+            self.wanted.insert("");
+            replaceValue(&var self.paths, texts.TextList.create()).release();
+            fileTree.listFiles(bench.folder(), &var self.paths);
+        }
+        self.update(bench);
+
+        val most = mathematics.minimumOf<float32>(height - 140, 14 * rowHeight);
+        val listHeight = mathematics.limitToRange(cast<float32>(self.entries.count()) * rowHeight, rowHeight, areas.positive(most));
+        val boxWidth = mathematics.minimumOf<float32>(width - 40, 620);
+        val area = areas.Area { x = mathematics.roundDown((width - boxWidth) / 2), y = 48, width = boxWidth, height = listHeight + 56 };
+        if (ui.takeKey(sdl.SDLK_ESCAPE) || ui.wasPressed && !area.contains(ui.mouseX, ui.mouseY))
+        {
+            self.close(ui, bench);
+            return;
+        }
+        if (ui.takeKey(sdl.SDLK_DOWN) && self.chosen + 1 < self.entries.count())
+        {
+            self.chosen += 1;
+            self.showChosen(listHeight);
+        }
+        if (ui.takeKey(sdl.SDLK_UP) && self.chosen > 0)
+        {
+            self.chosen -= 1;
+            self.showChosen(listHeight);
+        }
+
+        ui.cover(areas.Area { x = 0, y = 0, width = width, height = height });
+        ui.drawShadow(area, 8);
+        ui.canvas.outline(area, 8, theme.border, theme.panel);
+        var rest = area;
+        _ = rest.cutTop(9);
+        val isDone = ui.textField(field, textIn(rest.cutTop(30)), &var self.wanted, "Name of a file, function, type or field");
+        _ = rest.cutTop(9);
+        _ = rest.cutBottom(8);
+        val clicked = self.showEntries(ui, bench, rest);
+        if (isDone || clicked)
+        {
+            self.goToChosen(ui, bench);
+        }
+    }
+
+    void close(*var self, *var widgets.Interface ui, *var workbench.Workbench bench)
+    {
+        self.isOpen = false;
+        bench.dialog = .None;
+        ui.focused = 0;
+    }
+
+    /// Looks for what fits when something was typed, or when the compiler has answered.
+    void update(*var self, *var workbench.Workbench bench)
+    {
+        val helper = bench.helper();
+        val isNew = self.askedVersion != self.wanted.version;
+        if (isNew)
+        {
+            self.askedVersion = self.wanted.version;
+            self.chosen = 0;
+            self.scroll = 0;
+            if (helper != null)
+            {
+                helper.askForSymbols(self.wanted.text());
+            }
+        }
+        if (!isNew && (helper == null || helper.symbolsVersion == self.symbolsVersion))
+        {
+            return;
+        }
+        self.entries.clear();
+        val text = texts.trimSpaces(self.wanted.text());
+        for (i, path in self.paths.items())
+        {
+            val found = search.matchName(files.fileNameOf(path), text) ?? continue;
+            if (text.length > 0 || workbench.isCrucio(path))
+            {
+                self.entries.append(Entry { isFile = true, index = i, score = found.score, letters = found.letters });
+            }
+        }
+        if (helper != null)
+        {
+            self.symbolsVersion = helper.symbolsVersion;
+            for (i, *symbol in helper.symbols.items())
+            {
+                val found = search.matchName(symbol.name(), text) ?? continue;
+                if (text.length > 0)
+                {
+                    self.entries.append(Entry { isFile = false, index = i, score = found.score, letters = found.letters });
+                }
+            }
+        }
+        if (text.length > 0)
+        {
+            collections.sortItemsBy(self.entries.mutableItems(), bool(*Entry first, *Entry second) { return first.score > second.score; });
+        }
+        while (self.entries.count() > mostEntries)
+        {
+            _ = self.entries.removeAt(self.entries.count() - 1);
+        }
+        self.chosen = if (self.chosen < self.entries.count()) self.chosen else 0;
+    }
+
+    void showChosen(*var self, float32 height)
+    {
+        val y = cast<float32>(self.chosen) * rowHeight;
+        self.scroll = mathematics.limitToRange(self.scroll, y + rowHeight - height, y);
+    }
+
+    /// Returns true when one of them is clicked, which is the chosen one then.
+    bool showEntries(*var self, *var widgets.Interface ui, *var workbench.Workbench bench, areas.Area area)
+    {
+        val whole = cast<float32>(self.entries.count()) * rowHeight;
+        if (whole == 0)
+        {
+            _ = ui.canvas.write(widgets.textIn(area, 18), "Nothing in this project has such a name.", .Text, theme.textSize, theme.weakText);
+            return false;
+        }
+        self.scroll = mathematics.limitToRange(self.scroll - ui.wheel * 3 * rowHeight, 0, areas.positive(whole - area.height));
+        var list = area;
+        self.scroll = ui.scrollBar(widgets.widgetNumber("goToScroll"), list.cutRight(12), self.scroll, area.height, whole);
+        var isClicked = false;
+        ui.canvas.limitTo(list);
+        for (i, entry in self.entries.items())
+        {
+            val row = areas.Area { x = list.x + 9, y = list.y + cast<float32>(i) * rowHeight - self.scroll, width = list.width - 12, height = rowHeight };
+            if (row.bottom() < list.y || row.y > list.bottom())
+            {
+                continue;
+            }
+            val touch = ui.touch(widgets.widgetNumber("goToEntry", i), row.sharedWith(list));
+            if (touch.isOver)
+            {
+                ui.mouseShape = .Hand;
+            }
+            if (i == self.chosen || touch.isOver)
+            {
+                ui.canvas.fillRound(row, 5, if (i == self.chosen) theme.selected else theme.hovered);
+            }
+            if (touch.isClicked)
+            {
+                self.chosen = i;
+                isClicked = true;
+            }
+            self.showEntry(ui, bench, entry, row);
+        }
+        ui.canvas.limitTo(null);
+        return isClicked;
+    }
+
+    void showEntry(*var self, *var widgets.Interface ui, *var workbench.Workbench bench, Entry entry, areas.Area area)
+    {
+        var row = area;
+        _ = row.cutLeft(8);
+        var label = "";
+        var place = "";
+        var icon = icons.Icon.File;
+        if (entry.isFile)
+        {
+            val path = self.paths.items()[entry.index];
+            label = files.fileNameOf(path);
+            place = insideOf(files.folderOf(path), bench.folder());
+            icon = if (workbench.isCrucio(path)) .Module else .File;
+        }
+        else
+        {
+            val helper = bench.helper() ?? return;
+            if (entry.index >= helper.symbols.count())
+            {
+                return;
+            }
+            val symbol = &helper.symbols.items()[entry.index];
+            label = symbol.name();
+            place = symbol.container();
+            icon = symbol.icon;
+        }
+        ui.canvas.drawIcon(row.cutLeft(20), icon, 15, widgets.colorOfIcon(icon));
+        _ = row.cutLeft(8);
+        ui.writeMarked(row, label, entry.letters);
+        val width = ui.canvas.widthOf(label, .Code, theme.textSize) + 16;
+        val placeWidth = ui.canvas.widthOf(place, .Text, theme.smallSize) + 10;
+        if (width + placeWidth < row.width)
+        {
+            _ = ui.canvas.write(row.cutRight(placeWidth), place, .Text, theme.smallSize, theme.weakText);
+        }
+    }
+
+    void goToChosen(*var self, *var widgets.Interface ui, *var workbench.Workbench bench)
+    {
+        if (self.chosen >= self.entries.count())
+        {
+            return;
+        }
+        val entry = self.entries.items()[self.chosen];
+        self.close(ui, bench);
+        if (entry.isFile)
+        {
+            bench.openFile(self.paths.items()[entry.index]);
+            return;
+        }
+        val helper = bench.helper() ?? return;
+        if (entry.index < helper.symbols.count())
+        {
+            val symbol = &helper.symbols.items()[entry.index];
+            val path = assistant.copyOf(symbol.location.path());
+            defer path.release();
+            bench.goTo(path.text(), symbol.location.start, symbol.location.end);
+        }
+    }
+}
+
+areas.Area textIn(areas.Area area)
+{
+    return areas.Area { x = area.x + 10, y = area.y, width = area.width - 20, height = area.height };
+}
+
+/// A folder without the one of the project in front of it.
+pub string insideOf(string path, string folder)
+{
+    return if (path.length > folder.length + 1 && texts.startsWith(path, folder)) path[folder.length + 1..] else "";
+}

@@ -1,0 +1,123 @@
+// Finds names from a few of their letters, such as 'int32' from "i3".
+
+import std.texts;
+
+/// How well a name fits. More is better.
+pub struct Match
+{
+    pub int32 score = 0;
+    /// One bit for each of the first 64 letters of the name that was asked for.
+    pub uint64 letters = 0;
+}
+
+usize mostWanted = 32;
+usize mostLetters = 96;
+int32 nothing = -1_000_000;
+
+/// Whether a word inside of a name begins here, as 'B' in "myBox" or '3' in "int32".
+bool startsWord(string name, usize index)
+{
+    if (index == 0)
+    {
+        return true;
+    }
+    val before = name[index - 1];
+    val letter = name[index];
+    val isLarge = letter >= 'A' && letter <= 'Z';
+    val wasLarge = before >= 'A' && before <= 'Z';
+    return before == '_' || before == '.' || before == '/' || before == ' ' || isLarge && !wasLarge || texts.isAsciiDigit(letter) && !texts.isAsciiDigit(before);
+}
+
+/// Looks for all letters of `wanted` in a name, in the same order but not
+/// necessarily next to each other. Null if one of them is missing.
+pub ?Match matchName(string name, string wanted)
+{
+    if (wanted.length == 0)
+    {
+        return Match {};
+    }
+    if (wanted.length > name.length || wanted.length > mostWanted)
+    {
+        return null;
+    }
+    // Most names do not fit, which is quick to find out.
+    var usize found = 0;
+    for (letter in name)
+    {
+        if (found < wanted.length && texts.toAsciiLowercase(letter) == texts.toAsciiLowercase(wanted[found]))
+        {
+            found += 1;
+        }
+    }
+    if (found < wanted.length)
+    {
+        return null;
+    }
+    // The best way to have the letters so far, for each place of the last one.
+    val length = if (name.length < mostLetters) name.length else mostLetters;
+    var best = [Match { score = nothing }; mostLetters];
+    for (i, letter in wanted)
+    {
+        var next = [Match { score = nothing }; mostLetters];
+        var before = Match { score = nothing }; // The best one that ends further to the left.
+        for (k in 0..length)
+        {
+            val isSame = texts.toAsciiLowercase(name[k]) == texts.toAsciiLowercase(letter);
+            if (isSame)
+            {
+                var score = 1 + (if (startsWord(name, k)) 8 else 0) + (if (name[k] == letter) 1 else 0);
+                var from = Match { score = if (i == 0) -(if (k < 6) cast<int32>(k) else 6) else before.score - 1 };
+                from.letters = before.letters;
+                if (i > 0 && k > 0 && best[k - 1].score + 6 > from.score)
+                {
+                    from = Match { score = best[k - 1].score + 6, letters = best[k - 1].letters };
+                }
+                if (i == 0)
+                {
+                    from.letters = 0;
+                    score += if (k == 0) 10 else 0;
+                }
+                if (from.score > nothing / 2)
+                {
+                    next[k] = Match { score = from.score + score, letters = from.letters | (if (k < 64) cast<uint64>(1) << cast<uint32>(k) else 0) };
+                }
+            }
+            if (i > 0 && best[k].score > before.score)
+            {
+                before = best[k];
+            }
+        }
+        best = next;
+    }
+    var result = Match { score = nothing };
+    for (k in 0..length)
+    {
+        if (best[k].score > result.score)
+        {
+            result = best[k];
+        }
+    }
+    if (result.score <= nothing / 2)
+    {
+        return null;
+    }
+    // Among similar ones, the shorter name is meant more often.
+    result.score -= cast<int32>((name.length - wanted.length) / 4);
+    result.score += if (name.length == wanted.length) 20 else 0;
+    return result;
+}
+
+test "letters of a name"
+{
+    expect(matchName("int32", "i3") != null);
+    expect(matchName("int32", "3i") == null);
+    expect(matchName("int32", "int323") == null);
+    expect((matchName("int32", "i3") ?? Match {}).letters == 0b01001);
+    // What people mean most often comes first.
+    val better = [["int32", "i3", "uint32"], ["print", "print", "printLine"], ["SDL_CreateWindow", "cw", "SDL_CloseAudioWork"],
+        ["readTextFile", "rtf", "startOfTheFile"], ["count", "co", "account"], ["windowWidth", "ww", "windowGrow"]];
+    for (each in better)
+    {
+        expect((matchName(each[0], each[1]) ?? Match {}).score > (matchName(each[2], each[1]) ?? Match { score = nothing }).score);
+    }
+}

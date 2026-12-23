@@ -4,6 +4,7 @@ import std.collections;
 import std.files;
 import std.mathematics;
 import std.texts;
+import options;
 
 /// One change, which can be undone.
 resource struct Edit
@@ -501,7 +502,20 @@ pub resource struct Document
                 self.moveTo(range.start + 1, false);
                 return;
             }
-            val closing = switch (letter) { '(' => ")", '[' => "]", '{' => "}", '"' => "\"", else => "" };
+            if (letter == ';' && range.isEmpty() && options.finishesStatements)
+            {
+                val line = self.lineRange(self.lineOf(range.start));
+                val end = endOfStatement(text[line.start..line.end], range.start - line.start) ?? range.start - line.start;
+                self.moveTo(line.start + end, false);
+                if (line.start + end < line.end && text[line.start + end] == ';')
+                {
+                    self.moveTo(line.start + end + 1, false);
+                    return;
+                }
+                self.insert(newText);
+                return;
+            }
+            val closing = if (!options.closesBrackets) "" else switch (letter) { '(' => ")", '[' => "]", '{' => "}", '"' => "\"", else => "" };
             if (closing.length > 0)
             {
                 if (!range.isEmpty())
@@ -779,6 +793,105 @@ test "typing, undoing and lines"
         document.redo();
     }
     expect(document.text() == "one(a)\n{\n    x\n}\ntwo\nthree" && document.isChanged());
+}
+
+/// Where the ';' of a statement belongs when only closing brackets follow the
+/// cursor. Null if something else follows, or if this is a text or a comment.
+?usize endOfStatement(string line, usize cursor)
+{
+    var quote = '\0';
+    var usize position = 0;
+    while (position < cursor)
+    {
+        val letter = line[position];
+        if (quote != '\0')
+        {
+            position += if (letter == '\\') 1 else 0;
+            quote = if (letter == quote) '\0' else quote;
+        }
+        else if (letter == '"' || letter == '\'')
+        {
+            quote = letter;
+        }
+        else if (texts.startsWith(line[position..], "//"))
+        {
+            return null;
+        }
+        position += 1;
+    }
+    if (quote != '\0')
+    {
+        return null;
+    }
+    var end = cursor;
+    for (i in cursor..line.length)
+    {
+        val letter = line[i];
+        if (letter == ')' || letter == ']' || letter == '}' && closesValue(line, i))
+        {
+            end = i + 1;
+        }
+        else if (letter == ';')
+        {
+            return i;
+        }
+        else if (letter == '}' || texts.startsWith(line[i..], "//"))
+        {
+            break;
+        }
+        else if (letter != ' ')
+        {
+            return null;
+        }
+    }
+    return end;
+}
+
+/// Whether a brace ends a value, as in 'Point { x = 1 }', and not a block.
+bool closesValue(string line, usize brace)
+{
+    var depth = 0;
+    for (k in 0..brace + 1)
+    {
+        val i = brace - k;
+        depth += if (line[i] == '}') 1 else if (line[i] == '{') -1 else 0;
+        if (depth > 0)
+        {
+            continue;
+        }
+        // The name of a type stands in front of a value.
+        val before = texts.trimSpaces(line[..i]);
+        var start = before.length;
+        while (start > 0 && isWordLetter(before[start - 1]))
+        {
+            start -= 1;
+        }
+        val ahead = texts.trimSpaces(before[..start]);
+        val declares = texts.endsWith(ahead, "struct") || texts.endsWith(ahead, "enum") || texts.endsWith(ahead, "union") || texts.endsWith(ahead, "interface");
+        val isName = start < before.length && before[start] >= 'A' && before[start] <= 'Z';
+        return isName && !declares || texts.endsWith(before, ">") && !texts.endsWith(before, "=>");
+    }
+    return false;
+}
+
+test "the end of a statement"
+{
+    // The '|' is the cursor, before and after ';' is typed.
+    val changes = [["print(add(1, 2|))", "print(add(1, 2));|"], ["a[b(|)]", "a[b()];|"], ["f(1|);", "f(1);|"], ["f(\"a|\")", "f(\"a;|\")"],
+        ["defer { close(a|) }", "defer { close(a);| }"], ["var p = Point { x = 1| }", "var p = Point { x = 1 };|"], ["f(a|, b)", "f(a;|, b)"],
+        ["x = 1|", "x = 1;|"], ["// f(a|)", "// f(a;|)"], ["f(a|) // b", "f(a);| // b"], ["f(\"(\", ')'|)", "f(\"(\", ')');|"], ["struct A { int32 a| }", "struct A { int32 a;| }"]];
+    for (each in changes)
+    {
+        val before = texts.splitAtFirst(each[0], "|") ?? return;
+        var document = Document.create("", before.before);
+        defer document.release();
+        document.moveTo(before.before.length, false);
+        document.insert(before.after);
+        document.moveTo(before.before.length, false);
+        document.typeText(";");
+        document.insert("|");
+        expect(document.text() == each[1]);
+    }
 }
 
 test "comments and indentation"

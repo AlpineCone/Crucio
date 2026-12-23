@@ -1,0 +1,248 @@
+// Finds the fonts that are installed.
+
+import std.collections;
+import std.files;
+import std.processes;
+import std.texts;
+import assistant;
+import fonts;
+
+pub resource struct FontFile
+{
+    texts.TextBuilder pathText;
+    texts.TextBuilder nameText;
+    pub bool isForCode; // All letters are equally wide.
+
+    pub string path(*self)
+    {
+        return self.pathText.text();
+    }
+
+    pub string name(*self)
+    {
+        return self.nameText.text();
+    }
+
+    pub void release(self)
+    {
+        self.pathText.release();
+        self.nameText.release();
+    }
+}
+
+/// Looks at a few files at a time, because there can be a thousand.
+pub resource struct FontSearch
+{
+    texts.TextList files;
+    usize next = 0;
+    bool hasStarted = false;
+    pub bool isDone = false;
+    pub collections.List<FontFile> found;
+
+    pub Self create()
+    {
+        return Self { files = texts.TextList.create(), found = collections.List<FontFile>.create() };
+    }
+
+    pub void release(self)
+    {
+        self.files.release();
+        self.found.releaseEach(void(FontFile file) { file.release(); });
+    }
+
+    pub void goOn(*var self)
+    {
+        if (self.isDone)
+        {
+            return;
+        }
+        if (!self.hasStarted)
+        {
+            self.hasStarted = true;
+            self.findFiles();
+        }
+        for (_ in 0..12)
+        {
+            if (self.next == self.files.count())
+            {
+                self.isDone = true;
+                break;
+            }
+            val path = assistant.copyOf(self.files.items()[self.next]);
+            defer path.release();
+            self.next += 1;
+            self.look(path.text()) catch (_) {};
+        }
+        collections.sortItemsBy(self.found.mutableItems(), bool(*FontFile first, *FontFile second) { return texts.comesBefore(first.name(), second.name()); });
+    }
+
+    void findFiles(*var self)
+    {
+        comptime if (target.operatingSystem == .Windows)
+        {
+            self.addFolderIn("WINDIR", "/Fonts");
+            self.addFolderIn("LOCALAPPDATA", "/Microsoft/Windows/Fonts");
+        }
+        else if (target.operatingSystem == .MacOs)
+        {
+            self.addFolder("/System/Library/Fonts", 0);
+            self.addFolder("/Library/Fonts", 0);
+            self.addFolderIn("HOME", "/Library/Fonts");
+        }
+        else
+        {
+            self.addFolder("/usr/share/fonts", 0);
+            self.addFolder("/usr/local/share/fonts", 0);
+            self.addFolderIn("HOME", "/.fonts");
+            self.addFolderIn("HOME", "/.local/share/fonts");
+        }
+    }
+
+    void addFolderIn(*var self, string variable, string rest)
+    {
+        var folder = processes.environmentVariable(variable) ?? return;
+        defer folder.release();
+        folder.writeText(rest);
+        self.addFolder(folder.text(), 0);
+    }
+
+    void addFolder(*var self, string folder, uint32 depth)
+    {
+        val contents = files.readFolder(folder) catch (_) return;
+        defer contents.release();
+        for (*entry in contents.entries())
+        {
+            var path = assistant.copyOf(folder);
+            defer path.release();
+            path.writeText("/");
+            path.writeText(entry.name);
+            val extension = files.extensionOf(entry.name);
+            if (entry.kind == .Folder && depth < 6)
+            {
+                self.addFolder(path.text(), depth + 1);
+            }
+            else if (texts.isEqualIgnoringAsciiCase(extension, "ttf") || texts.isEqualIgnoringAsciiCase(extension, "ttc"))
+            {
+                self.files.append(path.text());
+            }
+        }
+    }
+
+    /// Reads only what tells the name of a font, because some files are large.
+    files.FileError!void look(*var self, string path)
+    {
+        var file = try files.openForReading(path);
+        defer file.close();
+        var head = [cast<uint8>(0); 1024];
+        if (try file.readBytes(&var head[..]) < 100)
+        {
+            return;
+        }
+        // Of several fonts in one file, the first one is the usual one.
+        usize start = if (fonts.readFour(head[..], 0) == 0x74746366) fonts.readFour(head[..], 12) else 0;
+        if (start + 12 + 16 * 40 > head.length)
+        {
+            return;
+        }
+        if (fonts.findTable(head[..], "glyf", start) == 0 || fonts.findTable(head[..], "cmap", start) == 0)
+        {
+            return;
+        }
+        var system = [cast<uint8>(0); 40];
+        val systemPlace = fonts.findTable(head[..], "OS/2", start);
+        if (systemPlace != 0)
+        {
+            try file.moveTo(systemPlace);
+            _ = try file.readBytes(&var system[..]);
+        }
+        var post = [cast<uint8>(0); 16];
+        val postPlace = fonts.findTable(head[..], "post", start);
+        if (postPlace != 0)
+        {
+            try file.moveTo(postPlace);
+            _ = try file.readBytes(&var post[..]);
+        }
+        val namePlace = fonts.findTable(head[..], "name", start);
+        if (namePlace == 0)
+        {
+            return;
+        }
+        var names = [cast<uint8>(0); 16384];
+        try file.moveTo(namePlace);
+        _ = try file.readBytes(&var names[..]);
+        val style = nameIn(names[..], 2);
+        defer style.release();
+        val isUsual = style.length() == 0 || style.text() == "Regular" || style.text() == "Book" || style.text() == "Roman" || style.text() == "Normal" || style.text() == "Text";
+        val name = nameIn(names[..], 1);
+        if (!isUsual || name.length() == 0 || name.text()[0] == '.' || self.knows(name.text()))
+        {
+            name.release();
+            return;
+        }
+        val isForCode = fonts.readFour(post[..], 12) != 0 || system[32] == 2 && system[35] == 9;
+        self.found.append(FontFile { pathText = assistant.copyOf(path), nameText = name, isForCode = isForCode });
+    }
+
+    bool knows(*self, string name)
+    {
+        for (*file in self.found.items())
+        {
+            if (file.name() == name)
+            {
+                return true;
+            }
+        }
+        return false;
+    }
+}
+
+/// One of the names of a font in English: 1 is its family, and 2 its style.
+@escapes texts.TextBuilder nameIn([]uint8 table, uint32 wanted)
+{
+    var result = texts.TextBuilder.create();
+    usize letters = fonts.readTwo(table, 4);
+    for (i in 0..fonts.readTwo(table, 2))
+    {
+        val entry = 6 + 12 * cast<usize>(i);
+        val platform = fonts.readTwo(table, entry);
+        val language = fonts.readTwo(table, entry + 4);
+        val isWide = platform == 3 && language == 0x409 || platform == 0;
+        if (fonts.readTwo(table, entry + 6) != wanted || !isWide && !(platform == 1 && language == 0))
+        {
+            continue;
+        }
+        result.clear();
+        usize length = fonts.readTwo(table, entry + 8);
+        val start = letters + fonts.readTwo(table, entry + 10);
+        var usize position = 0;
+        while (position < length)
+        {
+            val code = if (isWide) fonts.readTwo(table, start + position) else fonts.readTwo(table, start + position) >> 8;
+            position += if (isWide) 2 else 1;
+            if (code >= 32 && (code < 127 || isWide && code < 0xD800))
+            {
+                result.append("{cast<char32>(code)}");
+            }
+        }
+        if (isWide && result.length() > 0)
+        {
+            break;
+        }
+    }
+    return result;
+}
+
+test "installed fonts are found"
+{
+    var search = FontSearch.create();
+    defer search.release();
+    while (!search.isDone)
+    {
+        search.goOn();
+    }
+    for (*file in search.found.items())
+    {
+        expect(file.name().length > 0 && file.path().length > 4);
+    }
+    expect(search.files.count() < 20 || search.found.count() > 0);
+}

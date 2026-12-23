@@ -6,6 +6,7 @@ import std.processes;
 import std.texts;
 import connections;
 import documents;
+import explanations;
 import icons;
 import problems;
 
@@ -18,6 +19,10 @@ enum Purpose
     Uses,
     Changes, // Renaming and formatting.
     Fixes,
+    Link,
+    Details,
+    Parameters,
+    Symbols,
     Other,
 }
 
@@ -31,6 +36,7 @@ pub resource struct Suggestion
     texts.TextBuilder importText; // A line to add at the top, or nothing.
     pub documents.Place importPlace;
     pub icons.Icon icon;
+    int64 number; // The compiler knows it by this one.
 
     pub string label(*self)
     {
@@ -78,6 +84,33 @@ pub resource struct Location
     pub void release(self)
     {
         self.pathText.release();
+    }
+}
+
+/// Something with a name in the project.
+pub resource struct Symbol
+{
+    texts.TextBuilder nameText;
+    texts.TextBuilder containerText;
+    pub Location location;
+    pub icons.Icon icon;
+
+    pub string name(*self)
+    {
+        return self.nameText.text();
+    }
+
+    /// The module, and the type if it is a part of one.
+    pub string container(*self)
+    {
+        return self.containerText.text();
+    }
+
+    pub void release(self)
+    {
+        self.nameText.release();
+        self.containerText.release();
+        self.location.release();
     }
 }
 
@@ -132,13 +165,28 @@ pub resource struct Assistant
     /// Goes up when new suggestions are there.
     pub uint32 suggestionsVersion = 0;
     int64 suggestionsQuestion = 0;
-    pub texts.TextBuilder explanation;
+    /// The last one is shown, and the ones before it were left by clicking a name.
+    collections.List<explanations.Explanation> explanations;
     int64 explanationQuestion = 0;
+    /// About the chosen suggestion.
+    pub explanations.Explanation details;
+    texts.TextBuilder detailsLabel;
+    int64 detailsQuestion = 0;
+    /// How to call the function around the cursor, or nothing.
+    pub texts.TextBuilder call;
+    /// Where the parameter that is written now stands in it.
+    pub usize parameterStart = 0;
+    pub usize parameterEnd = 0;
+    int64 callQuestion = 0;
     /// Where to go, after the question where something is declared.
     pub collections.List<Location> definitions;
     pub bool hasDefinitions = false;
     pub collections.List<Location> uses;
     pub bool hasUses = false;
+    pub collections.List<Symbol> symbols;
+    /// Goes up when new symbols are there.
+    pub uint32 symbolsVersion = 0;
+    int64 symbolsQuestion = 0;
     pub collections.List<TextChange> changes;
     pub bool hasChanges = false;
     texts.TextBuilder formattedPath;
@@ -160,8 +208,12 @@ pub resource struct Assistant
             waiting = texts.TextBuilder.create(),
             problems = collections.List<problems.Problem>.create(),
             suggestions = collections.List<Suggestion>.create(),
-            explanation = texts.TextBuilder.create(),
+            explanations = collections.List<explanations.Explanation>.create(),
+            details = explanations.Explanation.create(),
+            detailsLabel = texts.TextBuilder.create(),
+            call = texts.TextBuilder.create(),
             definitions = collections.List<Location>.create(),
+            symbols = collections.List<Symbol>.create(),
             uses = collections.List<Location>.create(),
             changes = collections.List<TextChange>.create(),
             fixes = collections.List<Fix>.create(),
@@ -182,8 +234,12 @@ pub resource struct Assistant
         self.waiting.release();
         self.problems.releaseEach(void(problems.Problem problem) { problem.release(); });
         self.suggestions.releaseEach(void(Suggestion suggestion) { suggestion.release(); });
-        self.explanation.release();
+        self.explanations.releaseEach(void(explanations.Explanation each) { each.release(); });
+        self.details.release();
+        self.detailsLabel.release();
+        self.call.release();
         self.definitions.releaseEach(void(Location location) { location.release(); });
+        self.symbols.releaseEach(void(Symbol symbol) { symbol.release(); });
         self.uses.releaseEach(void(Location location) { location.release(); });
         self.changes.releaseEach(void(TextChange change) { change.release(); });
         self.fixes.releaseEach(void(Fix fix) { fix.release(); });
@@ -329,8 +385,71 @@ pub resource struct Assistant
 
     pub void askForExplanation(*var self, string path, documents.Place place)
     {
-        self.explanation.clear();
+        self.explanations.clearEach(void(explanations.Explanation each) { each.release(); });
         self.explanationQuestion = self.ask("textDocument/hover", .Explanation, void(*var json.JsonWriter writer) { writePlace(writer, path, place); });
+    }
+
+    /// What the mouse rests on, or null while that is not known.
+    pub ?*var explanations.Explanation explanation(*var self)
+    {
+        val count = self.explanations.count();
+        return if (count == 0) null else &var self.explanations.mutableItems()[count - 1];
+    }
+
+    pub bool canGoBack(*self)
+    {
+        return self.explanations.count() > 1;
+    }
+
+    /// Goes on to what a name in the explanation means.
+    pub void followLink(*var self, int64 link)
+    {
+        self.explanationQuestion = self.ask("crucio/explain", .Link, void(*var json.JsonWriter writer)
+        {
+            writer.writeName("link");
+            writer.writeInteger(link);
+        });
+    }
+
+    pub void goBack(*var self)
+    {
+        if (self.canGoBack())
+        {
+            self.explanationQuestion = 0;
+            unsafe self.explanations.removeAt(self.explanations.count() - 1).release();
+        }
+    }
+
+    /// Asks what a suggestion is, unless that is known or asked already.
+    pub void askForDetails(*var self, usize index)
+    {
+        val suggestion = &self.suggestions.items()[index];
+        if (self.detailsLabel.text() == suggestion.label())
+        {
+            return;
+        }
+        self.detailsLabel.clear();
+        self.detailsLabel.writeText(suggestion.label());
+        self.details.clear();
+        if (suggestion.number < 0)
+        {
+            return;
+        }
+        val label = suggestion.label();
+        val number = suggestion.number;
+        self.detailsQuestion = self.ask("completionItem/resolve", .Details, void(*var json.JsonWriter writer)
+        {
+            writer.writeName("label");
+            writer.writeText(label);
+            writer.writeName("data");
+            writer.writeInteger(number);
+        });
+    }
+
+    /// Asks which function is called at a place.
+    pub void askForParameters(*var self, string path, documents.Place place)
+    {
+        self.callQuestion = self.ask("textDocument/signatureHelp", .Parameters, void(*var json.JsonWriter writer) { writePlace(writer, path, place); });
     }
 
     pub void askForDefinition(*var self, string path, documents.Place place)
@@ -348,6 +467,16 @@ pub resource struct Assistant
             writer.writeName("includeDeclaration");
             writer.writeBoolean(true);
             writer.endObject();
+        });
+    }
+
+    /// Asks for everything in the project whose name has these letters.
+    pub void askForSymbols(*var self, string letters)
+    {
+        self.symbolsQuestion = self.ask("workspace/symbol", .Symbols, void(*var json.JsonWriter writer)
+        {
+            writer.writeName("query");
+            writer.writeText(letters);
         });
     }
 
@@ -478,8 +607,29 @@ pub resource struct Assistant
             {
                 if (question == self.explanationQuestion)
                 {
-                    self.explanation.clear();
-                    self.explanation.writeText(result.member("contents").member("value").text() ?? "");
+                    self.explanations.clearEach(void(explanations.Explanation each) { each.release(); });
+                    self.addExplanation(result);
+                }
+            }
+            .Link =>
+            {
+                if (question == self.explanationQuestion && result.kind() == .Object)
+                {
+                    self.addExplanation(result);
+                }
+            }
+            .Details =>
+            {
+                if (question == self.detailsQuestion)
+                {
+                    self.details.setText(result.member("documentation").member("value").text() ?? "");
+                }
+            }
+            .Parameters =>
+            {
+                if (question == self.callQuestion)
+                {
+                    self.receiveParameters(result);
                 }
             }
             .Definition =>
@@ -510,6 +660,13 @@ pub resource struct Assistant
                 if (question == self.fixesQuestion)
                 {
                     self.receiveFixes(result);
+                }
+            }
+            .Symbols =>
+            {
+                if (question == self.symbolsQuestion)
+                {
+                    self.receiveSymbols(result);
                 }
             }
             .Other => {}
@@ -562,6 +719,7 @@ pub resource struct Assistant
                 importText = copyOf(added.member("newText").text() ?? ""),
                 importPlace = readPlace(added.member("range").member("start")),
                 icon = iconOfKind(each.member("kind").integer() ?? 0),
+                number = each.member("data").integer() ?? -1,
             });
         }
         collections.sortItemsBy(self.suggestions.mutableItems(), bool(*Suggestion first, *Suggestion second)
@@ -569,6 +727,59 @@ pub resource struct Assistant
             return texts.comesBefore(first.orderText.text(), second.orderText.text());
         });
         self.suggestionsVersion += 1;
+        self.detailsLabel.clear();
+    }
+
+    void receiveSymbols(*var self, json.JsonValue result)
+    {
+        self.symbols.clearEach(void(Symbol symbol) { symbol.release(); });
+        for (each in result.items())
+        {
+            val place = each.member("location");
+            self.symbols.append(Symbol
+            {
+                nameText = copyOf(each.member("name").text() ?? continue),
+                containerText = copyOf(each.member("containerName").text() ?? ""),
+                location = readLocation(place.member("uri").text() ?? "", place.member("range")),
+                icon = switch (each.member("kind").integer() ?? 0) { 6, 12 => .Function, 10, 11, 23, 26 => .Type, 8, 22 => .Field, else => .Variable },
+            });
+        }
+        self.symbolsVersion += 1;
+    }
+
+    void addExplanation(*var self, json.JsonValue result)
+    {
+        val text = result.member("contents").member("value").text() ?? return;
+        var explanation = explanations.Explanation.create();
+        explanation.setText(text);
+        for (link in result.member("links").members())
+        {
+            explanation.addLink(link.name, link.value.integer() ?? 0);
+        }
+        val path = pathFromAddress(result.member("location").member("uri").text() ?? "");
+        defer path.release();
+        explanation.path.writeText(path.text());
+        val place = readPlace(result.member("location").member("range").member("start"));
+        explanation.line = place.line;
+        explanation.column = place.column;
+        self.explanations.append(explanation);
+    }
+
+    void receiveParameters(*var self, json.JsonValue result)
+    {
+        self.call.clear();
+        self.parameterStart = 0;
+        self.parameterEnd = 0;
+        val signature = result.member("signatures").item(0);
+        self.call.writeText(signature.member("label").text() ?? return);
+        val current = signature.member("parameters").item(cast<usize>(result.member("activeParameter").integer() ?? 0)).member("label");
+        val start = cast<usize>(current.item(0).integer() ?? 0);
+        val end = cast<usize>(current.item(1).integer() ?? 0);
+        if (start < end && end <= self.call.length())
+        {
+            self.parameterStart = start;
+            self.parameterEnd = end;
+        }
     }
 
     /// Whether the last question about fixes has its answer.

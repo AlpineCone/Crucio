@@ -1,0 +1,475 @@
+// Shows what the compiler says about something: text in Markdown, with code in it
+// and with names that lead further.
+
+import std.collections;
+import std.mathematics;
+import std.texts;
+import areas;
+import canvas;
+import highlighting;
+import theme;
+import widgets;
+
+/// A part of the text that is drawn at once.
+struct Piece
+{
+    // In the letters that are shown.
+    usize start;
+    usize end;
+    float32 x;
+    float32 y;
+    float32 width;
+    canvas.FontKind font;
+    highlighting.WordKind kind;
+    int64 link; // 0 for none.
+}
+
+struct Link
+{
+    usize start;
+    usize end;
+    int64 number;
+}
+
+/// How the letters look that come next.
+struct Style
+{
+    bool isBold = false;
+    bool isCode = false;
+}
+
+float32 lineHeight = 19;
+
+pub resource struct Explanation
+{
+    texts.TextBuilder source; // In Markdown.
+    texts.TextBuilder linkNames;
+    collections.List<Link> links;
+    /// What this is about, for its place in a file.
+    pub texts.TextBuilder path;
+    pub usize line = 0;
+    pub usize column = 0;
+    pub float32 scroll = 0;
+
+    // What is drawn, once the width is known.
+    texts.TextBuilder letters;
+    collections.List<Piece> pieces;
+    float32 laidWidth = -1;
+    float32 laidScale = 0;
+    uint32 laidFonts = 0;
+    pub float32 width = 0;
+    pub float32 height = 0;
+
+    pub Self create()
+    {
+        return Self
+        {
+            source = texts.TextBuilder.create(),
+            linkNames = texts.TextBuilder.create(),
+            links = collections.List<Link>.create(),
+            path = texts.TextBuilder.create(),
+            letters = texts.TextBuilder.create(),
+            pieces = collections.List<Piece>.create(),
+        };
+    }
+
+    pub void release(self)
+    {
+        self.source.release();
+        self.linkNames.release();
+        self.links.release();
+        self.path.release();
+        self.letters.release();
+        self.pieces.release();
+    }
+
+    pub bool isEmpty(*self)
+    {
+        return self.source.length() == 0;
+    }
+
+    pub void clear(*var self)
+    {
+        self.setText("");
+        self.links.clear();
+        self.linkNames.clear();
+        self.path.clear();
+    }
+
+    pub void setText(*var self, string text)
+    {
+        if (self.source.text() == text)
+        {
+            return;
+        }
+        self.source.clear();
+        self.source.writeText(text);
+        self.scroll = 0;
+        self.laidWidth = -1;
+    }
+
+    /// Makes a name in the text lead somewhere.
+    pub void addLink(*var self, string name, int64 number)
+    {
+        val start = self.linkNames.length();
+        self.linkNames.writeText(name);
+        self.links.append(Link { start = start, end = self.linkNames.length(), number = number });
+        self.laidWidth = -1;
+    }
+
+    int64 linkOf(*self, string name)
+    {
+        for (link in self.links.items())
+        {
+            if (self.linkNames.text()[link.start..link.end] == name)
+            {
+                return link.number;
+            }
+        }
+        return 0;
+    }
+
+    /// The link of code in a text, such as 'List.append(1)'.
+    int64 linkOfCode(*self, string code)
+    {
+        var usize end = 0;
+        while (end < code.length && (isNameLetter(code[end]) || code[end] == '.' && end + 1 < code.length && isNameLetter(code[end + 1])))
+        {
+            end += 1;
+        }
+        return if (end == 0) 0 else self.linkOf(code[..end]);
+    }
+
+    // -------------------------------------------------------- places
+
+    /// Finds out where everything goes in a card that is at most this wide.
+    pub void layOut(*var self, *canvas.Canvas drawing, float32 mostWidth)
+    {
+        if (self.laidWidth == mostWidth && self.laidScale == drawing.scale && self.laidFonts == canvas.fontVersion)
+        {
+            return;
+        }
+        self.laidWidth = mostWidth;
+        self.laidScale = drawing.scale;
+        self.laidFonts = canvas.fontVersion;
+        self.letters.clear();
+        self.pieces.clear();
+        var place = Placing { mostWidth = mostWidth };
+        var isCode = false;
+        var isC = false;
+        var isPlain = false;
+        for (line in texts.splitLines(self.source.text()))
+        {
+            val trimmed = texts.trimSpaces(line);
+            if (texts.startsWith(trimmed, "```"))
+            {
+                place.endParagraph(0);
+                isCode = !isCode;
+                val language = trimmed[3..];
+                isC = language == "c";
+                isPlain = !isC && language != "crucio" && language != "";
+                place.indent = 0;
+                continue;
+            }
+            if (isCode)
+            {
+                self.addCode(drawing, &var place, line, isC, isPlain);
+                place.endLine();
+                continue;
+            }
+            if (trimmed.length == 0)
+            {
+                place.endParagraph(7);
+                place.indent = 0;
+                continue;
+            }
+            val isItem = texts.startsWith(trimmed, "- ") || texts.startsWith(trimmed, "* ");
+            if (isItem)
+            {
+                place.endParagraph(0);
+                place.indent = 0;
+                self.addPiece(drawing, &var place, "•", .Text, .Plain, 0);
+                place.x = 14;
+                place.indent = 14;
+                place.breakPoint = self.pieces.count();
+                self.addText(drawing, &var place, texts.trimSpaces(trimmed[2..]), false);
+                continue;
+            }
+            var usize level = 0;
+            while (level < trimmed.length && trimmed[level] == '#')
+            {
+                level += 1;
+            }
+            if (level > 0 && level < trimmed.length && trimmed[level] == ' ')
+            {
+                place.endParagraph(4);
+                self.addText(drawing, &var place, texts.trimSpaces(trimmed[level..]), true);
+                place.endParagraph(4);
+                continue;
+            }
+            if (trimmed[0] == '|')
+            {
+                // A row of a table. The line below its head says nothing.
+                place.endParagraph(0);
+                if (texts.contains(trimmed, "---"))
+                {
+                    continue;
+                }
+            }
+            self.addText(drawing, &var place, trimmed, false);
+        }
+        place.endParagraph(0);
+        self.width = mathematics.minimumOf(place.widest, mostWidth);
+        self.height = place.y;
+    }
+
+    void addPiece(*var self, *canvas.Canvas drawing, *var Placing place, string text, canvas.FontKind font, highlighting.WordKind kind, int64 link)
+    {
+        if (!place.isStarted)
+        {
+            place.breakPoint = self.pieces.count();
+        }
+        val start = self.letters.length();
+        self.letters.writeText(text);
+        val width = drawing.widthOf(text, font, theme.textSize);
+        self.pieces.append(Piece { start = start, end = self.letters.length(), x = place.x, y = place.y, width = width, font = font, kind = kind, link = link });
+        place.x += width;
+        place.isStarted = true;
+        // What does not fit goes to the next line, with everything that belongs to it.
+        val pieces = self.pieces.mutableItems();
+        if (place.x > place.mostWidth && place.breakPoint < pieces.length && pieces[place.breakPoint].x > place.indent)
+        {
+            val distance = pieces[place.breakPoint].x - place.indent;
+            place.y += lineHeight;
+            for (*var piece in &var pieces[place.breakPoint..])
+            {
+                piece.x -= distance;
+                piece.y = place.y;
+            }
+            place.x -= distance;
+        }
+        place.widest = mathematics.maximumOf(place.widest, place.x);
+    }
+
+    /// Adds a line of Markdown to the paragraph that is there already.
+    void addText(*var self, *canvas.Canvas drawing, *var Placing place, string text, bool isHeading)
+    {
+        val space = drawing.widthOf(" ", .Text, theme.textSize);
+        if (place.isStarted && place.x > place.indent)
+        {
+            place.x += space;
+            place.breakPoint = self.pieces.count();
+        }
+        var style = Style { isBold = isHeading };
+        var word = texts.TextBuilder.create();
+        defer word.release();
+        var usize position = 0;
+        while (position < text.length)
+        {
+            val letter = text[position];
+            val rest = text[position..];
+            if (letter == '\\' && !style.isCode && rest.length > 1 && !isNameLetter(rest[1]) && rest[1] != ' ')
+            {
+                word.writeText(rest[1..2]);
+                position += 2;
+                continue;
+            }
+            if (letter == '`')
+            {
+                self.endWord(drawing, place, &var word, style);
+                style.isCode = !style.isCode;
+                position += 1;
+                continue;
+            }
+            if (!style.isCode && texts.startsWith(rest, "**"))
+            {
+                self.endWord(drawing, place, &var word, style);
+                style.isBold = !style.isBold;
+                position += 2;
+                continue;
+            }
+            if (!style.isCode && letter == '[')
+            {
+                // Only the words of a link are of use here.
+                val middle = texts.positionOf(rest, "](");
+                val end = texts.positionOf(rest, ")");
+                if (middle != null && end != null && middle < end)
+                {
+                    self.endWord(drawing, place, &var word, style);
+                    self.addText(drawing, place, rest[1..middle], style.isBold);
+                    position += end + 1;
+                    continue;
+                }
+            }
+            if (letter == ' ')
+            {
+                self.endWord(drawing, place, &var word, style);
+                place.x += if (style.isCode) drawing.codeWidth(theme.textSize) else space;
+                place.breakPoint = self.pieces.count();
+                position += 1;
+                continue;
+            }
+            word.writeText(rest[..1]);
+            position += 1;
+        }
+        self.endWord(drawing, place, &var word, style);
+    }
+
+    void endWord(*var self, *canvas.Canvas drawing, *var Placing place, *var texts.TextBuilder word, Style style)
+    {
+        if (word.length() > 0)
+        {
+            val font = if (style.isCode) canvas.FontKind.Code else if (style.isBold) canvas.FontKind.Bold else canvas.FontKind.Text;
+            self.addPiece(drawing, place, word.text(), font, .Plain, if (style.isCode) self.linkOfCode(word.text()) else 0);
+            word.clear();
+        }
+    }
+
+    void addCode(*var self, *canvas.Canvas drawing, *var Placing place, string line, bool isC, bool isPlain)
+    {
+        var found = collections.List<highlighting.Highlight>.create();
+        defer found.release();
+        if (!isPlain)
+        {
+            highlighting.findHighlights(line, &var found);
+        }
+        val cell = drawing.codeWidth(theme.textSize);
+        val margin = cast<float32>(line.length - texts.trimSpacesAtStart(line).length) * cell;
+        // Lines that are too long go on further to the right.
+        place.indent = mathematics.minimumOf(margin + 4 * cell, place.mostWidth / 2);
+        place.breakPoint = self.pieces.count();
+        var usize position = 0;
+        var usize next = 0;
+        while (position < line.length)
+        {
+            val start = position;
+            if (line[position] == ' ')
+            {
+                position += 1;
+                place.x += cell;
+                place.breakPoint = self.pieces.count();
+                continue;
+            }
+            val isWord = isNameLetter(line[position]);
+            while (position < line.length && line[position] != ' ' && isNameLetter(line[position]) == isWord)
+            {
+                position += 1;
+            }
+            while (next < found.count() && found.items()[next].end <= start)
+            {
+                next += 1;
+            }
+            val isColored = next < found.count() && found.items()[next].start <= start;
+            val word = line[start..position];
+            var kind = if (isColored) found.items()[next].kind else highlighting.WordKind.Plain;
+            if (isC && kind == .Keyword && highlighting.isOnlyInCrucio(word))
+            {
+                kind = .Plain;
+            }
+            if (isC && kind == .Plain && highlighting.isTypeInC(word))
+            {
+                kind = .Type;
+            }
+            self.addPiece(drawing, place, word, .Code, kind, if (isWord) self.linkOf(word) else 0);
+        }
+        place.indent = 0;
+    }
+
+    // -------------------------------------------------------- drawing
+
+    /// Draws the text, and scrolls it with the wheel and the bar at its right side.
+    /// `name` is different for all that are shown at the same time. Returns the link
+    /// that is clicked, or 0.
+    pub int64 show(*var self, *var widgets.Interface ui, areas.Area area, string name)
+    {
+        val largest = areas.positive(self.height - area.height);
+        if (ui.isOver(area))
+        {
+            self.scroll -= ui.wheel * 3 * lineHeight;
+        }
+        self.scroll = mathematics.limitToRange(self.scroll, 0, largest);
+        if (largest > 0)
+        {
+            val bar = areas.Area { x = area.right() - 2, y = area.y, width = 12, height = area.height };
+            self.scroll = ui.scrollBar(widgets.widgetNumber(name), bar, self.scroll, area.height, self.height);
+        }
+        var int64 clicked = 0;
+        ui.canvas.limitTo(area);
+        val top = area.y - ui.canvas.roundToPixel(self.scroll);
+        for (i, piece in self.pieces.items())
+        {
+            val place = areas.Area { x = area.x + piece.x, y = top + piece.y, width = piece.width, height = lineHeight };
+            if (place.bottom() < area.y)
+            {
+                continue;
+            }
+            if (place.y > area.bottom())
+            {
+                break;
+            }
+            var color = theme.ofWord(piece.kind);
+            if (piece.link != 0)
+            {
+                val touch = ui.touch(widgets.widgetNumber(name, i + 1), place.sharedWith(area));
+                if (piece.kind == .Plain)
+                {
+                    color = theme.accent;
+                }
+                if (touch.isOver)
+                {
+                    ui.mouseShape = .Hand;
+                    ui.canvas.fill(areas.Area { x = place.x, y = place.bottom() - 2, width = place.width, height = 1 }, color);
+                }
+                if (touch.isClicked)
+                {
+                    clicked = piece.link;
+                }
+            }
+            val wide = areas.Area { x = place.x, y = place.y, width = place.width + 2, height = place.height };
+            _ = ui.canvas.write(wide, self.letters.text()[piece.start..piece.end], piece.font, theme.textSize, color);
+        }
+        ui.canvas.limitTo(null);
+        return clicked;
+    }
+}
+
+/// Where the next piece goes.
+struct Placing
+{
+    float32 mostWidth;
+    float32 x = 0;
+    float32 y = 0;
+    float32 widest = 0;
+    float32 indent = 0; // Of the next lines of a paragraph.
+    bool isStarted = false; // Whether something stands on this line.
+    usize breakPoint = 0; // The first piece of the last word.
+
+    void endLine(*var self)
+    {
+        self.x = 0;
+        self.y += lineHeight;
+        self.isStarted = false;
+    }
+
+    /// Leaves some space, but not twice.
+    void endParagraph(*var self, float32 space)
+    {
+        if (self.isStarted)
+        {
+            self.endLine();
+        }
+        else if (space > 0 && self.y == self.spacedY)
+        {
+            return;
+        }
+        self.y += if (self.y > 0) space else 0;
+        self.spacedY = if (space > 0) self.y else -1;
+    }
+
+    float32 spacedY = -1;
+}
+
+bool isNameLetter(char8 letter)
+{
+    return texts.isAsciiLetter(letter) || texts.isAsciiDigit(letter) || letter == '_';
+}

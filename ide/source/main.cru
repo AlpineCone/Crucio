@@ -6,6 +6,7 @@ import std.processes;
 import std.texts;
 import assistant;
 import canvas;
+import theme;
 import widgets;
 import window;
 import workbench;
@@ -108,6 +109,15 @@ void runWindow(@escapes *var sdl.SDL_Window handle, @escapes *var sdl.SDL_Render
     {
         _ = unsafe sdl.SDL_SetWindowSize(handle, cast<int32>(bench.settings.windowWidth), cast<int32>(bench.settings.windowHeight));
     }
+    // A font may be gone since the last time.
+    if (!ui.canvas.useFontFile(.Code, bench.settings.codeFont.text()))
+    {
+        bench.settings.codeFont.clear();
+    }
+    if (!ui.canvas.useFontFile(.Text, bench.settings.textFont.text()))
+    {
+        bench.settings.textFont.clear();
+    }
     var view = window.Window.create();
     defer view.release();
 
@@ -128,7 +138,7 @@ void runWindow(@escapes *var sdl.SDL_Window handle, @escapes *var sdl.SDL_Render
             val scale = sdl.SDL_GetWindowDisplayScale(handle);
             if (scale > 0)
             {
-                ui.canvas.scale = scale;
+                ui.canvas.scale = scale * theme.interfaceScale;
             }
             _ = sdl.SDL_GetRenderOutputSize(renderer, &var width, &var height);
         }

@@ -1,6 +1,7 @@
 // Draws areas, text and icons into a window.
 
 import std.collections;
+import std.files;
 import std.mathematics;
 import std.texts;
 import areas;
@@ -9,9 +10,15 @@ import icons;
 import shapes;
 import c "SDL3/SDL.h" as sdl;
 
-fonts.Font codeFont = fonts.Font.fromBytes(embed("assets/JetBrainsMono-Regular.ttf"));
-fonts.Font textFont = fonts.Font.fromBytes(embed("assets/Inter-Regular.ttf"));
-fonts.Font boldFont = fonts.Font.fromBytes(embed("assets/Inter-SemiBold.ttf"));
+fonts.Font usualCodeFont = fonts.Font.fromBytes(embed("assets/JetBrainsMono-Regular.ttf"));
+fonts.Font usualTextFont = fonts.Font.fromBytes(embed("assets/Inter-Regular.ttf"));
+fonts.Font usualBoldFont = fonts.Font.fromBytes(embed("assets/Inter-SemiBold.ttf"));
+
+// The ones that people chose, or null.
+var ?fonts.Font chosenCodeFont = null;
+var ?fonts.Font chosenTextFont = null;
+/// Goes up when the letters get another size.
+pub var uint32 fontVersion = 0;
 
 pub enum FontKind
 {
@@ -20,13 +27,13 @@ pub enum FontKind
     Bold,
 }
 
-*fonts.Font fontOf(FontKind kind)
+fonts.Font fontOf(FontKind kind)
 {
     return switch (kind)
     {
-        .Code => &codeFont,
-        .Text => &textFont,
-        .Bold => &boldFont,
+        .Code => chosenCodeFont ?? usualCodeFont,
+        .Text => chosenTextFont ?? usualTextFont,
+        .Bold => chosenTextFont ?? usualBoldFont,
     };
 }
 
@@ -65,6 +72,9 @@ pub resource struct Canvas
     int32 freeX = 1;
     int32 freeY = 1;
     int32 rowHeight = 0;
+    // What the chosen fonts are read from.
+    collections.List<uint8> codeData;
+    collections.List<uint8> textData;
 
     pub ?Self create(@escapes *var sdl.SDL_Renderer renderer, float32 scale)
     {
@@ -81,6 +91,8 @@ pub resource struct Canvas
             texture = texture,
             scale = scale,
             pictures = collections.Map<PictureKey, Picture>.create(),
+            codeData = collections.List<uint8>.create(),
+            textData = collections.List<uint8>.create(),
         };
     }
 
@@ -88,11 +100,66 @@ pub resource struct Canvas
     {
         unsafe sdl.SDL_DestroyTexture(self.texture);
         self.pictures.release();
+        chosenCodeFont = null;
+        chosenTextFont = null;
+        self.codeData.release();
+        self.textData.release();
+    }
+
+    /// Uses the font in this file from now on, or the usual one for an empty path.
+    /// Returns false if that does not work.
+    pub bool useFontFile(*var self, FontKind kind, string path)
+    {
+        var data = collections.List<uint8>.create();
+        var ?fonts.Font chosen = null;
+        if (path.length > 0)
+        {
+            val read = files.readBinaryFile(path) catch (_)
+            {
+                data.release();
+                return false;
+            };
+            defer read.release();
+            data.appendAll(read.items());
+            // The canvas keeps the bytes for as long as the font is in use, which the
+            // compiler cannot know.
+            val bytes = unsafe sliceFrom(bitCast<*uint8>(bitCast<usize>(data.items().pointer)), data.count());
+            usize start = if (fonts.readFour(bytes, 0) == 0x74746366) fonts.readFour(bytes, 12) else 0;
+            val font = fonts.Font.fromBytes(bytes, start);
+            if (!font.isUsable())
+            {
+                data.release();
+                return false;
+            }
+            chosen = font;
+        }
+        if (kind == .Code)
+        {
+            chosenCodeFont = chosen;
+            replaceValue(&var self.codeData, data).release();
+        }
+        else
+        {
+            chosenTextFont = chosen;
+            replaceValue(&var self.textData, data).release();
+        }
+        self.pictures.clear();
+        self.freeX = 1;
+        self.freeY = 1;
+        self.rowHeight = 0;
+        fontVersion += 1;
+        return true;
     }
 
     float32 toPixel(*self, float32 value)
     {
         return mathematics.roundToNearest(value * self.scale);
+    }
+
+    /// The nearest place that is exactly between two pixels.
+    pub float32 roundToPixel(*self, float32 value)
+    {
+        return self.toPixel(value) / self.scale;
     }
 
     /// The same area with edges that are exactly between pixels.
@@ -148,6 +215,22 @@ pub resource struct Canvas
         _ = unsafe sdl.SDL_RenderFillRect(self.renderer, &pixels);
     }
 
+    /// Fills an area with a color that slowly turns into another one, to the right or down.
+    pub void fillBetween(*var self, areas.Area area, areas.Color first, areas.Color last, bool isDown = false)
+    {
+        val pixels = self.pixelsOf(area);
+        val right = pixels.x + pixels.w;
+        val bottom = pixels.y + pixels.h;
+        val corners = [
+            cornerOf(pixels.x, pixels.y, first),
+            cornerOf(right, pixels.y, if (isDown) first else last),
+            cornerOf(right, bottom, last),
+            cornerOf(pixels.x, bottom, if (isDown) last else first),
+        ];
+        val order = [cast<int32>(0), 1, 2, 0, 2, 3];
+        _ = unsafe sdl.SDL_RenderGeometry(self.renderer, null, corners[..].pointer, 4, order[..].pointer, 6);
+    }
+
     /// Fills an area with round corners.
     pub void fillRound(*var self, areas.Area area, float32 radius, areas.Color color)
     {
@@ -191,8 +274,9 @@ pub resource struct Canvas
     /// The width of one character of code. All have the same.
     pub float32 codeWidth(*self, float32 size)
     {
+        val font = fontOf(.Code);
         val pixels = cast<float32>(self.pixelSize(size));
-        return mathematics.roundToNearest(codeFont.widthOf(codeFont.glyphOf('0'), pixels)) / self.scale;
+        return mathematics.roundToNearest(font.widthOf(font.glyphOf('0'), pixels)) / self.scale;
     }
 
     /// How much space a text takes.
@@ -248,6 +332,7 @@ pub resource struct Canvas
     /// Draws one character of code in a place for it.
     pub void writeCharacter(*var self, char32 character, float32 x, float32 y, float32 height, float32 size, areas.Color color)
     {
+        val codeFont = fontOf(.Code);
         val pixels = cast<float32>(self.pixelSize(size));
         val lineHeight = (codeFont.ascent + codeFont.descent) * pixels;
         val line = mathematics.roundToNearest((y + height / 2) * self.scale - lineHeight / 2 + codeFont.ascent * pixels);
@@ -390,4 +475,16 @@ void addCorner(*var shapes.Shape shape, uint32 number, float32 size)
         });
     }
     shape.close();
+}
+
+sdl.SDL_Vertex cornerOf(float32 x, float32 y, areas.Color color)
+{
+    val part = sdl.SDL_FColor
+    {
+        r = cast<float32>(color.red) / 255,
+        g = cast<float32>(color.green) / 255,
+        b = cast<float32>(color.blue) / 255,
+        a = cast<float32>(color.alpha) / 255,
+    };
+    return sdl.SDL_Vertex { position = sdl.SDL_FPoint { x = x, y = y }, color = part, tex_coord = sdl.SDL_FPoint { x = 0, y = 0 } };
 }

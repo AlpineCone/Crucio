@@ -129,3 +129,29 @@ pub resource struct FileTree
         self.refresh();
     }
 }
+
+/// All files in a folder and the ones inside of it, except for what is hidden and what was built.
+pub void listFiles(string folder, *var texts.TextList found, usize depth = 0)
+{
+    val contents = files.readFolder(folder) catch (_) return;
+    defer contents.release();
+    for (*entry in contents.entries())
+    {
+        val isFolder = entry.kind == .Folder;
+        if (texts.startsWith(entry.name, ".") || isFolder && (depth == 0 && entry.name == "build" || depth > 40))
+        {
+            continue;
+        }
+        var path = texts.TextBuilder.create();
+        defer path.release();
+        path.append("{folder}/{entry.name}");
+        if (isFolder)
+        {
+            listFiles(path.text(), found, depth + 1);
+        }
+        else
+        {
+            found.append(path.text());
+        }
+    }
+}

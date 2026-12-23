@@ -1,12 +1,54 @@
-// What the program remembers for the next time: the projects, the colors and the sizes.
+// What the program remembers for the next time: the projects, and everything on the
+// page with the settings.
 
 import std.files;
 import std.json;
+import std.mathematics;
 import std.texts;
+import areas;
 import assistant;
+import options;
 import theme;
 
 usize mostProjects = 8;
+
+/// Something that can be on or off.
+pub struct Choice
+{
+    pub string name; // In the file.
+    pub string title;
+    pub string about;
+}
+
+pub *var bool placeOfChoice(usize index)
+{
+    return switch (index)
+    {
+        0 => &var options.showsLineNumbers,
+        1 => &var options.marksCurrentLine,
+        2 => &var options.marksSameWords,
+        3 => &var options.blinksCursor,
+        4 => &var options.suggestsWhileTyping,
+        5 => &var options.showsParameters,
+        6 => &var options.explainsAtMouse,
+        7 => &var options.closesBrackets,
+        8 => &var options.finishesStatements,
+        else => &var options.cleansOnSave,
+    };
+}
+
+pub []Choice choices = [
+    Choice { name = "showsLineNumbers", title = "Show the numbers of lines", about = "At the left side of the code" },
+    Choice { name = "marksCurrentLine", title = "Mark the line of the cursor", about = "With a color behind it" },
+    Choice { name = "marksSameWords", title = "Mark the same word elsewhere", about = "When the cursor is in a name" },
+    Choice { name = "blinksCursor", title = "Let the cursor blink", about = "Or show it all the time" },
+    Choice { name = "suggestsWhileTyping", title = "Suggest names while typing", about = "Otherwise only when you ask for it in the Code menu" },
+    Choice { name = "showsParameters", title = "Show the parameters of a function", about = "While you write a call" },
+    Choice { name = "explainsAtMouse", title = "Explain what is below the mouse", about = "When it rests on a name" },
+    Choice { name = "closesBrackets", title = "Close brackets and quotes", about = "The closing one appears together with the opening one" },
+    Choice { name = "finishesStatements", title = "Put ; at the end of the statement", about = "Behind the closing brackets that follow the cursor" },
+    Choice { name = "cleansOnSave", title = "Clean up the style when saving", about = "Spaces, braces and empty lines, as Crucio code usually has them" },
+];
 
 pub resource struct Settings
 {
@@ -18,16 +60,21 @@ pub resource struct Settings
     pub float32 bottomHeight = 190;
     pub int64 windowWidth = 1280;
     pub int64 windowHeight = 820;
+    /// The files of the chosen fonts. Empty for the ones that this program brings along.
+    pub texts.TextBuilder codeFont;
+    pub texts.TextBuilder textFont;
 
     @escapes pub Self create(string path)
     {
-        return Self { path = assistant.copyOf(path), projects = texts.TextList.create() };
+        return Self { path = assistant.copyOf(path), projects = texts.TextList.create(), codeFont = texts.TextBuilder.create(), textFont = texts.TextBuilder.create() };
     }
 
     pub void release(self)
     {
         self.path.release();
         self.projects.release();
+        self.codeFont.release();
+        self.textFont.release();
     }
 
     /// A file that is missing or damaged is like one with nothing in it.
@@ -46,7 +93,31 @@ pub resource struct Settings
         {
             self.projects.append(project.text() ?? continue);
         }
-        theme.chooseColors(root.member("hasLightColors").boolean() ?? false);
+        // Earlier versions knew only two palettes.
+        theme.choosePalette(if (root.member("hasLightColors").boolean() ?? false) .Light else .Dark);
+        for (palette in theme.palettes)
+        {
+            if (palette.title() == (root.member("palette").text() ?? ""))
+            {
+                theme.choosePalette(palette);
+            }
+        }
+        for (i in 0..theme.roleCount)
+        {
+            val role = cast<theme.Role>(i);
+            val number = root.member("colors").member(role.title()).integer() ?? continue;
+            theme.chooseColor(role, areas.Color.fromNumber(cast<uint32>(number & 0xFFFFFF)));
+        }
+        theme.chooseSpacing(cast<float32>(root.member("lineSpacing").number() ?? 1.5));
+        theme.chooseScale(cast<float32>(root.member("interfaceScale").number() ?? 1));
+        self.codeFont.writeText(root.member("codeFont").text() ?? "");
+        self.textFont.writeText(root.member("textFont").text() ?? "");
+        for (i, choice in choices)
+        {
+            val place = placeOfChoice(i);
+            *place = root.member(choice.name).boolean() ?? *place;
+        }
+        options.explainDelay = mathematics.limitToRange(cast<float32>(root.member("explainDelay").number() ?? 400), 100, 2000);
         theme.chooseSize(cast<float32>(root.member("codeSize").number() ?? cast<float64>(theme.codeSize)));
         self.filesWidth = sizeFrom(root.member("filesWidth"), self.filesWidth);
         self.bottomHeight = sizeFrom(root.member("bottomHeight"), self.bottomHeight);
@@ -71,8 +142,35 @@ pub resource struct Settings
             writer.writeText(project);
         }
         writer.endList();
-        writer.writeName("hasLightColors");
-        writer.writeBoolean(theme.isLight);
+        writer.writeName("palette");
+        writer.writeText(theme.palette.title());
+        writer.writeName("colors");
+        writer.startObject();
+        for (i in 0..theme.roleCount)
+        {
+            val role = cast<theme.Role>(i);
+            if (theme.isOwnColor(role))
+            {
+                writer.writeName(role.title());
+                writer.writeInteger(theme.colorOf(role).toNumber());
+            }
+        }
+        writer.endObject();
+        writer.writeName("lineSpacing");
+        writer.writeNumber(cast<float64>(theme.lineSpacing));
+        writer.writeName("interfaceScale");
+        writer.writeNumber(cast<float64>(theme.interfaceScale));
+        writer.writeName("codeFont");
+        writer.writeText(self.codeFont.text());
+        writer.writeName("textFont");
+        writer.writeText(self.textFont.text());
+        for (i, choice in choices)
+        {
+            writer.writeName(choice.name);
+            writer.writeBoolean(*placeOfChoice(i));
+        }
+        writer.writeName("explainDelay");
+        writer.writeNumber(cast<float64>(options.explainDelay));
         writer.writeName("codeSize");
         writer.writeNumber(cast<float64>(theme.codeSize));
         writer.writeName("filesWidth");

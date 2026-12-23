@@ -8,6 +8,7 @@
 
 #include <functional>
 #include <memory>
+#include <optional>
 #include <string>
 
 namespace crucio {
@@ -49,6 +50,28 @@ using MakeBridges = std::function<std::unique_ptr<llvm::Module>(const std::strin
 std::unique_ptr<llvm::Module> generate(const Program& program, llvm::LLVMContext& context,
                                        const MakeBridges& makeBridges, llvm::TargetMachine& target,
                                        const TargetOptions& options, std::string& problem);
+
+/// How much memory the values of types take, for tools that explain a program.
+class TypeLayouts {
+public:
+    TypeLayouts(const Program& program, const TargetOptions& options);
+    ~TypeLayouts();
+    TypeLayouts(const TypeLayouts&) = delete;
+    TypeLayouts& operator=(const TypeLayouts&) = delete;
+
+    struct Layout {
+        uint64_t size = 0;
+        uint64_t alignment = 1;
+    };
+    /// Nothing for a type that no value has, or that has a mistake in it.
+    std::optional<Layout> of(const Type* type);
+    /// Where a field of a struct begins. Only for a type with a layout.
+    uint64_t offsetOf(const Type* type, size_t field);
+
+private:
+    struct Parts;
+    std::unique_ptr<Parts> parts;
+};
 
 /// Writes an object file. Returns false and sets `problem` if that fails.
 bool writeObject(llvm::Module& module, llvm::TargetMachine& target, const std::string& path,

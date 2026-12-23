@@ -1,0 +1,175 @@
+// Looks for a text in all files of the project.
+
+import std.collections;
+import std.files;
+import std.texts;
+import assistant;
+import documents;
+import editor;
+import fileTree;
+
+/// A line with the text that was looked for.
+pub resource struct FoundLine
+{
+    texts.TextBuilder pathText;
+    texts.TextBuilder lineText;
+    pub documents.Place start;
+    pub documents.Place end;
+
+    pub string path(*self)
+    {
+        return self.pathText.text();
+    }
+
+    /// The whole line, with the spaces in front of it.
+    pub string line(*self)
+    {
+        return self.lineText.text();
+    }
+
+    pub void release(self)
+    {
+        self.pathText.release();
+        self.lineText.release();
+    }
+}
+
+usize mostFound = 2000;
+usize largestFile = 4 << 20;
+
+/// Reads some files at a time, so that the window stays quick.
+pub resource struct ProjectSearch
+{
+    pub documents.Document wanted;
+    pub collections.List<FoundLine> found;
+    /// How many files have the text.
+    pub usize fileCount = 0;
+    texts.TextList paths;
+    usize next = 0;
+    pub bool isDone = true;
+
+    pub Self create()
+    {
+        return Self { wanted = documents.Document.create("", ""), found = collections.List<FoundLine>.create(), paths = texts.TextList.create() };
+    }
+
+    pub void release(self)
+    {
+        self.wanted.release();
+        self.found.releaseEach(void(FoundLine line) { line.release(); });
+        self.paths.release();
+    }
+
+    /// Starts from the beginning.
+    pub void start(*var self, string folder)
+    {
+        self.found.clearEach(void(FoundLine line) { line.release(); });
+        self.fileCount = 0;
+        self.next = 0;
+        self.isDone = self.wanted.text().length == 0;
+        replaceValue(&var self.paths, texts.TextList.create()).release();
+        if (!self.isDone)
+        {
+            fileTree.listFiles(folder, &var self.paths);
+        }
+    }
+
+    /// Looks into the next files. Files that are open count as they are shown.
+    pub void goOn(*var self, []editor.OpenFile openFiles)
+    {
+        var usize readBytes = 0;
+        while (!self.isDone && readBytes < 1 << 20)
+        {
+            if (self.next == self.paths.count() || self.found.count() >= mostFound)
+            {
+                self.isDone = true;
+                return;
+            }
+            val path = assistant.copyOf(self.paths.items()[self.next]);
+            defer path.release();
+            self.next += 1;
+            readBytes += 1 << 12;
+            var isOpen = false;
+            for (*file in openFiles)
+            {
+                if (file.document.path() == path.text())
+                {
+                    isOpen = true;
+                    self.lookInto(path.text(), file.document.text());
+                }
+            }
+            if (isOpen)
+            {
+                continue;
+            }
+            val text = files.readTextFile(path.text()) catch (_) continue;
+            defer text.release();
+            readBytes += text.length();
+            // Pictures and programs are no texts.
+            val beginning = text.text()[..(if (text.length() < 1000) text.length() else 1000)];
+            if (text.length() < largestFile && !texts.contains(beginning, "\0"))
+            {
+                self.lookInto(path.text(), text.text());
+            }
+        }
+    }
+
+    void lookInto(*var self, string path, string text)
+    {
+        val wantedText = self.wanted.text();
+        val before = self.found.count();
+        var usize lineNumber = 0;
+        for (part in texts.split(text, "\n"))
+        {
+            val line = if (texts.endsWith(part, "\r")) part[..part.length - 1] else part;
+            val column = positionIgnoringCase(line, wantedText);
+            if (column != null && texts.isUtf8(line) && self.found.count() < mostFound)
+            {
+                self.found.append(FoundLine
+                {
+                    pathText = assistant.copyOf(path),
+                    lineText = assistant.copyOf(line),
+                    start = documents.Place { line = lineNumber, column = column },
+                    end = documents.Place { line = lineNumber, column = column + wantedText.length },
+                });
+            }
+            lineNumber += 1;
+        }
+        self.fileCount += if (self.found.count() > before) 1 else 0;
+    }
+}
+
+/// Where a text begins, whether its letters are large or small.
+?usize positionIgnoringCase(string text, string wanted)
+{
+    if (wanted.length == 0 || wanted.length > text.length)
+    {
+        return null;
+    }
+    val first = texts.toAsciiLowercase(wanted[0]);
+    for (i in 0..text.length - wanted.length + 1)
+    {
+        if (texts.toAsciiLowercase(text[i]) == first && texts.isEqualIgnoringAsciiCase(text[i..i + wanted.length], wanted))
+        {
+            return i;
+        }
+    }
+    return null;
+}
+
+test "a text in all files"
+{
+    var search = ProjectSearch.create();
+    defer search.release();
+    search.wanted.insert("LARGESTfile");
+    search.start("source");
+    while (!search.isDone)
+    {
+        search.goOn([]);
+    }
+    expect(search.fileCount == 1 && search.found.count() >= 3);
+    val first = &search.found.items()[0];
+    expect(files.fileNameOf(first.path()) == "projectSearch.cru");
+    expect(first.line()[first.start.column..first.end.column] == "largestFile");
+    expect(positionIgnoringCase("one", "none") == null);
+}

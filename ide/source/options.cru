@@ -1,0 +1,18 @@
+// What people can choose about the editor. The page with the settings changes these.
+
+pub var bool showsLineNumbers = true;
+pub var bool marksCurrentLine = true;
+pub var bool marksSameWords = true;
+pub var bool blinksCursor = true;
+
+pub var bool suggestsWhileTyping = true;
+pub var bool explainsAtMouse = true;
+/// How long the mouse has to rest on a name, in milliseconds.
+pub var float32 explainDelay = 400;
+pub var bool showsParameters = true;
+
+/// Whether an opening bracket or quote brings the closing one along.
+pub var bool closesBrackets = true;
+/// Whether ';' goes behind the closing brackets at the end of a line.
+pub var bool finishesStatements = true;
+pub var bool cleansOnSave = false;

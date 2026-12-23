@@ -53,8 +53,6 @@ json::Object positionToJson(EditorPosition position) {
     return json::Object{{"line", position.line}, {"character", position.column}};
 }
 
-namespace {
-
 std::string textOf(const SyntaxTree& tree, uint32_t firstToken, uint32_t endToken) {
     if (endToken <= firstToken) {
         return {};
@@ -63,7 +61,6 @@ std::string textOf(const SyntaxTree& tree, uint32_t firstToken, uint32_t endToke
     return std::string(tree.file->text({tokens[firstToken].range.begin, tokens[endToken - 1].range.end}));
 }
 
-/// Moves the lines after the first one as far to the left as the declaration is not.
 std::string withoutIndentation(const std::string& text, uint32_t columns) {
     std::string result;
     for (size_t i = 0; i < text.size(); ++i) {
@@ -77,12 +74,6 @@ std::string withoutIndentation(const std::string& text, uint32_t columns) {
     return result;
 }
 
-const Definition* definitionAt(const View& view, const Module* module, uint32_t offset) {
-    const NameUse* use = view.index.find(module, offset);
-    return use != nullptr ? use->definition : nullptr;
-}
-
-/// What a value can be asked for: the struct behind a pointer, an optional or a list.
 const TypeInfo* infoOf(const Type* type) {
     while (type != nullptr) {
         switch (type->kind) {
@@ -105,32 +96,14 @@ const Name* nameOfOrigin(const TypeInfo& info, Name& storage) {
     return storage ? &storage : nullptr;
 }
 
-constexpr std::pair<std::string_view, std::string_view> builtinFunctions[] = {
-    {"cast", "To cast<To>(value)\n\nConverts a number, character or enum. Stops the program if the value does not fit, unless the mode is `release-fast`."},
-    {"truncate", "To truncate<To>(value)\n\nConverts an integer, and keeps only the bits that fit."},
-    {"bitCast", "To bitCast<To>(value)\n\nThe same bytes as another type of the same size. This is unsafe for some types."},
-    {"sizeOf", "usize sizeOf<T>()\n\nHow many bytes a value takes."},
-    {"alignOf", "usize alignOf<T>()\n\nWhat the address of a value is a multiple of."},
-    {"typeInfo", "TypeInfo typeInfo<T>()\n\nDescribes a type while the program is compiled."},
-    {"typeName", "string typeName<T>()\n\nThe name of a type, as it is written in code."},
-    {"embed", "[]uint8 embed(path)\n\nThe bytes of a file, which become a part of the program."},
-    {"compileError", "never compileError(message)\n\nStops the compiler with this message where it is called."},
-    {"uninitialized", "T uninitialized<T>()\n\nA value of any bytes, which must be written before it is read. This is unsafe."},
-    {"offset", "*T offset(pointer, count)\n\nThe address so many values further. This is unsafe."},
-    {"sliceFrom", "[]T sliceFrom(pointer, length)\n\nA slice of what begins at an address. This is unsafe."},
-    {"volatileRead", "T volatileRead(pointer)\n\nReads exactly once, for hardware. This is unsafe."},
-    {"volatileWrite", "void volatileWrite(pointer, value)\n\nWrites exactly once, for hardware. This is unsafe."},
-    {"expect", "void expect(condition)\n\nMakes a test fail if the condition is false, and shows both sides of a comparison."},
-};
-
-std::string_view aboutBuiltin(std::string_view name) {
-    const auto found = std::ranges::find(builtinFunctions, name, &std::pair<std::string_view, std::string_view>::first);
-    return found != std::end(builtinFunctions) ? found->second : std::string_view();
-}
-
 json::Object markdown(const std::string& text) { return json::Object{{"kind", "markdown"}, {"value", json::fixUTF8(text)}}; }
 
-std::string inFence(std::string_view text, std::string_view language) { return std::format("```{}\n{}\n```", language, text); }
+namespace {
+
+const Definition* definitionAt(const View& view, const Module* module, uint32_t offset) {
+    const NameUse* use = view.index.find(module, offset);
+    return use != nullptr ? use->definition : nullptr;
+}
 
 } // namespace
 
@@ -358,100 +331,7 @@ json::Value Answers::rename(const std::string& path, EditorPosition position, co
     return json::Object{{"changes", std::move(changes)}};
 }
 
-// ------------------------------------------------------------ descriptions
-
-std::string Answers::codeOf(const View& view, const Definition& definition) {
-    const Module* const module = definition.module;
-    const std::string type = definition.type != nullptr ? toString(definition.type) : "";
-    switch (definition.kind) {
-    case NameKind::Module:
-        return definition.target == nullptr ? "import " + definition.name
-               : definition.target->isHeader ? std::format("import c \"{}\"", definition.target->name)
-                                             : "import " + definition.target->name;
-    case NameKind::Local:
-    case NameKind::Parameter: return std::format("{}{} {}", definition.isMutable ? "var " : "", type, definition.name);
-    case NameKind::Builtin:
-        if (const std::string_view about = aboutBuiltin(definition.name); !about.empty()) {
-            return std::string(about.substr(0, about.find('\n')));
-        }
-        return type + " " + definition.name;
-    case NameKind::TypeParameter:
-    case NameKind::ValueParameter:
-        if (definition.kind == NameKind::ValueParameter) {
-            return type + " " + definition.name;
-        }
-        return type.empty() ? definition.name : type;
-    default: break;
-    }
-    if (module == nullptr) {
-        return type; // A built-in type, or `Self`.
-    }
-    const Node* node = module->file != nullptr ? findDeclaration(module->tree, definition.range.begin) : nullptr;
-    if (node == nullptr) {
-        if (const auto known = describeInC(view, definition)) {
-            return known->declaration;
-        }
-        return definition.kind == NameKind::Type ? type : type + " " + definition.name;
-    }
-    const auto& tokens = module->tree.source.tokens;
-    const uint32_t column = module->file->lineColumn(tokens[node->firstToken].range.begin).column - 1;
-    std::string code = withoutIndentation(textOf(module->tree, node->firstToken, endOfHead(module->tree, node)), column);
-    if (const auto* global = as<GlobalDecl>(node); global != nullptr && global->type == nullptr && !type.empty()) {
-        return std::format("{} {}", type, code);
-    }
-    if (code.size() > 1000) {
-        code = code.substr(0, code.rfind(' ', 1000)) + " ...";
-    }
-    // Fields and variants say most about a type.
-    std::string inside;
-    size_t count = 0;
-    for (const Node* member : membersOf(node)) {
-        const Modifiers* modifiers = modifiersOf(member);
-        const bool isShown = member->kind == NodeKind::VariantDecl || (member->kind == NodeKind::FieldDecl && (modifiers->isPublic || Workspace::isOwn(view, *module)));
-        if (isShown && ++count <= 20) {
-            const std::string_view end = member->kind == NodeKind::FieldDecl ? ";\n" : ",\n";
-            const uint32_t left = module->file->lineColumn(tokens[member->firstToken].range.begin).column - 1;
-            inside += "    " + withoutIndentation(textOf(module->tree, member->firstToken, endOfHead(module->tree, member)), left) + std::string(end);
-        }
-    }
-    if (count > 20) {
-        inside += std::format("    // and {} more\n", count - 20);
-    }
-    return inside.empty() ? code : std::format("{}\n{{\n{}}}", code, inside);
-}
-
-std::string Answers::documentationOf(const View& view, const Definition& definition) {
-    if (definition.kind == NameKind::Module) {
-        return definition.target != nullptr && !definition.target->isHeader ? documentationOfFile(definition.target->tree).text : "";
-    }
-    if (definition.kind == NameKind::Builtin) {
-        const std::string_view about = aboutBuiltin(definition.name);
-        return about.empty() ? "" : std::string(about.substr(about.find('\n') + 2));
-    }
-    if (const auto known = describeInC(view, definition)) {
-        // The writer did not think of Markdown.
-        return known->comment.empty() ? "" : inFence(known->comment, "text");
-    }
-    if (definition.module == nullptr || definition.module->file == nullptr) {
-        return "";
-    }
-    const Node* node = findDeclaration(definition.module->tree, definition.range.begin);
-    return node != nullptr ? documentationBefore(definition.module->tree, node->firstToken).text : "";
-}
-
-std::string Answers::describe(const View& view, const Definition& definition) {
-    const bool isC = definition.module != nullptr && definition.module->isHeader;
-    const std::string documentation = documentationOf(view, definition);
-    return inFence(codeOf(view, definition), isC ? "c" : "crucio") + (documentation.empty() ? "" : "\n\n" + documentation);
-}
-
-json::Value Answers::hover(const std::string& path, EditorPosition position) {
-    const Place place = find(path, position);
-    if (place.definition == nullptr) {
-        return nullptr;
-    }
-    return json::Object{{"contents", markdown(describe(*place.view, *place.definition))}, {"range", rangeOf(*place.module, place.use->range)}};
-}
+// ------------------------------------------------------------ calls
 
 json::Value Answers::signature(const std::string& path, EditorPosition position) {
     const std::shared_ptr<const View> view = workspace.viewOf(path);
@@ -549,7 +429,8 @@ json::Value Answers::signature(const std::string& path, EditorPosition position)
     }
     label += ")";
     json::Object signature{{"label", json::fixUTF8(label)}, {"parameters", std::move(places)}};
-    if (const std::string documentation = documentationOf(*view, *definition); !documentation.empty()) {
+    Explanation ignored;
+    if (const std::string documentation = documentationOf(*view, *definition, ignored); !documentation.empty()) {
         signature["documentation"] = markdown(documentation);
     }
     return json::Object{{"signatures", json::Array{std::move(signature)}}, {"activeSignature", 0}, {"activeParameter", argument}};
@@ -619,6 +500,15 @@ json::Value Answers::symbols(const std::string& path) {
     return result;
 }
 
+/// Whether a name has all of these letters in the same order. The editor knows which names fit best.
+static bool hasLetters(std::string_view name, std::string_view wanted) {
+    size_t found = 0;
+    for (const char letter : name) {
+        found += found < wanted.size() && llvm::toLower(letter) == llvm::toLower(wanted[found]) ? 1 : 0;
+    }
+    return found == wanted.size();
+}
+
 json::Value Answers::symbolsOfAll(const std::string& query) {
     json::Array result;
     std::set<std::string> seen;
@@ -634,7 +524,7 @@ json::Value Answers::symbolsOfAll(const std::string& query) {
             const auto& tokens = module.tree.source.tokens;
             const auto add = [&](const Node* node, bool isMember, const std::string& container) {
                 const Name name = nameOf(node);
-                if (name && llvm::StringRef(name.text).contains_insensitive(query) && result.size() < 500) {
+                if (name && hasLetters(name.text, query) && result.size() < 5000) {
                     result.push_back(json::Object{{"name", std::string(name.text)}, {"kind", symbolKind(node, isMember)}, {"containerName", container},
                                                   {"location", locationOf(module, tokens[name.token].range)}});
                 }

@@ -23,6 +23,7 @@ add_library(crucioCompiler STATIC
   source/syntax/Token.cpp
   source/syntax/Format.cpp
   source/syntax/Walk.cpp
+  source/text/CommentText.cpp
   source/text/Diagnostics.cpp
   source/text/Markdown.cpp
   source/text/SourceFile.cpp)
@@ -96,6 +97,7 @@ if(LLVMClangStatic_FOUND)
     source/semantic/Scopes.cpp
     source/semantic/Types.cpp
     source/server/Answers.cpp
+    source/server/Explanations.cpp
     source/server/LanguageServer.cpp
     source/server/Suggestions.cpp
     source/server/Workspace.cpp)

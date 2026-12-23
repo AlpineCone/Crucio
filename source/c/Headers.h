@@ -46,6 +46,10 @@ public:
         std::string comment;     ///< Without its slashes and stars.
         std::string path;        ///< Of the file that it is in.
         LineColumn place;
+        bool isType = false;
+        std::optional<uint64_t> size{}; ///< Of a value of a type, in bytes. Nothing if C hides it.
+        uint64_t alignment = 1;
+        uint64_t unused = 0;     ///< How many of its bytes lie between the fields or after them.
     };
     std::optional<Description> describe(const Module& header, std::string_view name);
 

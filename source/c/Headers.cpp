@@ -3,6 +3,7 @@
 #include "c/Calls.h"
 
 #include "backend/CodeGenerator.h"
+#include "text/CommentText.h"
 
 #include <clang/AST/ASTConsumer.h>
 #include <clang/AST/ASTContext.h>
@@ -49,6 +50,9 @@ public:
     void read(ModuleSet& set);
     std::optional<CSymbol> find(const Module& header, std::string_view name);
     std::optional<Description> describe(const Module& header, std::string_view name);
+    /// A struct, union or enum with everything in it.
+    std::string insideOf(const clang::TagDecl& definition, const std::string& name, const clang::PrintingPolicy& policy,
+                         const std::function<std::string(const clang::Decl*)>& commentOf);
     std::vector<std::string> list(const Module& header);
     std::unique_ptr<llvm::Module> makeBridges(llvm::LLVMContext& context, bool isOptimized, const std::string& more,
                                               bool usesHeaders, std::string& problem);
@@ -1000,12 +1004,104 @@ std::optional<Headers::Description> Headers::Reader::describe(const Module& head
     Description result = at(declaration->getLocation());
     clang::PrintingPolicy policy(ast().getLangOpts());
     policy.TerseOutput = true;
-    llvm::raw_string_ostream stream(result.declaration);
-    declaration->print(stream, policy);
-    if (const clang::RawComment* comment = ast().getRawCommentForAnyRedecl(declaration)) {
-        result.comment = comment->getFormattedText(manager, ast().getDiagnostics());
+    policy.AnonymousTagNameStyle = llvm::to_underlying(clang::PrintingPolicy::AnonymousTagMode::Plain);
+    policy.SuppressDeclAttributes = true;
+    policy.Bool = true; // `_Bool` is only what the headers make of it.
+    const auto commentOf = [&](const clang::Decl* decl) {
+        const clang::RawComment* comment = ast().getRawCommentForAnyRedecl(decl);
+        return comment != nullptr ? comment->getFormattedText(manager, ast().getDiagnostics()) : std::string();
+    };
+    result.comment = commentOf(declaration);
+
+    // What a name for a struct or an enum means is in the struct or enum.
+    const auto* alias = llvm::dyn_cast<clang::TypedefNameDecl>(declaration);
+    const clang::TagDecl* tag = alias != nullptr ? alias->getUnderlyingType()->getAsTagDecl() : llvm::dyn_cast<clang::TagDecl>(declaration);
+    if (alias != nullptr && tag != nullptr && ast().getCanonicalType(alias->getUnderlyingType()) != ast().getCanonicalTagType(tag)) {
+        tag = nullptr; // Such as a pointer to one.
+    }
+    const clang::TagDecl* definition = tag != nullptr ? tag->getDefinition() : nullptr;
+    if (definition != nullptr) {
+        if (alias == nullptr || definition->getName().empty() || definition->getName() == alias->getName()) {
+            const Description place = at(definition->getLocation());
+            result.path = place.path;
+            result.place = place.place;
+        } else {
+            llvm::raw_string_ostream stream(result.declaration);
+            alias->print(stream, policy);
+            stream << ";\n";
+        }
+        if (result.comment.empty()) {
+            result.comment = commentOf(definition);
+        }
+        const std::string known = alias != nullptr && definition->getName().empty() ? alias->getNameAsString() : definition->getNameAsString();
+        result.declaration += insideOf(*definition, known, policy, commentOf);
+    } else {
+        llvm::raw_string_ostream stream(result.declaration);
+        declaration->print(stream, policy);
+        if (result.declaration.starts_with("extern ")) {
+            result.declaration.erase(0, 7);
+        }
+    }
+
+    if (const auto* type = llvm::dyn_cast<clang::TypeDecl>(declaration)) {
+        result.isType = true;
+        const QualType value = alias != nullptr ? alias->getUnderlyingType() : QualType(ast().getCanonicalTypeDeclType(type));
+        if (!value->isIncompleteType() && !value->isFunctionType() && !declaration->isInvalidDecl()) {
+            const clang::TypeInfo info = ast().getTypeInfo(value);
+            result.size = info.Width / 8;
+            result.alignment = info.Align / 8;
+        }
+        if (const auto* record = llvm::dyn_cast_or_null<clang::RecordDecl>(definition); record != nullptr && !record->isUnion() && result.size) {
+            uint64_t used = 0;
+            for (const clang::FieldDecl* field : record->fields()) {
+                used += field->isBitField() ? *result.size * 8 : field->getType()->isIncompleteType() ? 0 : ast().getTypeSize(field->getType());
+            }
+            result.unused = used / 8 < *result.size ? *result.size - used / 8 : 0;
+        }
     }
     return result;
+}
+
+std::string Headers::Reader::insideOf(const clang::TagDecl& definition, const std::string& name, const clang::PrintingPolicy& policy,
+                                      const std::function<std::string(const clang::Decl*)>& commentOf) {
+    constexpr size_t mostLines = 40;
+    std::vector<std::pair<std::string, std::string>> lines; ///< Code, and what to say about it.
+    size_t count = 0;
+    // Only a short comment fits behind something.
+    const auto about = [&](const clang::Decl* decl) {
+        std::string text = commentOf(decl);
+        std::ranges::replace(text, '\n', ' ');
+        const size_t begin = std::min(text.find_first_not_of("< "), text.size());
+        text = text.substr(begin, text.find_last_not_of(' ') + 1 - begin);
+        return text.size() <= 90 ? text : "";
+    };
+    const auto add = [&](std::string code, std::string text) {
+        if (++count <= mostLines) {
+            lines.emplace_back(std::move(code), std::move(text));
+        }
+    };
+    if (const auto* record = llvm::dyn_cast<clang::RecordDecl>(&definition)) {
+        const bool isKnown = !record->isInvalidDecl();
+        const clang::ASTRecordLayout* layout = isKnown ? &ast().getASTRecordLayout(record) : nullptr;
+        for (const clang::FieldDecl* field : record->fields()) {
+            std::string code = field->getNameAsString();
+            field->getType().getAsStringInternal(code, policy);
+            std::string text;
+            if (layout != nullptr && !field->isBitField() && !field->getType()->isIncompleteType()) {
+                text = bytesAt(static_cast<uint64_t>(ast().getTypeSizeInChars(field->getType()).getQuantity()), layout->getFieldOffset(field->getFieldIndex()) / 8);
+            } else if (field->isBitField()) {
+                code += std::format(" : {}", field->getBitWidthValue());
+            }
+            const std::string comment = about(field);
+            add(code + ";", text + (text.empty() || comment.empty() ? "" : ". ") + comment);
+        }
+    } else if (const auto* list = llvm::dyn_cast<clang::EnumDecl>(&definition)) {
+        for (const clang::EnumConstantDecl* item : list->enumerators()) {
+            add(std::format("{} = {},", view(item->getName()), llvm::toString(item->getInitVal(), 10)), about(item));
+        }
+    }
+    std::string result = std::format("{}{}{}", view(definition.getKindName()), name.empty() ? "" : " ", name);
+    return result + "\n{\n" + linesWithComments(lines) + (count > mostLines ? std::format("    // and {} more\n", count - mostLines) : "") + "}";
 }
 
 std::vector<std::string> Headers::Reader::list(const Module& header) {

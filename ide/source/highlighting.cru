@@ -48,6 +48,22 @@ bool isAny([]string words, string word)
     return false;
 }
 
+/// Types and other words that only C has.
+[]string wordsOfC = ["int", "char", "short", "long", "float", "double", "unsigned", "signed", "size_t", "const", "typedef", "static", "inline", "volatile"];
+
+/// Keywords that are ordinary names in C.
+[]string namesInC = ["as", "capturing", "catch", "defer", "errdefer", "fail", "import", "in", "interface", "pub", "resource", "self", "test", "try", "type", "unsafe", "val", "var"];
+
+pub bool isOnlyInCrucio(string word)
+{
+    return isAny(namesInC, word);
+}
+
+pub bool isTypeInC(string word)
+{
+    return isAny(wordsOfC, word);
+}
+
 pub bool isKeyword(string word)
 {
     return isAny(keywords, word);

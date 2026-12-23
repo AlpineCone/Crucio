@@ -275,6 +275,8 @@ def test_names(folder):
     symbols = editor.ask("textDocument/documentSymbol", {"textDocument": {"uri": address(path)}})
     expect("symbols", [each["name"] for each in symbols] == ["Shape", "Circle", "Color", "larger", "add", "main"], symbols)
     expect("symbols in a type", [each["name"] for each in symbols[1]["children"]] == ["radius", "area"], symbols)
+    symbols = editor.ask("workspace/symbol", {"query": "Ad"})
+    expect("symbols from some letters", {each["name"] for each in editor.ask("workspace/symbol", {"query": "AD"})} >= {each["name"] for each in editor.ask("workspace/symbol", {"query": "ADD"})}, symbols)
     symbols = editor.ask("workspace/symbol", {"query": "ADD"})
     expect("all symbols", [each["name"] for each in symbols] == ["add"], symbols)
     foldings = editor.ask("textDocument/foldingRange", {"textDocument": {"uri": address(path)}})
@@ -447,7 +449,9 @@ def test_problems(folder):
 
 def test_c(folder):
     editor = Editor()
-    (folder / "table.h").write_text("/// How big it is.\nint tableSize(const char* name, double factor);\n#define TABLE_LIMIT 12\ntypedef struct Table { int rows; } Table;\n", encoding="utf-8")
+    (folder / "table.h").write_text("/// How big it is.\nint tableSize(const char* name, double factor);\n#define TABLE_LIMIT 12\ntypedef struct Table { int rows; } Table;\n"
+                                  "typedef struct Row { char kind; /**< What it is. */ double width; Table *owner; } Row;\n"
+                                  "/**\n * Adds a row.\n *\n * \\param row the Row to add, or NULL.\n * \\returns true if there was room.\n *\n * \\sa tableSize\n */\nint addRow(const Row *row);\n", encoding="utf-8")
     path = folder / "c.cru"
     places = editor.open(path, 'import c "table.h" as table;\n\nvoid main() {\n    table.Table one = table.Table { ro<4>ws = table.TABLE_<3>LIMIT };\n    _ = unsafe table.table<1>Size("a", 1);\n    _ = one;\n    table.<2>\n}\n')
     found = editor.at("hover", path, places["1"])
@@ -458,6 +462,27 @@ def test_c(folder):
     expect("hover over a macro", found and "#define TABLE_LIMIT 12" in found["contents"]["value"], found)
     found = {each["label"] for each in editor.at("completion", path, places["2"])["items"]}
     expect("suggestions from a C header", {"tableSize", "TABLE_LIMIT", "Table"} <= found and "main" not in found, sorted(found))
+    path = folder / "links.cru"
+    places = editor.open(path, 'import c "table.h" as table;\n\n/// Has a `Kind`.\nstruct Thi<2>ng {\n    bool isOpen; // Whether it is.\n    int64 count;\n    Kind kind;\n}\n\nenum Kind { Small, Large }\n\n'
+                         'void main() {\n    _ = unsafe table.add<1>Row(null);\n    i<3>\n}\n')
+    found = editor.at("hover", path, places["1"])
+    text = found["contents"]["value"]
+    expect("a C comment as Markdown", "Adds a row." in text and "**Returns:** true if there was room." in text and "\\\\" not in text and "/*" not in text, text)
+    expect("links in a C comment", {"Row", "tableSize"} <= found["links"].keys(), found["links"])
+    row = editor.ask("crucio/explain", {"link": found["links"]["Row"]})
+    text = row["contents"]["value"]
+    expect("what is in a C struct", "**Size:** 24 bytes. **Alignment:** 8 bytes. **Unused:** 7 bytes." in text and "8 bytes at 8" in text and "What it is." in text, text)
+    table = editor.ask("crucio/explain", {"link": row["links"]["Table"]})
+    expect("a link in what a link leads to", "int rows;" in table["contents"]["value"] and table["location"]["uri"].endswith("table.h"), table)
+    found = editor.at("hover", path, places["2"])
+    text = found["contents"]["value"]
+    expect("sizes in a struct", "// 1 byte at 0. Whether it is." in text and "// 8 bytes at 8" in text and "**Size:** 24 bytes. **Alignment:** 8 bytes. **Unused:** 14 bytes." in text, text)
+    kind = editor.ask("crucio/explain", {"link": found["links"]["Kind"]})
+    expect("a link to a type", "Large" in kind["contents"]["value"], kind)
+    expect("a link from before", editor.ask("crucio/explain", {"link": row["links"]["Table"]}) is None)
+    found = {each["label"]: each for each in editor.at("completion", path, places["3"])["items"]}
+    details = editor.ask("completionItem/resolve", found["int32"])
+    expect("details of a built-in type", "from -2,147,483,648 to 2,147,483,647" in details["documentation"]["value"], details)
     expect("the server ends", editor.close() == 0)
 
 

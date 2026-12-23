@@ -4,9 +4,15 @@ import std.collections;
 import std.mathematics;
 import shapes;
 
-uint32 readTwo([]uint8 data, usize position)
+// Files of the system can be damaged, so nothing is read that is not there.
+uint8 readOne([]uint8 data, usize position)
 {
-    return cast<uint32>(data[position]) << 8 | data[position + 1];
+    return if (position < data.length) data[position] else 0;
+}
+
+pub uint32 readTwo([]uint8 data, usize position)
+{
+    return cast<uint32>(readOne(data, position)) << 8 | readOne(data, position + 1);
 }
 
 int32 readSignedTwo([]uint8 data, usize position)
@@ -14,20 +20,22 @@ int32 readSignedTwo([]uint8 data, usize position)
     return truncate<int16>(readTwo(data, position));
 }
 
-uint32 readFour([]uint8 data, usize position)
+pub uint32 readFour([]uint8 data, usize position)
 {
     return readTwo(data, position) << 16 | readTwo(data, position + 2);
 }
 
-usize findTable([]uint8 data, string name)
+/// Where a part of a font begins, or 0 if it has none. The font begins at `start`,
+/// because some files have several.
+pub usize findTable([]uint8 data, string name, usize start = 0)
 {
-    for (i in 0..readTwo(data, 4))
+    for (i in 0..readTwo(data, start + 4))
     {
-        val entry = 12 + 16 * cast<usize>(i);
+        val entry = start + 12 + 16 * cast<usize>(i);
         var isSame = true;
         for (k, letter in name)
         {
-            isSame = isSame && data[entry + k] == cast<uint8>(letter);
+            isSame = isSame && readOne(data, entry + k) == cast<uint8>(letter);
         }
         if (isSame)
         {
@@ -51,13 +59,14 @@ pub struct Font
     pub float32 descent;
     float32 unitsPerSize;
 
-    /// The fonts are a part of the program, so this runs while compiling.
-    pub Self fromBytes([]uint8 data)
+    /// For the fonts that are a part of the program, this runs while compiling.
+    pub Self fromBytes([]uint8 data, usize start = 0)
     {
-        val head = findTable(data, "head");
-        val horizontal = findTable(data, "hhea");
-        val unitsPerSize = cast<float32>(readTwo(data, head + 18));
-        val characterTable = findTable(data, "cmap");
+        val head = findTable(data, "head", start);
+        val horizontal = findTable(data, "hhea", start);
+        val units = readTwo(data, head + 18);
+        val unitsPerSize = cast<float32>(if (units == 0) 1000 else units);
+        val characterTable = findTable(data, "cmap", start);
         var usize characters = 0;
         for (i in 0..readTwo(data, characterTable + 2))
         {
@@ -73,15 +82,22 @@ pub struct Font
         {
             data = data,
             characters = characters,
-            glyphs = findTable(data, "glyf"),
-            locations = findTable(data, "loca"),
-            widths = findTable(data, "hmtx"),
+            glyphs = findTable(data, "glyf", start),
+            locations = findTable(data, "loca", start),
+            widths = findTable(data, "hmtx", start),
             widthCount = readTwo(data, horizontal + 34),
             hasLongLocations = readTwo(data, head + 50) != 0,
             ascent = cast<float32>(readSignedTwo(data, horizontal + 4)) / unitsPerSize,
             descent = -cast<float32>(readSignedTwo(data, horizontal + 6)) / unitsPerSize,
             unitsPerSize = unitsPerSize,
         };
+    }
+
+    /// Whether everything is there that is needed to draw letters.
+    pub bool isUsable(*self)
+    {
+        return self.characters != 0 && self.glyphs != 0 && self.locations != 0 && self.widths != 0 && self.widthCount != 0
+            && self.unitsPerSize >= 16 && self.ascent > 0.2 && self.ascent < 4 && self.descent > -1 && self.descent < 4 && self.glyphOf('a') != 0;
     }
 
     /// The number of the glyph for a character, which is 0 if there is none.
@@ -163,6 +179,12 @@ pub struct Font
     {
         val outline = self.outlineOf(glyph) ?? return null;
         val scale = size / self.unitsPerSize;
+        val width = readSignedTwo(self.data, outline + 6) - readSignedTwo(self.data, outline + 2);
+        val height = readSignedTwo(self.data, outline + 8) - readSignedTwo(self.data, outline + 4);
+        if (width < 0 || height < 0 || cast<float32>(width) > 20 * self.unitsPerSize || cast<float32>(height) > 20 * self.unitsPerSize)
+        {
+            return null;
+        }
         return shapes.Box
         {
             left = cast<float32>(readSignedTwo(self.data, outline + 2)) * scale,
@@ -212,12 +234,12 @@ pub struct Font
         defer flags.release();
         while (flags.count() < pointCount)
         {
-            val flag = self.data[place];
+            val flag = readOne(self.data, place);
             place += 1;
             flags.append(flag);
             if (flag & 8 != 0)
             {
-                for (_ in 0..self.data[place])
+                for (_ in 0..readOne(self.data, place))
                 {
                     flags.append(flag);
                 }
@@ -241,6 +263,10 @@ pub struct Font
         for (i in 0..contourCount)
         {
             val end = cast<usize>(readTwo(self.data, ends + 2 * i)) + 1;
+            if (end < start || end > pointCount)
+            {
+                return;
+            }
             addContour(shape, points.items()[start..end], placement);
             start = end;
         }
@@ -251,7 +277,7 @@ pub struct Font
     {
         if (isShort)
         {
-            int32 distance = self.data[*place];
+            int32 distance = readOne(self.data, *place);
             *place += 1;
             return if (isSameOrPositive) distance else -distance;
         }
@@ -281,7 +307,7 @@ pub struct Font
             }
             else
             {
-                move = shapes.Point { x = cast<float32>(truncate<int8>(self.data[place])), y = cast<float32>(truncate<int8>(self.data[place + 1])) };
+                move = shapes.Point { x = cast<float32>(truncate<int8>(readOne(self.data, place))), y = cast<float32>(truncate<int8>(readOne(self.data, place + 1))) };
                 place += 2;
             }
             var part = Placement { xx = 1, yy = 1, origin = move };

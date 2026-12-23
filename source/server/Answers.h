@@ -15,6 +15,8 @@ public:
     explicit Answers(Workspace& workspace) : workspace(workspace) {}
 
     llvm::json::Value hover(const std::string& path, EditorPosition position);
+    /// The same as `hover` for one of the links in the last answers.
+    llvm::json::Value explain(int64_t link);
     llvm::json::Value definition(const std::string& path, EditorPosition position);
     llvm::json::Value typeDefinition(const std::string& path, EditorPosition position);
     llvm::json::Value implementations(const std::string& path, EditorPosition position);
@@ -58,8 +60,21 @@ private:
         std::vector<Definition> items;
     };
 
+    /// What people can go on to from an explanation. Links count from `first`.
+    struct Explained {
+        std::shared_ptr<const View> view;
+        std::vector<Definition> links;
+        int64_t first = 1;
+    };
+    /// Text in Markdown about something, and the names in it that lead further.
+    struct Explanation {
+        std::string text;
+        std::map<std::string, Definition> links;
+    };
+
     Workspace& workspace;
     SuggestedView suggested;
+    Explained explained;
 
     Place find(const std::string& path, EditorPosition position);
     llvm::json::Value rangeOf(const Module& module, SourceRange range) const;
@@ -70,9 +85,10 @@ private:
     static std::vector<const Definition*> family(const View& view, const Definition* definition);
     std::vector<std::pair<const Module*, SourceRange>> usesOf(const View& view, const std::vector<const Definition*>& definitions) const;
 
-    static std::string codeOf(const View& view, const Definition& definition);
-    static std::string documentationOf(const View& view, const Definition& definition);
-    static std::string describe(const View& view, const Definition& definition);
+    static std::string codeOf(const View& view, const Definition& definition, TypeLayouts& layouts, Explanation& explanation);
+    static std::string documentationOf(const View& view, const Definition& definition, Explanation& explanation);
+    static Explanation describe(const View& view, const Definition& definition);
+    llvm::json::Value explainAll(const Definition& definition);
     static std::optional<Headers::Description> describeInC(const View& view, const Definition& definition);
 };
 
@@ -85,5 +101,19 @@ uint32_t placeForImport(const Module& module);
 std::string textForImport(const Module& module, const std::string& name);
 
 llvm::json::Object positionToJson(EditorPosition position);
+
+/// The code from one token up to another.
+std::string textOf(const SyntaxTree& tree, uint32_t firstToken, uint32_t endToken);
+
+/// Moves the lines after the first one as far to the left as the declaration is not.
+std::string withoutIndentation(const std::string& text, uint32_t columns);
+
+/// What a value can be asked for: the struct behind a pointer, an optional or a list.
+const TypeInfo* infoOf(const Type* type);
+
+/// The name in the declaration of a type. Null if it has none; `storage` keeps it.
+const Name* nameOfOrigin(const TypeInfo& info, Name& storage);
+
+llvm::json::Object markdown(const std::string& text);
 
 } // namespace crucio

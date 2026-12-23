@@ -288,6 +288,9 @@ private:
         if (method == "completionItem/resolve") {
             return answers.details(parameters);
         }
+        if (method == "crucio/explain") { // Only the editor that comes with Crucio asks this.
+            return answers.explain(parameters.getInteger("link").value_or(0));
+        }
         const std::string path = pathIn(parameters);
         const EditorPosition position = positionIn(parameters.getObject("position"));
         const json::Object* range = parameters.getObject("range");

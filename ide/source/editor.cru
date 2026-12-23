@@ -8,6 +8,7 @@ import areas;
 import documents;
 import highlighting;
 import icons;
+import options;
 import problems;
 import snippets;
 import theme;
@@ -219,7 +220,7 @@ float32 gutterWidth(*OpenFile file, float32 cellWidth)
         count /= 10;
         digits += 1;
     }
-    return markWidth + digits * cellWidth + 16;
+    return markWidth + (if (options.showsLineNumbers) digits * cellWidth else -8) + 16;
 }
 
 View viewOf(*OpenFile file, areas.Area area, float32 cellWidth)
@@ -373,7 +374,7 @@ pub EditorRequest showEditor(*var widgets.Interface ui, *var OpenFile file, area
 
     // Behind the text.
     ui.canvas.limitTo(area);
-    if (selection.isEmpty() && ui.focused == 0)
+    if (options.marksCurrentLine && selection.isEmpty() && ui.focused == 0)
     {
         ui.canvas.fill(areas.Area { x = area.x, y = view.lineTop(cursorLine), width = area.width, height = theme.lineHeight }, theme.currentLine);
     }
@@ -387,7 +388,7 @@ pub EditorRequest showEditor(*var widgets.Interface ui, *var OpenFile file, area
         {
             showSameWords(ui, &view, text, wanted, top, theme.foundText, false);
         }
-        else if (sameWord.length > 1 && !highlighting.isKeyword(sameWord))
+        else if (options.marksSameWords && sameWord.length > 1 && !highlighting.isKeyword(sameWord))
         {
             showSameWords(ui, &view, text, sameWord, top, theme.sameWord, true);
         }
@@ -416,12 +417,15 @@ pub EditorRequest showEditor(*var widgets.Interface ui, *var OpenFile file, area
             file.cursorSince = ui.now;
         }
         val phase = (ui.now - file.cursorSince) / 530;
-        ui.drawAgainAt(file.cursorSince + (phase + 1) * 530);
+        if (options.blinksCursor)
+        {
+            ui.drawAgainAt(file.cursorSince + (phase + 1) * 530);
+        }
         val place = document.placeOf(document.cursor);
         val x = view.cellLeft(cellOf(document.lineText(place.line), place.column));
         val cursorArea = areas.Area { x = x, y = view.lineTop(place.line) + 2, width = 2, height = theme.lineHeight - 4 };
         ui.typingArea = cursorArea;
-        if (phase % 2 == 0)
+        if (phase % 2 == 0 || !options.blinksCursor)
         {
             ui.canvas.fill(cursorArea, theme.accent);
         }
@@ -440,7 +444,10 @@ pub EditorRequest showEditor(*var widgets.Interface ui, *var OpenFile file, area
         val number = textBuffers.formatIntoBuffer(&var digits[..], "{line + 1}") ?? "";
         _ = row.cutRight(16);
         _ = row.cutLeft(row.width - cellWidth * cast<float32>(number.length));
-        _ = ui.canvas.write(row, number, .Code, theme.codeSize, if (line == cursorLine) theme.text else theme.faintText);
+        if (options.showsLineNumbers)
+        {
+            _ = ui.canvas.write(row, number, .Code, theme.codeSize, if (line == cursorLine) theme.text else theme.faintText);
+        }
 
         val text = document.lineText(line);
         val isTest = texts.startsWith(text, "test \"");
@@ -458,7 +465,7 @@ pub EditorRequest showEditor(*var widgets.Interface ui, *var OpenFile file, area
         if (problem.path() == document.path() && problem.start.line >= firstLine && problem.start.line < lastLine)
         {
             val mark = areas.Area { x = gutter.x, y = view.lineTop(problem.start.line), width = markWidth, height = theme.lineHeight };
-            ui.canvas.fill(mark, if (problem.start.line == cursorLine) theme.currentLine else theme.background);
+            ui.canvas.fill(mark, if (problem.start.line == cursorLine && options.marksCurrentLine) theme.currentLine else theme.background);
             ui.canvas.drawIcon(mark, iconOf(problem.severity), 14, colorOf(problem.severity));
         }
     }

@@ -105,6 +105,13 @@ public:
         }
     }
 
+    TypeLayouts::Layout layoutOf(const Type* type) { return {sizeOf(type), alignment(type).value()}; }
+
+    uint64_t fieldOffset(const Type* type, unsigned index) {
+        return type->structure->hasOwnLayout ? type->structure->fields[index].offset
+                                             : layout.getStructLayout(llvm::cast<llvm::StructType>(lower(type)))->getElementOffset(index).getFixedValue();
+    }
+
     std::unique_ptr<llvm::Module> run() {
         startDebugInfo();
         // Functions with a body first, so declarations of the same C name in
@@ -3326,6 +3333,68 @@ std::unique_ptr<llvm::Module> generate(const Program& program, llvm::LLVMContext
     optimize(*module, target, options);
     return module;
 }
+
+struct TypeLayouts::Parts {
+    llvm::LLVMContext context;
+    std::unique_ptr<llvm::TargetMachine> target;
+    std::unique_ptr<Generator> generator;
+    std::map<const Type*, bool> known; ///< Whether a type has a layout. False while that is being found out.
+
+    bool hasLayout(const Type* type) {
+        if (type == nullptr) {
+            return false;
+        }
+        if (const auto [found, isNew] = known.try_emplace(type, false); !isNew) {
+            return found->second;
+        }
+        const auto isFine = [this](const Type* part) { return hasLayout(part); };
+        const bool result = [&] {
+            switch (type->kind) {
+            case TypeKind::Bool:
+            case TypeKind::Integer:
+            case TypeKind::Float:
+            case TypeKind::Character:
+            case TypeKind::Pointer:
+            case TypeKind::Slice:
+            case TypeKind::Function:
+            case TypeKind::Capturing:
+            case TypeKind::InterfacePointer: return true;
+            case TypeKind::Array:
+            case TypeKind::Vector: return type->length < unknownLength && isFine(type->element);
+            case TypeKind::Optional: return isFine(type->element);
+            case TypeKind::Result: return (!hasValue(type->element) || isFine(type->element)) && isFine(type->failure);
+            case TypeKind::Struct: {
+                const StructInfo& info = *type->structure;
+                return !info.isAbstract && !info.isOpaque && info.state == State::Done && (!info.isForeign || info.isPlaced) &&
+                       std::ranges::all_of(info.fields, isFine, &Field::type);
+            }
+            case TypeKind::Enum: {
+                const EnumInfo& info = *type->enumeration;
+                return !info.isAbstract && isFine(info.tag) &&
+                       std::ranges::all_of(info.variants, [&](const Variant& variant) { return std::ranges::all_of(variant.payload, isFine); });
+            }
+            default: return false;
+            }
+        }();
+        return known[type] = result;
+    }
+};
+
+TypeLayouts::TypeLayouts(const Program& program, const TargetOptions& options) : parts(std::make_unique<Parts>()) {
+    std::string problem;
+    parts->target = createTarget(options, problem);
+    if (parts->target != nullptr) {
+        parts->generator = std::make_unique<Generator>(program, parts->context, *parts->target, options);
+    }
+}
+
+TypeLayouts::~TypeLayouts() = default;
+
+std::optional<TypeLayouts::Layout> TypeLayouts::of(const Type* type) {
+    return parts->generator != nullptr && parts->hasLayout(type) ? std::optional(parts->generator->layoutOf(type)) : std::nullopt;
+}
+
+uint64_t TypeLayouts::offsetOf(const Type* type, size_t field) { return parts->generator->fieldOffset(type, static_cast<unsigned>(field)); }
 
 bool writeObject(llvm::Module& module, llvm::TargetMachine& target, const std::string& path,
                  std::string& problem) {

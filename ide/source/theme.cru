@@ -8,19 +8,131 @@ areas.Color color(uint32 number)
     return areas.Color.fromNumber(number);
 }
 
-pub var areas.Color background = comptime color(0x1E2028); // Behind code.
+/// A set of colors that go well together.
+pub enum Palette
+{
+    Dark,
+    Light,
+    Midnight,
+    Paper,
+    Contrast,
+
+    pub string title(*self)
+    {
+        return switch (*self) { .Dark => "Dark", .Light => "Light", .Midnight => "Midnight", .Paper => "Paper", .Contrast => "High contrast" };
+    }
+}
+
+pub []Palette palettes = [.Dark, .Light, .Midnight, .Paper, .Contrast];
+
+/// What has a color of its own.
+pub enum Role
+{
+    Background,
+    Panel,
+    Bar,
+    Border,
+    Raised,
+    Hovered,
+    Selected,
+    Accent,
+    Text,
+    WeakText,
+    FaintText,
+    Good,
+    Bad,
+    Warning,
+    CurrentLine,
+    Selection,
+    SameWord,
+    FoundText,
+    Keyword,
+    Type,
+    Function,
+    Number,
+    String,
+    Comment,
+    Documentation,
+    Attribute,
+
+    pub string title(*self)
+    {
+        return switch (*self)
+        {
+            .Background => "Behind code",
+            .Panel => "Panels",
+            .Bar => "Bars and menus",
+            .Border => "Lines between parts",
+            .Raised => "Buttons and fields",
+            .Hovered => "Below the mouse",
+            .Selected => "What is chosen",
+            .Accent => "Main color",
+            .Text => "Text",
+            .WeakText => "Less important text",
+            .FaintText => "Numbers of lines",
+            .Good => "Success",
+            .Bad => "Errors",
+            .Warning => "Warnings",
+            .CurrentLine => "Line of the cursor",
+            .Selection => "Selected text",
+            .SameWord => "Same word elsewhere",
+            .FoundText => "Found text",
+            .Keyword => "Keywords",
+            .Type => "Types",
+            .Function => "Functions",
+            .Number => "Numbers",
+            .String => "Texts in quotes",
+            .Comment => "Comments",
+            .Documentation => "Documentation",
+            .Attribute => "Attributes, as @escapes",
+        };
+    }
+}
+
+pub usize roleCount = 26;
+/// The first role that is about code. The ones before it are about the window.
+pub Role firstOfCode = .Keyword;
+
+/// The colors of each palette, in the order of the roles.
+[5][roleCount]uint32 colorsOfPalettes = [
+    [
+        0x1E2028, 0x262933, 0x2D303C, 0x383C4A, 0x3A3F4F, 0x474D60, 0x34405E, 0x5B8DEF, 0xD8DCE6,
+        0x8D94A6, 0x5C6377, 0x5FBF77, 0xF06A6A, 0xE5B454, 0x252833, 0x36507F, 0x353B4D, 0x5C4F2B,
+        0xC792EA, 0x7FD1C7, 0x82AAFF, 0xF2A971, 0xB5D487, 0x6C7489, 0x7D93A8, 0xE5B454,
+    ],
+    [
+        0xFFFFFF, 0xF3F4F7, 0xE9EBF0, 0xD3D7E0, 0xDDE1E9, 0xCDD3DF, 0xD3E0FB, 0x2F6BE0, 0x272B36,
+        0x5E6678, 0x949CAE, 0x2C8F4A, 0xD03B3B, 0xA86A00, 0xF4F6FA, 0xBFD5FC, 0xE2E6EE, 0xFBE4A0,
+        0x8A3FC0, 0x0F7F75, 0x2A5FCB, 0xB4570F, 0x4B7F16, 0x8A91A2, 0x64798F, 0xA86A00,
+    ],
+    [
+        0x0E1016, 0x151822, 0x1B1F2C, 0x262B3B, 0x262C3D, 0x343B52, 0x24335A, 0x7AA2F7, 0xC9D1E4,
+        0x7C86A3, 0x4C5570, 0x73D08B, 0xF7768E, 0xE0AF68, 0x161A25, 0x2A3F72, 0x232A3E, 0x54471F,
+        0xBB9AF7, 0x73DACA, 0x7DAAF7, 0xFF9E64, 0x9ECE6A, 0x5A6487, 0x7288A8, 0xE0AF68,
+    ],
+    [
+        0xFBF5E6, 0xF3EAD3, 0xEBE0C5, 0xD8CAA8, 0xE2D5B5, 0xD6C79F, 0xDCD0A8, 0x9A5B13, 0x433A28,
+        0x766A50, 0xA89B7D, 0x5B7F1F, 0xB8361F, 0xA36A00, 0xF4ECD6, 0xDDCB95, 0xEBDFBE, 0xF0CE6B,
+        0x8B3A8F, 0x1E7268, 0x2F5FA8, 0xB0500C, 0x5C7A14, 0x9A8C6C, 0x83754F, 0xA36A00,
+    ],
+    [
+        0x000000, 0x0A0A0A, 0x141414, 0x8A8A8A, 0x2E2E2E, 0x4A4A4A, 0x1F4E9E, 0x6FB7FF, 0xFFFFFF,
+        0xD0D0D0, 0xA0A0A0, 0x5CFF7A, 0xFF7070, 0xFFD84D, 0x1A1A1A, 0x2459B8, 0x3A3A3A, 0x7A6200,
+        0xFF9DF5, 0x6CF5E4, 0x9CC8FF, 0xFFB97A, 0xC6F58A, 0xB0B0B0, 0xC4D3E0, 0xFFD84D,
+    ],
+];
+
+pub var areas.Color background = comptime color(0x1E2028);
 pub var areas.Color panel = comptime color(0x262933);
 pub var areas.Color bar = comptime color(0x2D303C);
 pub var areas.Color border = comptime color(0x383C4A);
-pub var areas.Color raised = comptime color(0x3A3F4F); // Buttons and fields.
+pub var areas.Color raised = comptime color(0x3A3F4F);
 pub var areas.Color hovered = comptime color(0x474D60);
 pub var areas.Color selected = comptime color(0x34405E);
 pub var areas.Color accent = comptime color(0x5B8DEF);
-pub var areas.Color accentHovered = comptime color(0x74A0F5);
 pub var areas.Color text = comptime color(0xD8DCE6);
 pub var areas.Color weakText = comptime color(0x8D94A6);
 pub var areas.Color faintText = comptime color(0x5C6377);
-pub var areas.Color white = comptime color(0xFFFFFF);
 pub var areas.Color good = comptime color(0x5FBF77);
 pub var areas.Color bad = comptime color(0xF06A6A);
 pub var areas.Color warning = comptime color(0xE5B454);
@@ -28,36 +140,111 @@ pub var areas.Color currentLine = comptime color(0x252833);
 pub var areas.Color selection = comptime color(0x36507F);
 pub var areas.Color sameWord = comptime color(0x353B4D);
 pub var areas.Color foundText = comptime color(0x5C4F2B);
+pub var areas.Color keywords = comptime color(0xC792EA);
+pub var areas.Color types = comptime color(0x7FD1C7);
+pub var areas.Color functions = comptime color(0x82AAFF);
+pub var areas.Color numbers = comptime color(0xF2A971);
+pub var areas.Color strings = comptime color(0xB5D487);
+pub var areas.Color comments = comptime color(0x6C7489);
+pub var areas.Color documentation = comptime color(0x7D93A8);
+pub var areas.Color attributes = comptime color(0xE5B454);
+pub var areas.Color accentHovered = comptime color(0x74A0F5);
+/// What can be read on the main color.
+pub var areas.Color onAccent = comptime color(0xFFFFFF);
 
+pub var Palette palette = .Dark;
+/// The roles that have another color than in the palette.
+var [roleCount]bool hasOwnColor = [false; roleCount];
 /// Whether everything is dark on light instead of light on dark.
 pub var bool isLight = false;
 
-pub void chooseColors(bool wantsLight)
+*var areas.Color placeOf(Role role)
 {
-    isLight = wantsLight;
-    background = color(if (isLight) 0xFFFFFF else 0x1E2028);
-    panel = color(if (isLight) 0xF3F4F7 else 0x262933);
-    bar = color(if (isLight) 0xE9EBF0 else 0x2D303C);
-    border = color(if (isLight) 0xD3D7E0 else 0x383C4A);
-    raised = color(if (isLight) 0xDDE1E9 else 0x3A3F4F);
-    hovered = color(if (isLight) 0xCDD3DF else 0x474D60);
-    selected = color(if (isLight) 0xD3E0FB else 0x34405E);
-    accent = color(if (isLight) 0x2F6BE0 else 0x5B8DEF);
-    accentHovered = color(if (isLight) 0x4A80EC else 0x74A0F5);
-    text = color(if (isLight) 0x272B36 else 0xD8DCE6);
-    weakText = color(if (isLight) 0x5E6678 else 0x8D94A6);
-    faintText = color(if (isLight) 0x949CAE else 0x5C6377);
-    good = color(if (isLight) 0x2C8F4A else 0x5FBF77);
-    bad = color(if (isLight) 0xD03B3B else 0xF06A6A);
-    warning = color(if (isLight) 0xA86A00 else 0xE5B454);
-    currentLine = color(if (isLight) 0xF4F6FA else 0x252833);
-    selection = color(if (isLight) 0xBFD5FC else 0x36507F);
-    sameWord = color(if (isLight) 0xE2E6EE else 0x353B4D);
-    foundText = color(if (isLight) 0xFBE4A0 else 0x5C4F2B);
+    return switch (role)
+    {
+        .Background => &var background,
+        .Panel => &var panel,
+        .Bar => &var bar,
+        .Border => &var border,
+        .Raised => &var raised,
+        .Hovered => &var hovered,
+        .Selected => &var selected,
+        .Accent => &var accent,
+        .Text => &var text,
+        .WeakText => &var weakText,
+        .FaintText => &var faintText,
+        .Good => &var good,
+        .Bad => &var bad,
+        .Warning => &var warning,
+        .CurrentLine => &var currentLine,
+        .Selection => &var selection,
+        .SameWord => &var sameWord,
+        .FoundText => &var foundText,
+        .Keyword => &var keywords,
+        .Type => &var types,
+        .Function => &var functions,
+        .Number => &var numbers,
+        .String => &var strings,
+        .Comment => &var comments,
+        .Documentation => &var documentation,
+        .Attribute => &var attributes,
+    };
+}
+
+pub areas.Color colorOf(Role role)
+{
+    return *placeOf(role);
+}
+
+pub bool isOwnColor(Role role)
+{
+    return hasOwnColor[cast<usize>(role)];
+}
+
+pub areas.Color colorInPalette(Palette wanted, Role role)
+{
+    return color(colorsOfPalettes[cast<usize>(wanted)][cast<usize>(role)]);
+}
+
+/// Takes all colors of a palette, without any changes.
+pub void choosePalette(Palette wanted)
+{
+    palette = wanted;
+    for (i in 0..roleCount)
+    {
+        useUsualColor(cast<Role>(i));
+    }
+}
+
+pub void useUsualColor(Role role)
+{
+    *placeOf(role) = colorInPalette(palette, role);
+    hasOwnColor[cast<usize>(role)] = false;
+    finishColors();
+}
+
+pub void chooseColor(Role role, areas.Color wanted)
+{
+    *placeOf(role) = wanted;
+    hasOwnColor[cast<usize>(role)] = true;
+    finishColors();
+}
+
+/// Some colors follow from others.
+void finishColors()
+{
+    isLight = background.brightness() > 128;
+    val step = if (accent.brightness() > 200) -24 else 24;
+    accentHovered = accent.brighter(step);
+    onAccent = color(if (accent.brightness() > 150) 0x101318 else 0xFFFFFF);
 }
 
 pub var float32 codeSize = 14;
 pub var float32 lineHeight = 21;
+/// The height of a line of code, as a part of the size of its letters.
+pub var float32 lineSpacing = 1.5;
+/// How large everything is, code as well.
+pub var float32 interfaceScale = 1;
 
 /// Makes code larger or smaller.
 pub void changeSize(float32 step)
@@ -70,7 +257,24 @@ pub void chooseSize(float32 size)
     if (size >= 8 && size <= 40)
     {
         codeSize = size;
-        lineHeight = cast<float32>(cast<int32>(size * 1.5));
+        chooseSpacing(lineSpacing);
+    }
+}
+
+pub void chooseSpacing(float32 spacing)
+{
+    if (spacing >= 1 && spacing <= 2.5)
+    {
+        lineSpacing = spacing;
+        lineHeight = cast<float32>(cast<int32>(codeSize * spacing + 0.01));
+    }
+}
+
+pub void chooseScale(float32 scale)
+{
+    if (scale >= 0.7 && scale <= 2)
+    {
+        interfaceScale = scale;
     }
 }
 
@@ -83,13 +287,24 @@ pub areas.Color ofWord(highlighting.WordKind kind)
     return switch (kind)
     {
         .Plain => text,
-        .Keyword => color(if (isLight) 0x8A3FC0 else 0xC792EA),
-        .Type => color(if (isLight) 0x0F7F75 else 0x7FD1C7),
-        .Function => color(if (isLight) 0x2A5FCB else 0x82AAFF),
-        .Number => color(if (isLight) 0xB4570F else 0xF2A971),
-        .Text => color(if (isLight) 0x4B7F16 else 0xB5D487),
-        .Comment => color(if (isLight) 0x8A91A2 else 0x6C7489),
-        .Documentation => color(if (isLight) 0x64798F else 0x7D93A8),
-        .Attribute => color(if (isLight) 0xA86A00 else 0xE5B454),
+        .Keyword => keywords,
+        .Type => types,
+        .Function => functions,
+        .Number => numbers,
+        .Text => strings,
+        .Comment => comments,
+        .Documentation => documentation,
+        .Attribute => attributes,
     };
+}
+
+test "own colors"
+{
+    choosePalette(.Light);
+    expect(isLight && background == color(0xFFFFFF) && !isOwnColor(.Accent));
+    chooseColor(.Background, color(0x102030));
+    expect(!isLight && isOwnColor(.Background) && colorOf(.Background) == color(0x102030));
+    useUsualColor(.Background);
+    expect(isLight && !isOwnColor(.Background));
+    choosePalette(.Dark);
 }

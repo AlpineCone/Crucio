@@ -10,7 +10,11 @@ import assistant;
 import commands;
 import documents;
 import editor;
-import highlighting;
+import explanations;
+import goToPage;
+import options;
+import search;
+import settingsPage;
 import icons;
 import problems;
 import theme;
@@ -31,21 +35,35 @@ pub resource struct Window
     bool showsModes = false;
     // What the mouse rests on in the code.
     ?documents.Range restingOn = null;
+    /// Where the mouse was when something was typed last. It explains nothing until it moves.
+    float32 typingMouseX = -1;
+    float32 typingMouseY = -1;
     uint64 restingSince = 0;
     bool wasAsked = false;
+    ?bool isCardAbove = null; // It stays on its side while its text changes.
     areas.Area card = areas.Area { x = 0, y = 0, width = 0, height = 0 };
     areas.Area codeArea = areas.Area { x = 0, y = 0, width = 0, height = 0 };
     float32 suggestionScroll = 0;
     documents.Document input; // For the program that runs.
+    explanations.Explanation problem; // What is wrong with what the mouse rests on.
+    settingsPage.SettingsPage settings;
+    goToPage.GoToPage goTo;
+    int64 searchedVersion = 0;
+    // Where the call was asked about the last time.
+    usize callCursor = 0;
+    int64 callVersion = 0;
 
     pub Self create()
     {
-        return Self { input = documents.Document.create("", "") };
+        return Self { input = documents.Document.create("", ""), problem = explanations.Explanation.create(), settings = settingsPage.SettingsPage.create(), goTo = goToPage.GoToPage.create() };
     }
 
     pub void release(self)
     {
         self.input.release();
+        self.problem.release();
+        self.settings.release();
+        self.goTo.release();
     }
 }
 
@@ -62,7 +80,14 @@ pub void showWindow(*var Window window, *var widgets.Interface ui, *var workbenc
     if (bench.dialog != .None)
     {
         ui.cover(rest);
-        ui.focused = widgets.widgetNumber("dialog");
+        if (bench.dialog == .GoTo)
+        {
+            ui.focused = widgets.widgetNumber("goTo");
+        }
+        else if (bench.dialog != .Settings || ui.focused == 0)
+        {
+            ui.focused = widgets.widgetNumber("dialog");
+        }
     }
     showTopBar(window, ui, bench, rest.cutTop(42));
     ui.canvas.fill(rest.cutTop(1), theme.border);
@@ -89,6 +114,7 @@ pub void showWindow(*var Window window, *var widgets.Interface ui, *var workbenc
     }
 
     ui.isOnTop = true;
+    showCall(window, ui, bench);
     showSuggestions(window, ui, bench);
     showFixes(window, ui, bench);
     showCard(window, ui, bench);
@@ -99,15 +125,13 @@ pub void showWindow(*var Window window, *var widgets.Interface ui, *var workbenc
 
 void useShortcuts(*var Window window, *var widgets.Interface ui, *var workbench.Workbench bench)
 {
-    if (bench.dialog != .None)
+    val isDialog = bench.dialog != .None;
+    if (!isDialog && ui.takeKey(sdl.SDLK_ESCAPE))
     {
-        return;
-    }
-    if (ui.takeKey(sdl.SDLK_ESCAPE))
-    {
-        if (window.menu != null || window.showsModes || bench.showsSuggestions || bench.showsFixes)
+        if (window.menu != null || window.showsModes || bench.showsSuggestions || bench.showsFixes || bench.showsCall)
         {
             window.menu = null;
+            bench.showsCall = false;
             window.showsModes = false;
             bench.showsSuggestions = false;
             bench.showsFixes = false;
@@ -136,8 +160,11 @@ void useShortcuts(*var Window window, *var widgets.Interface ui, *var workbench.
                 isUsed = true;
                 break;
             }
-            bench.execute(command);
-            isUsed = true;
+            if (!isDialog)
+            {
+                bench.execute(command);
+                isUsed = true;
+            }
             break;
         }
         if (isUsed)
@@ -165,6 +192,18 @@ void useShortcuts(*var Window window, *var widgets.Interface ui, *var workbench.
     if (ui.focused == widgets.widgetNumber("dialog"))
     {
         return &var bench.dialogText;
+    }
+    if (ui.focused == widgets.widgetNumber("search"))
+    {
+        return &var bench.search.wanted;
+    }
+    if (ui.focused == widgets.widgetNumber("goTo"))
+    {
+        return &var window.goTo.wanted;
+    }
+    if (ui.focused == widgets.widgetNumber("colorNumber"))
+    {
+        return &var window.settings.number;
     }
     return if (ui.focused == widgets.widgetNumber("input")) &var window.input else null;
 }
@@ -269,7 +308,7 @@ void showTopBar(*var Window window, *var widgets.Interface ui, *var workbench.Wo
         window.menuY = area.bottom();
     }
     _ = bar.cutRight(14);
-    for (command in [commands.Command.Redo, .Undo, .Save, .NewFile, .OpenFolder])
+    for (command in [commands.Command.Settings, .Redo, .Undo, .Save, .NewFile, .OpenFolder])
     {
         val place = inMiddle(bar.cutRight(32), 28);
         if (place.width < 32)
@@ -281,6 +320,33 @@ void showTopBar(*var Window window, *var widgets.Interface ui, *var workbench.Wo
         {
             bench.execute(command);
         }
+    }
+    showGoToButton(ui, bench, bar);
+}
+
+/// The box in the middle of the bar, which leads to every file and every name.
+void showGoToButton(*var widgets.Interface ui, *var workbench.Workbench bench, areas.Area bar)
+{
+    val width = mathematics.minimumOf<float32>(bar.width - 40, 320);
+    if (width < 120 || bench.folder().length == 0)
+    {
+        return;
+    }
+    val place = inMiddle(areas.Area { x = bar.x + (bar.width - width) / 2, y = bar.y, width = width, height = bar.height }, 28);
+    val number = widgets.widgetNumber("goToButton");
+    val touch = ui.touch(number, place);
+    if (touch.isOver)
+    {
+        ui.mouseShape = .Hand;
+    }
+    ui.canvas.outline(place, 6, theme.border, if (touch.isOver) theme.hovered else theme.background);
+    var inside = widgets.textIn(place, 9);
+    ui.canvas.drawIcon(inside.cutLeft(14), .Search, 13, theme.weakText);
+    _ = inside.cutLeft(7);
+    _ = ui.canvas.write(inside, "Go to file or name", .Text, theme.textSize, theme.weakText);
+    if (touch.isClicked)
+    {
+        bench.execute(.GoTo);
     }
 }
 
@@ -618,9 +684,11 @@ void showCode(*var Window window, *var widgets.Interface ui, *var workbench.Work
     if (file.document.version != version)
     {
         window.restingOn = null;
+        window.typingMouseX = ui.mouseX;
+        window.typingMouseY = ui.mouseY;
         bench.showsFixes = false;
     }
-    if (typed == '.' || !bench.showsSuggestions && typed != '\0' && documents.isWordLetter(typed) && !texts.isAsciiDigit(typed) && file.document.wordAt(file.document.cursor).start + 1 == file.document.cursor)
+    if (options.suggestsWhileTyping && (typed == '.' || !bench.showsSuggestions && typed != '\0' && documents.isWordLetter(typed) && !texts.isAsciiDigit(typed) && file.document.wordAt(file.document.cursor).start + 1 == file.document.cursor))
     {
         if (ui.focused == 0 && !isInTextOrComment(file))
         {
@@ -628,6 +696,13 @@ void showCode(*var Window window, *var widgets.Interface ui, *var workbench.Work
         }
     }
     val cursor = file.document.cursor;
+    val startsCall = options.showsParameters && (typed == '(' || typed == ',') && ui.focused == 0 && !isInTextOrComment(file);
+    if (startsCall || bench.showsCall && (cursor != window.callCursor || file.document.version != window.callVersion))
+    {
+        bench.askForParameters();
+        window.callCursor = cursor;
+        window.callVersion = file.document.version;
+    }
     if (bench.showsSuggestions && (cursor < bench.suggestionStart || file.document.wordAt(cursor).start != bench.suggestionStart && cursor != bench.suggestionStart))
     {
         bench.showsSuggestions = false;
@@ -743,6 +818,15 @@ void showFind(*var widgets.Interface ui, *var workbench.Workbench bench, areas.A
     {
         bench.findNext(true);
     }
+    _ = row.cutLeft(6);
+    if (ui.button(widgets.widgetNumber("findInAll"), inMiddle(row.cutLeft(ui.buttonWidth("In all files", false)), 27), null, "In all files", look))
+    {
+        val wanted = assistant.copyOf(bench.findText.text());
+        defer wanted.release();
+        bench.execute(.FindEverywhere);
+        bench.search.wanted.selectAll();
+        bench.search.wanted.insert(wanted.text());
+    }
     val file = bench.currentFile();
     if (file != null && bench.findText.text().length > 0)
     {
@@ -807,9 +891,9 @@ void showBottom(*var Window window, *var widgets.Interface ui, *var workbench.Wo
     {
         bench.showsBottom = false;
     }
-    for (page in [workbench.BottomPage.Problems, .Output, .Uses])
+    for (page in [workbench.BottomPage.Problems, .Output, .Uses, .Search])
     {
-        val title = switch (page) { .Problems => "Problems", .Output => "Output", .Uses => "Uses" };
+        val title = switch (page) { .Problems => "Problems", .Output => "Output", .Uses => "Uses", .Search => "Search" };
         val place = head.cutLeft(ui.canvas.widthOf(title, .Text, theme.textSize) + 24);
         val isCurrent = bench.bottomPage == page;
         if (ui.button(widgets.widgetNumber("page", cast<usize>(page)), inMiddle(place, 24), null, title, widgets.ButtonLook { color = if (isCurrent) theme.text else theme.weakText }))
@@ -828,6 +912,7 @@ void showBottom(*var Window window, *var widgets.Interface ui, *var workbench.Wo
         .Problems => showProblems(window, ui, bench, rest),
         .Output => showOutput(window, ui, bench, rest),
         .Uses => showUses(window, ui, bench, rest),
+        .Search => showSearch(window, ui, bench, rest),
     }
 }
 
@@ -948,6 +1033,89 @@ void showUses(*var Window window, *var widgets.Interface ui, *var workbench.Work
         defer path.release();
         ui.focused = 0;
         bench.goTo(path.text(), uses[index].start, uses[index].end);
+    }
+}
+
+/// The page that searches in all files of the project.
+void showSearch(*var Window window, *var widgets.Interface ui, *var workbench.Workbench bench, areas.Area area)
+{
+    var rest = area;
+    var head = rest.cutTop(40);
+    _ = head.cutLeft(12);
+    val field = widgets.widgetNumber("search");
+    if (bench.wantsSearchFocus)
+    {
+        bench.wantsSearchFocus = false;
+        ui.focused = field;
+        window.searchedVersion = -1;
+    }
+    val finder = &var bench.search;
+    // Enter searches again, because files can change.
+    val isAsked = ui.textField(field, inMiddle(head.cutLeft(mathematics.minimumOf<float32>(head.width, 320)), 27), &var finder.wanted, "Find in all files");
+    if (isAsked || window.searchedVersion != finder.wanted.version)
+    {
+        window.searchedVersion = finder.wanted.version;
+        window.bottomScroll = 0;
+        finder.start(bench.folder());
+    }
+    finder.goOn(bench.openFiles.items());
+    if (!finder.isDone)
+    {
+        ui.drawAgainAt(ui.now);
+    }
+    if (finder.wanted.text().length == 0)
+    {
+        showNothing(ui, rest, "Type a text, and every line of the project that has it appears here.");
+        return;
+    }
+    val count = finder.found.count();
+    var buffer = ['\0'; 100];
+    val lines = if (count == 1) "line" else "lines";
+    val inFiles = if (finder.fileCount == 1) "file" else "files";
+    val summary = if (count == 0) (if (finder.isDone) "Nothing was found" else "Searching…") else textBuffers.formatIntoBuffer(&var buffer[..], "{count} {lines} in {finder.fileCount} {inFiles}") ?? "";
+    _ = head.cutLeft(12);
+    _ = ui.canvas.write(head, summary, .Text, theme.smallSize, theme.weakText);
+
+    val list = scrollRows(window, ui, rest, count, theme.rowHeight);
+    val cell = ui.canvas.codeWidth(theme.textSize);
+    var ?usize chosen = null;
+    ui.canvas.limitTo(list);
+    for (i, *found in finder.found.items())
+    {
+        var row = areas.Area { x = list.x, y = list.y + cast<float32>(i) * theme.rowHeight - window.bottomScroll, width = list.width, height = theme.rowHeight };
+        if (row.bottom() < list.y || row.y > list.bottom())
+        {
+            continue;
+        }
+        if (listRow(ui, widgets.widgetNumber("found", i), row, list))
+        {
+            chosen = i;
+        }
+        _ = row.cutLeft(14);
+        var placeBuffer = ['\0'; 300];
+        val place = textBuffers.formatIntoBuffer(&var placeBuffer[..], "{files.fileNameOf(found.path())}, line {found.start.line + 1}") ?? "";
+        _ = ui.canvas.write(widgets.textIn(row.cutLeft(220), 0), place, .Text, theme.textSize, theme.weakText);
+        val shown = texts.trimSpaces(found.line());
+        val indent = texts.positionOf(found.line(), shown) ?? 0;
+        if (found.start.column >= indent && found.end.column <= indent + shown.length)
+        {
+            val before = ui.canvas.widthOf(shown[..found.start.column - indent], .Code, theme.textSize);
+            val width = ui.canvas.widthOf(shown[found.start.column - indent..found.end.column - indent], .Code, theme.textSize);
+            ui.canvas.fillRound(areas.Area { x = row.x + before, y = row.y + 3, width = width, height = row.height - 6 }, 3, theme.selection);
+        }
+        // Lines of files that are not written by people can be very long.
+        val end = mathematics.minimumOf(shown.length, cast<usize>(row.width / cell) * 4);
+        _ = ui.canvas.write(row, if (texts.isUtf8(shown[..end])) shown[..end] else "…", .Code, theme.textSize, theme.text);
+    }
+    ui.canvas.limitTo(null);
+    val index = chosen;
+    if (index != null)
+    {
+        val found = &finder.found.items()[index];
+        val path = assistant.copyOf(found.path());
+        defer path.release();
+        ui.focused = 0;
+        bench.goTo(path.text(), found.start, found.end);
     }
 }
 
@@ -1182,66 +1350,49 @@ void showModes(*var Window window, *var widgets.Interface ui, *var workbench.Wor
 
 // ------------------------------------------------------------ suggestions
 
-/// Which suggestions fit what was typed. Those that start like it come first.
-void findFitting(*var workbench.Workbench bench, *var collections.List<usize> fitting)
+/// A suggestion, and how well it fits.
+struct Fitting
+{
+    usize index;
+    search.Match match;
+}
+
+/// What was typed of the name that is suggested.
+string typedPart(*editor.OpenFile file, *workbench.Workbench bench)
+{
+    val cursor = file.document.cursor;
+    return if (cursor < bench.suggestionStart) "" else file.document.text()[bench.suggestionStart..cursor];
+}
+
+/// Which suggestions fit what was typed. The best ones come first.
+void findFitting(*var workbench.Workbench bench, *var collections.List<Fitting> fitting)
 {
     val file = bench.currentFile() ?? return;
     val helper = bench.helper() ?? return;
-    val cursor = file.document.cursor;
-    if (cursor < bench.suggestionStart)
+    if (file.document.cursor < bench.suggestionStart)
     {
         return;
     }
-    val typed = file.document.text()[bench.suggestionStart..cursor];
-    for (wanted in 0..4)
+    val typed = typedPart(file, bench);
+    for (i, *suggestion in helper.suggestions.items())
     {
-        for (i, *suggestion in helper.suggestions.items())
+        val match = search.matchName(suggestion.label(), typed) ?? continue;
+        fitting.append(Fitting { index = i, match = match });
+    }
+    if (typed.length > 0)
+    {
+        // The compiler already put what fits here to the front, so that decides
+        // between names that are equally good.
+        collections.sortItemsBy(fitting.mutableItems(), bool(*Fitting first, *Fitting second)
         {
-            if (distanceOf(suggestion.label(), typed) == wanted)
-            {
-                fitting.append(i);
-            }
-        }
+            return first.match.score > second.match.score || first.match.score == second.match.score && first.index < second.index;
+        });
     }
-}
-
-/// How far a name is from what was typed. 0 is the same, and 4 has nothing to do with it.
-int32 distanceOf(string label, string typed)
-{
-    if (label == typed)
-    {
-        return 0;
-    }
-    if (texts.startsWith(label, typed))
-    {
-        return 1;
-    }
-    if (label.length >= typed.length && texts.isEqualIgnoringAsciiCase(label[..typed.length], typed))
-    {
-        return 2;
-    }
-    return if (containsIgnoringCase(label, typed)) 3 else 4;
-}
-
-bool containsIgnoringCase(string text, string wanted)
-{
-    if (wanted.length > text.length)
-    {
-        return false;
-    }
-    for (i in 0..text.length - wanted.length + 1)
-    {
-        if (texts.isEqualIgnoringAsciiCase(text[i..i + wanted.length], wanted))
-        {
-            return true;
-        }
-    }
-    return false;
 }
 
 void useSuggestionKeys(*var widgets.Interface ui, *var workbench.Workbench bench)
 {
-    var fitting = collections.List<usize>.create();
+    var fitting = collections.List<Fitting>.create();
     defer fitting.release();
     findFitting(bench, &var fitting);
     if (fitting.isEmpty())
@@ -1258,7 +1409,7 @@ void useSuggestionKeys(*var widgets.Interface ui, *var workbench.Workbench bench
     }
     if (ui.takeKey(sdl.SDLK_RETURN) || ui.takeKey(sdl.SDLK_TAB))
     {
-        acceptSuggestion(bench, fitting.items()[mathematics.minimumOf(bench.chosenSuggestion, fitting.count() - 1)]);
+        acceptSuggestion(bench, fitting.items()[mathematics.minimumOf(bench.chosenSuggestion, fitting.count() - 1)].index);
     }
 }
 
@@ -1280,7 +1431,7 @@ void showSuggestions(*var Window window, *var widgets.Interface ui, *var workben
     }
     val file = bench.currentFile() ?? return;
     val helper = bench.helper() ?? return;
-    var fitting = collections.List<usize>.create();
+    var fitting = collections.List<Fitting>.create();
     defer fitting.release();
     findFitting(bench, &var fitting);
     if (fitting.isEmpty())
@@ -1313,8 +1464,9 @@ void showSuggestions(*var Window window, *var widgets.Interface ui, *var workben
     window.suggestionScroll = ui.scrollBar(widgets.widgetNumber("suggestionScroll"), bar, window.suggestionScroll, rest.height, whole);
     var ?usize chosen = null;
     ui.canvas.limitTo(rest);
-    for (i, index in fitting.items())
+    for (i, fit in fitting.items())
     {
+        val index = fit.index;
         var row = areas.Area { x = rest.x, y = rest.y + cast<float32>(i) * 24 - window.suggestionScroll, width = rest.width, height = 24 };
         if (row.bottom() < rest.y || row.y > rest.bottom())
         {
@@ -1334,7 +1486,7 @@ void showSuggestions(*var Window window, *var widgets.Interface ui, *var workben
         {
             chosen = index;
         }
-        ui.canvas.drawIcon(row.cutLeft(28), suggestion.icon, 14, colorOfIcon(suggestion.icon));
+        ui.canvas.drawIcon(row.cutLeft(28), suggestion.icon, 14, widgets.colorOfIcon(suggestion.icon));
         _ = row.cutRight(8);
         val labelWidth = ui.canvas.widthOf(suggestion.label(), .Code, theme.textSize);
         val detailWidth = mathematics.minimumOf(ui.canvas.widthOf(suggestion.detail(), .Code, theme.smallSize), areas.positive(row.width - labelWidth - 20));
@@ -1342,26 +1494,89 @@ void showSuggestions(*var Window window, *var widgets.Interface ui, *var workben
         {
             _ = ui.canvas.write(row.cutRight(detailWidth), suggestion.detail(), .Code, theme.smallSize, theme.faintText);
         }
-        _ = ui.canvas.write(row, suggestion.label(), .Code, theme.textSize, theme.text);
+        ui.writeMarked(row, suggestion.label(), fit.match.letters);
     }
     ui.canvas.limitTo(null);
     val accepted = chosen;
-    if (accepted != null)
+    if (accepted == null)
+    {
+        showDetails(ui, bench, area, fitting.items()[bench.chosenSuggestion].index);
+    }
+    else
     {
         acceptSuggestion(bench, accepted);
     }
 }
 
-areas.Color colorOfIcon(icons.Icon icon)
+/// Shows what the chosen suggestion is, next to the list.
+void showDetails(*var widgets.Interface ui, *var workbench.Workbench bench, areas.Area list, usize index)
 {
-    return switch (icon)
+    val helper = bench.helper() ?? return;
+    helper.askForDetails(index);
+    if (helper.details.isEmpty())
     {
-        .Function => theme.ofWord(.Function),
-        .Type => theme.ofWord(.Type),
-        .Field, .Variable => theme.ofWord(.Number),
-        .Module => theme.accent,
-        else => theme.weakText,
+        return;
+    }
+    val screen = ui.canvas.width();
+    val room = mathematics.maximumOf(screen - list.right(), list.x) - 24;
+    if (room < 200)
+    {
+        return;
+    }
+    helper.details.layOut(&ui.canvas, mathematics.minimumOf<float32>(room, 460) - 30);
+    val width = helper.details.width + 30;
+    val height = mathematics.minimumOf<float32>(helper.details.height, 300) + 18;
+    val area = areas.Area { x = if (list.right() + width + 8 < screen) list.right() + 4 else areas.positive(list.x - width - 4), y = list.y, width = width, height = height };
+    ui.cover(area);
+    ui.drawShadow(area, 6);
+    ui.canvas.outline(area, 6, theme.border, theme.bar);
+    _ = helper.details.show(ui, areas.Area { x = area.x + 12, y = area.y + 9, width = area.width - 28, height = area.height - 18 }, "details");
+}
+
+/// Shows the parameters of the function that is called at the cursor.
+void showCall(*var Window window, *var widgets.Interface ui, *var workbench.Workbench bench)
+{
+    if (!bench.showsCall || bench.dialog != .None)
+    {
+        return;
+    }
+    val file = bench.currentFile() ?? return;
+    val helper = bench.helper() ?? return;
+    val text = helper.call.text();
+    if (text.length == 0)
+    {
+        return;
+    }
+    val cell = ui.canvas.codeWidth(theme.textSize);
+    val place = editor.placeOfPosition(file, window.codeArea, ui.canvas.codeWidth(theme.codeSize), file.document.cursor);
+    val mostWidth = ui.canvas.width() - 40;
+    val width = mathematics.minimumOf(ui.canvas.widthOf(text, .Code, theme.textSize) + 22, mostWidth);
+    val isAbove = place.y - 32 > window.codeArea.y;
+    val area = areas.Area
+    {
+        x = mathematics.minimumOf(areas.positive(place.x - 20), mostWidth + 20 - width),
+        y = if (isAbove) place.y - 32 else place.y + theme.lineHeight + (if (bench.showsSuggestions) 260 else 4),
+        width = width,
+        height = 28,
     };
+    if (place.y < window.codeArea.y || place.y > window.codeArea.bottom())
+    {
+        return;
+    }
+    ui.drawShadow(area, 5);
+    ui.canvas.outline(area, 5, theme.border, theme.bar);
+    val inner = areas.Area { x = area.x + 10, y = area.y, width = area.width - 18, height = area.height };
+    ui.canvas.limitTo(inner);
+    // The current parameter stays in view.
+    val start = cast<float32>(helper.parameterStart) * cell;
+    val end = cast<float32>(helper.parameterEnd) * cell;
+    val shift = areas.positive(mathematics.minimumOf(end + 20 - inner.width, start));
+    if (end > start)
+    {
+        ui.canvas.fillRound(areas.Area { x = inner.x + start - shift - 3, y = area.y + 4, width = end - start + 6, height = area.height - 8 }, 4, theme.selected);
+    }
+    _ = ui.canvas.write(areas.Area { x = inner.x - shift, y = inner.y, width = 10_000, height = inner.height }, text, .Code, theme.textSize, theme.text);
+    ui.canvas.limitTo(null);
 }
 
 // ------------------------------------------------------------ explanations and fixes
@@ -1426,7 +1641,12 @@ void showFixRows(*var widgets.Interface ui, *var workbench.Workbench bench, area
 void watchMouse(*var Window window, *var widgets.Interface ui, *var workbench.Workbench bench, areas.Area area)
 {
     val file = bench.currentFile() ?? return;
-    if (window.menu != null || bench.showsSuggestions || bench.showsFixes || bench.dialog != .None)
+    // A bar for scrolling is held even when the mouse leaves the card.
+    if (ui.held == widgets.widgetNumber("card") || ui.held == widgets.widgetNumber("problem"))
+    {
+        return;
+    }
+    if (window.menu != null || bench.showsSuggestions || bench.showsFixes || bench.dialog != .None || !options.explainsAtMouse)
     {
         window.restingOn = null;
         return;
@@ -1438,7 +1658,7 @@ void watchMouse(*var Window window, *var widgets.Interface ui, *var workbench.Wo
     {
         return;
     }
-    if (ui.isDown)
+    if (ui.isDown || ui.mouseX == window.typingMouseX && ui.mouseY == window.typingMouseY)
     {
         window.restingOn = null;
         return;
@@ -1459,15 +1679,16 @@ void watchMouse(*var Window window, *var widgets.Interface ui, *var workbench.Wo
         window.restingOn = range;
         window.restingSince = ui.now;
         window.wasAsked = false;
+        window.isCardAbove = null;
         window.card = areas.Area { x = 0, y = 0, width = 0, height = 0 };
-        ui.drawAgainAt(ui.now + 400);
+        ui.drawAgainAt(ui.now + cast<uint64>(options.explainDelay));
         return;
     }
     if (!window.wasAsked)
     {
-        if (ui.now < window.restingSince + 400)
+        if (ui.now < window.restingSince + cast<uint64>(options.explainDelay))
         {
-            ui.drawAgainAt(window.restingSince + 400);
+            ui.drawAgainAt(window.restingSince + cast<uint64>(options.explainDelay));
             return;
         }
         window.wasAsked = true;
@@ -1501,127 +1722,118 @@ void showCard(*var Window window, *var widgets.Interface ui, *var workbench.Work
     val place = file.document.placeOf(resting.start);
     var text = texts.TextBuilder.create();
     defer text.release();
-    var isProblem = false;
     for (*problem in bench.problems())
     {
         if (problem.path() == file.document.path() && isInside(place, problem.start, problem.end))
         {
-            text.writeText(problem.message());
-            text.writeText("\n");
-            isProblem = true;
+            // The message is no Markdown.
+            for (letter in problem.message())
+            {
+                if (letter == '\n')
+                {
+                    text.writeText("\n\n");
+                    continue;
+                }
+                if (letter == '*' || letter == '`' || letter == '\\' || letter == '[' || letter == '#' || letter == '|')
+                {
+                    text.writeText("\\");
+                }
+                text.writeText([letter]);
+            }
+            text.writeText("\n\n");
         }
     }
-    if (helper.explanation.length() > 0)
-    {
-        if (isProblem)
-        {
-            text.writeText("\n");
-        }
-        text.writeText(helper.explanation.text());
-    }
-    if (text.length() == 0)
+    window.problem.setText(text.text());
+    val hasProblem = !window.problem.isEmpty();
+    val known = helper.explanation();
+    if (!hasProblem && known == null)
     {
         return;
     }
-    val fixesHeight = if (isProblem) cast<float32>(helper.fixes.count()) * 28 else 0;
     val screenWidth = ui.canvas.width();
-    val size = layOut(ui, text.text(), areas.Area { x = 0, y = 0, width = mathematics.minimumOf<float32>(560, screenWidth - 40), height = 0 }, false);
-    val shownHeight = mathematics.minimumOf<float32>(size.height, 260);
+    val mostWidth = mathematics.minimumOf<float32>(680, screenWidth - 60);
+    window.problem.layOut(&ui.canvas, mostWidth);
+    var float32 textWidth = 0;
+    var float32 textHeight = 0;
+    var hasPlace = false;
+    if (known != null)
+    {
+        known.layOut(&ui.canvas, mostWidth);
+        hasPlace = known.path.length() > 0;
+        // The button next to it needs some room as well.
+        textWidth = known.width + (if (hasPlace) cast<float32>(30) else 0);
+        textHeight = known.height;
+    }
+
+    // It goes where there is more room, and what does not fit can be scrolled.
     val at = editor.placeOfPosition(file, window.codeArea, ui.canvas.codeWidth(theme.codeSize), resting.start);
-    val height = shownHeight + fixesHeight + 20;
-    val isAbove = at.y - height - 4 > window.codeArea.y;
+    val problemHeight = if (hasProblem) mathematics.minimumOf<float32>(window.problem.height, 120) else 0;
+    val fixesHeight = if (hasProblem) cast<float32>(helper.fixes.count()) * 28 else 0;
+    float32 headHeight = if (helper.canGoBack()) 30 else 0;
+    val roomAbove = at.y - window.codeArea.y - 10;
+    val roomBelow = window.codeArea.bottom() + bench.shownBottomHeight() - at.y - theme.lineHeight - 10;
+    float32 lineHeight = if (hasProblem && known != null) 9 else 0;
+    val rest = problemHeight + fixesHeight + headHeight + lineHeight + 20;
+    val wanted = rest + mathematics.minimumOf<float32>(textHeight, 420);
+    val isAbove = window.isCardAbove ?? (roomAbove >= wanted || roomAbove > roomBelow);
+    window.isCardAbove = isAbove;
+    val height = mathematics.maximumOf(mathematics.minimumOf(wanted, if (isAbove) roomAbove else roomBelow), rest + mathematics.minimumOf<float32>(textHeight, 40));
+    float32 leastWidth = if (fixesHeight > 0) 260 else if (headHeight > 0) 200 else 0;
+    val width = mathematics.maximumOf(mathematics.maximumOf(window.problem.width, textWidth) + 32, leastWidth);
     val area = areas.Area
     {
-        x = areas.positive(mathematics.minimumOf(at.x, screenWidth - size.width - 40)),
+        x = areas.positive(mathematics.minimumOf(at.x, screenWidth - width - 14)),
         y = if (isAbove) at.y - height - 4 else at.y + theme.lineHeight + 4,
-        width = mathematics.maximumOf<float32>(size.width + 26, if (fixesHeight > 0) 260 else 0),
+        width = width,
         height = height,
     };
     window.card = area;
     ui.cover(area);
     ui.drawShadow(area, 6);
-    ui.canvas.outline(area, 6, if (isProblem) theme.faintText else theme.border, theme.bar);
-    var inner = areas.Area { x = area.x + 13, y = area.y + 10, width = area.width - 26, height = shownHeight };
-    ui.canvas.limitTo(inner);
-    _ = layOut(ui, text.text(), inner, true);
-    ui.canvas.limitTo(null);
-    if (fixesHeight > 0)
+    ui.canvas.outline(area, 6, if (hasProblem) theme.faintText else theme.border, theme.bar);
+    var inner = areas.Area { x = area.x + 13, y = area.y + 10, width = area.width - 28, height = area.height - 20 };
+    if (hasProblem)
     {
-        showFixRows(ui, bench, areas.Area { x = area.x + 6, y = inner.bottom() + 5, width = area.width - 12, height = fixesHeight });
+        _ = window.problem.show(ui, inner.cutTop(problemHeight), "problem");
+        if (fixesHeight > 0)
+        {
+            val row = inner.cutTop(fixesHeight);
+            showFixRows(ui, bench, areas.Area { x = area.x + 6, y = row.y, width = area.width - 12, height = row.height });
+        }
+        if (lineHeight > 0)
+        {
+            val line = inner.cutTop(9);
+            ui.canvas.fill(areas.Area { x = line.x, y = line.y + 3, width = line.width, height = 1 }, theme.border);
+        }
     }
-}
-
-/// Draws text with code in it, or only finds out how much space it takes.
-areas.Area layOut(*var widgets.Interface ui, string text, areas.Area area, bool draws)
-{
-    var y = area.y;
-    var float32 width = 0;
-    var isCode = false;
-    float32 lineHeight = 19;
-    for (line in texts.splitLines(text))
+    val explanation = known ?? return;
+    if (headHeight > 0)
     {
-        if (texts.startsWith(line, "```"))
+        var head = inner.cutTop(headHeight);
+        if (ui.button(widgets.widgetNumber("cardBack"), inMiddle(head.cutLeft(74), 24), .Undo, "Back", widgets.ButtonLook.solid()))
         {
-            isCode = !isCode;
-            continue;
+            helper.goBack();
+            return;
         }
-        if (line.length == 0)
-        {
-            y += 7;
-            continue;
-        }
-        if (isCode)
-        {
-            width = mathematics.maximumOf(width, ui.canvas.widthOf(line, .Code, theme.textSize) + 1);
-            if (draws)
-            {
-                writeColored(ui, areas.Area { x = area.x, y = y, width = area.width, height = lineHeight }, line);
-            }
-            y += lineHeight;
-            continue;
-        }
-        // Words go to the next line where there is no more room.
-        var float32 x = 0;
-        val space = ui.canvas.widthOf(" ", .Text, theme.textSize);
-        for (word in texts.splitWords(line))
-        {
-            val wordWidth = ui.canvas.widthOf(word, .Text, theme.textSize);
-            if (x > 0 && x + wordWidth > area.width)
-            {
-                x = 0;
-                y += lineHeight;
-            }
-            if (draws)
-            {
-                _ = ui.canvas.write(areas.Area { x = area.x + x, y = y, width = wordWidth + 2, height = lineHeight }, word, .Text, theme.textSize, theme.text);
-            }
-            x += wordWidth + space;
-            width = mathematics.maximumOf(width, x);
-        }
-        y += lineHeight;
     }
-    return areas.Area { x = area.x, y = area.y, width = mathematics.minimumOf(width, area.width), height = y - area.y };
-}
-
-void writeColored(*var widgets.Interface ui, areas.Area area, string line)
-{
-    var found = collections.List<highlighting.Highlight>.create();
-    defer found.release();
-    highlighting.findHighlights(line, &var found);
-    val cell = ui.canvas.codeWidth(theme.textSize);
-    var usize column = 0;
-    var usize next = 0;
-    var x = area.x;
-    for (character in texts.charactersOf(line))
+    if (hasPlace)
     {
-        while (next < found.count() && found.items()[next].end <= column)
+        val button = areas.Area { x = inner.right() - 24, y = inner.y - 3, width = 26, height = 24 };
+        inner.width -= 30;
+        if (ui.button(widgets.widgetNumber("cardOpen"), button, .Open, "", widgets.ButtonLook { iconSize = 14, iconColor = theme.weakText, hint = "Go to the declaration" }))
         {
-            next += 1;
+            val path = assistant.copyOf(explanation.path.text());
+            defer path.release();
+            val target = documents.Place { line = explanation.line, column = explanation.column };
+            window.restingOn = null;
+            bench.goTo(path.text(), target, target);
+            return;
         }
-        val isColored = next < found.count() && found.items()[next].start <= column;
-        ui.canvas.writeCharacter(character, x, area.y, area.height, theme.textSize, if (isColored) theme.ofWord(found.items()[next].kind) else theme.text);
-        column += editor.lengthOf(character);
-        x += cell;
+    }
+    val link = explanation.show(ui, inner, "card");
+    if (link != 0)
+    {
+        helper.followLink(link);
     }
 }
 
@@ -1635,6 +1847,20 @@ void showDialog(*var Window window, *var widgets.Interface ui, *var workbench.Wo
         return;
     }
     window.menu = null;
+    if (dialog == .GoTo)
+    {
+        window.goTo.show(ui, bench, width, height);
+        ui.keys.clear();
+        ui.typedText.clear();
+        return;
+    }
+    if (dialog == .Settings)
+    {
+        window.settings.show(ui, bench, width, height);
+        ui.keys.clear();
+        ui.typedText.clear();
+        return;
+    }
     ui.canvas.fill(areas.Area { x = 0, y = 0, width = width, height = height }, areas.Color { red = 0, green = 0, blue = 0, alpha = 110 });
     val isBrowser = dialog == .OpenFolder || dialog == .NewProject;
     val hasField = switch (dialog) { .NewFile, .NewFolder, .RenameFile, .RenameSymbol, .NewProject => true, else => false };
@@ -1648,7 +1874,7 @@ void showDialog(*var Window window, *var widgets.Interface ui, *var workbench.Wo
         .OpenFolder => "Open a folder",
         .NewProject => "New project",
         .CloseChanged, .QuitChanged, .LeaveChanged => "Save your changes?",
-        .About, .None => name,
+        .About, .Settings, .GoTo, .None => name,
     };
     val action = switch (dialog)
     {
@@ -1657,7 +1883,7 @@ void showDialog(*var Window window, *var widgets.Interface ui, *var workbench.Wo
         .DeleteFile => "Delete",
         .OpenFolder => "Open this folder",
         .CloseChanged, .QuitChanged, .LeaveChanged => "Save",
-        .About, .None => "Close",
+        .About, .Settings, .GoTo, .None => "Close",
     };
     var string about = switch (dialog)
     {
