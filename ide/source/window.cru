@@ -29,6 +29,7 @@ pub resource struct Window
 {
     float32 filesScroll = 0;
     float32 bottomScroll = 0;
+    float32 outputSideScroll = 0;
     usize seenOutput = 0;
     ?commands.MenuKind menu = null;
     float32 menuX = 0;
@@ -1267,9 +1268,28 @@ void showOutput(*var Window window, *var widgets.Interface ui, *var workbench.Wo
     }
     float32 rowHeight = 18;
     var usize count = 0;
-    for (_ in texts.splitLines(bench.output.text()))
+    var usize widest = 0;
+    for (line in texts.splitLines(bench.output.text()))
     {
         count += 1;
+        widest = mathematics.maximumOf(widest, editor.cellOf(line, line.length));
+    }
+    val cellWidth = ui.canvas.codeWidth(theme.smallSize);
+    val textWidth = cast<float32>(widest) * cellWidth + 28;
+    val seenWidth = areas.positive(inner.width - 12);
+    if (ui.isOver(inner))
+    {
+        window.outputSideScroll += ui.sideWheel * 6 * cellWidth;
+    }
+    if (textWidth > seenWidth)
+    {
+        var bar = inner.cutBottom(12);
+        _ = bar.cutRight(12);
+        window.outputSideScroll = ui.sideScrollBar(widgets.widgetNumber("outputSideScroll"), bar, window.outputSideScroll, seenWidth, textWidth);
+    }
+    else
+    {
+        window.outputSideScroll = 0;
     }
     if (window.seenOutput != bench.output.length())
     {
@@ -1300,7 +1320,8 @@ void showOutput(*var Window window, *var widgets.Interface ui, *var workbench.Wo
             chosen = link;
         }
         val color = if (texts.contains(line, "error: ")) theme.bad else if (texts.contains(line, "warning: ")) theme.warning else if (texts.startsWith(line, "> ")) theme.weakText else theme.text;
-        _ = ui.canvas.write(textAfter(row, 14), line, .Code, theme.smallSize, color);
+        val place = areas.Area { x = row.x + 14 - window.outputSideScroll, y = row.y, width = mathematics.maximumOf(textWidth, row.width), height = row.height };
+        _ = ui.canvas.write(place, line, .Code, theme.smallSize, color);
     }
     ui.canvas.limitTo(null);
     val target = chosen;

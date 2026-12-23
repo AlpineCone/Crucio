@@ -57,6 +57,8 @@ pub resource struct Interface
     pub texts.TextBuilder typedText;
     /// The widget that the mouse was pressed on, until it is released.
     pub uint64 held = 0;
+    /// Where in a scroll bar the mouse was pressed.
+    float32 heldPlace = 0;
     /// The field that gets what is typed, or 0 for the code.
     pub uint64 focused = 0;
     pub MouseShape mouseShape = .Arrow;
@@ -333,21 +335,42 @@ pub resource struct Interface
     /// Returns the new position.
     pub float32 scrollBar(*var self, uint64 widget, areas.Area area, float32 position, float32 seen, float32 whole)
     {
+        return self.anyScrollBar(widget, area, position, seen, whole, false);
+    }
+
+    /// A scroll bar that lies at the bottom, for what is too wide.
+    pub float32 sideScrollBar(*var self, uint64 widget, areas.Area area, float32 position, float32 seen, float32 whole)
+    {
+        return self.anyScrollBar(widget, area, position, seen, whole, true);
+    }
+
+    float32 anyScrollBar(*var self, uint64 widget, areas.Area area, float32 position, float32 seen, float32 whole, bool isSideways)
+    {
         val largest = areas.positive(whole - seen);
         if (largest == 0)
         {
             return 0;
         }
         var result = mathematics.limitToRange(position, 0, largest);
-        val length = mathematics.maximumOf(area.height * seen / whole, 28);
-        val room = area.height - length;
+        val start = if (isSideways) area.x else area.y;
+        val size = if (isSideways) area.width else area.height;
+        val mouse = if (isSideways) self.mouseX else self.mouseY;
+        val length = mathematics.maximumOf(size * seen / whole, 28);
+        val room = size - length;
         val touch = self.touch(widget, area);
         if (touch.isHeld && room > 0)
         {
-            result = mathematics.limitToRange((self.mouseY - area.y - length / 2) / room * largest, 0, largest);
+            if (self.wasPressed)
+            {
+                // The bar stays where it is under the mouse, or comes to it.
+                val inBar = mouse - start - room * result / largest;
+                self.heldPlace = if (inBar >= 0 && inBar <= length) inBar else length / 2;
+            }
+            result = mathematics.limitToRange((mouse - start - self.heldPlace) / room * largest, 0, largest);
         }
-        val thumb = areas.Area { x = area.x + 3, y = area.y + room * result / largest, width = area.width - 6, height = length };
-        self.canvas.fillRound(thumb, thumb.width / 2, if (touch.isHeld || touch.isOver) theme.weakText else theme.faintText.withAlpha(120));
+        val thumbStart = start + room * result / largest;
+        val thumb = if (isSideways) areas.Area { x = thumbStart, y = area.y + 3, width = length, height = area.height - 6 } else areas.Area { x = area.x + 3, y = thumbStart, width = area.width - 6, height = length };
+        self.canvas.fillRound(thumb, mathematics.minimumOf(thumb.width, thumb.height) / 2, if (touch.isHeld || touch.isOver) theme.weakText else theme.faintText.withAlpha(120));
         return result;
     }
 

@@ -27,6 +27,8 @@ pub resource struct OpenFile
     /// Which bodies are hidden.
     pub folding.Folding folding;
     usize seenChanges = 0;
+    /// How many letters fit into the longest line.
+    usize widestLine = 0;
     /// The version that the compiler knows.
     pub int64 sentVersion = 0;
     usize shownCursor = 0;
@@ -56,6 +58,7 @@ pub resource struct OpenFile
             self.folding.update(&self.document, self.highlights.items(), self.document.lineChanges.items()[self.seenChanges..]);
             self.highlightedVersion = self.document.version;
             self.seenChanges = self.document.lineChanges.count();
+            self.widestLine = widestLineOf(self.document.text());
         }
     }
 
@@ -172,7 +175,7 @@ float32 markWidth = 22;
 usize tabCells = 4;
 
 /// The number of cells in front of a column. A tab goes to the next multiple of four.
-usize cellOf(string line, usize column)
+pub usize cellOf(string line, usize column)
 {
     var usize cell = 0;
     for (letter in line[..mathematics.minimumOf(column, line.length)])
@@ -285,6 +288,17 @@ pub ?usize positionBelowMouse(*OpenFile file, areas.Area area, float32 cellWidth
     return file.document.lineRange(line).start + columnAt(text, cell - 0.5);
 }
 
+/// How many cells the longest line of a text needs.
+pub usize widestLineOf(string text)
+{
+    var usize widest = 0;
+    for (line in texts.splitLines(text))
+    {
+        widest = mathematics.maximumOf(widest, cellOf(line, line.length));
+    }
+    return widest;
+}
+
 float32 gutterWidth(*OpenFile file, float32 cellWidth)
 {
     var count = file.document.lineCount();
@@ -383,12 +397,12 @@ bool showFoldedBody(*var widgets.Interface ui, *OpenFile file, *View view, foldi
 }
 
 /// Shows a file in this area, and changes it with everything that was typed.
-pub EditorRequest showEditor(*var widgets.Interface ui, *var OpenFile file, areas.Area area, []problems.Problem found, string wanted, Marks marks)
+pub EditorRequest showEditor(*var widgets.Interface ui, *var OpenFile file, areas.Area wholeArea, []problems.Problem found, string wanted, Marks marks)
 {
     val document = &var file.document;
     val cellWidth = ui.canvas.codeWidth(theme.codeSize);
     var request = EditorRequest.None;
-    ui.canvas.fill(area, theme.background);
+    ui.canvas.fill(wholeArea, theme.background);
 
     val typedVersion = document.version;
     val typedCursor = document.cursor;
@@ -406,6 +420,17 @@ pub EditorRequest showEditor(*var widgets.Interface ui, *var OpenFile file, area
     {
         file.showsCursor = true;
     }
+
+    // The bar for long lines has its own place, so that it never covers the last one.
+    var area = wholeArea;
+    float32 barWidth = 14;
+    val textWidth = cast<float32>(file.widestLine) * cellWidth + 8;
+    val seenWidth = areas.positive(area.width - gutterWidth(file, cellWidth) - barWidth);
+    val isWide = textWidth > seenWidth;
+    var sideArea = if (isWide) area.cutBottom(barWidth) else area;
+    _ = sideArea.cutLeft(gutterWidth(file, cellWidth));
+    _ = sideArea.cutRight(barWidth);
+    val wholeWidth = if (isWide) textWidth + 60 else 0;
 
     // Scrolling.
     if (ui.isOver(area))
@@ -427,11 +452,12 @@ pub EditorRequest showEditor(*var widgets.Interface ui, *var OpenFile file, area
     val textHeight = cast<float32>(file.folding.rowCount(document.lineCount()) + 1) * theme.lineHeight;
     val whole = if (textHeight > area.height) textHeight + area.height * 0.5 else textHeight;
     file.scrollY = mathematics.limitToRange(file.scrollY, 0, areas.positive(whole - area.height));
+    file.scrollX = mathematics.limitToRange(file.scrollX, 0, areas.positive(wholeWidth - seenWidth));
     view = viewOf(file, area, cellWidth);
 
     // The mouse in the text.
     var textArea = view.code;
-    val scrollArea = textArea.cutRight(14);
+    val scrollArea = textArea.cutRight(barWidth);
     val touch = ui.touch(widgets.widgetNumber("code"), textArea);
     if (touch.isOver)
     {
@@ -486,6 +512,11 @@ pub EditorRequest showEditor(*var widgets.Interface ui, *var OpenFile file, area
         if (ui.mouseY < area.y || ui.mouseY > area.bottom())
         {
             file.scrollY += if (ui.mouseY < area.y) -theme.lineHeight else theme.lineHeight;
+            ui.drawAgainAt(ui.now + 40);
+        }
+        if (isWide && (ui.mouseX < textArea.x || ui.mouseX > textArea.right()))
+        {
+            file.scrollX = areas.positive(file.scrollX + (if (ui.mouseX < textArea.x) -4 * cellWidth else 4 * cellWidth));
             ui.drawAgainAt(ui.now + 40);
         }
     }
@@ -667,6 +698,9 @@ pub EditorRequest showEditor(*var widgets.Interface ui, *var OpenFile file, area
     ui.canvas.limitTo(area);
 
     file.scrollY = ui.scrollBar(widgets.widgetNumber("codeScroll"), scrollArea, file.scrollY, area.height, whole);
+    ui.canvas.limitTo(wholeArea);
+    file.scrollX = ui.sideScrollBar(widgets.widgetNumber("codeSideScroll"), sideArea, file.scrollX, seenWidth, wholeWidth);
+    ui.canvas.limitTo(area);
     for (*problem in found)
     {
         if (problem.path() == document.path())

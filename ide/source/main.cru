@@ -340,7 +340,15 @@ bool handleEvent(*var widgets.Interface ui, *var workbench.Workbench bench, *sdl
         }
         sdl.SDL_EVENT_MOUSE_WHEEL =>
         {
-            ui.wheel += unsafe event.wheel.y;
+            // With Shift, a wheel that only goes up and down moves sideways.
+            if (ui.isShiftDown)
+            {
+                ui.sideWheel -= unsafe event.wheel.y;
+            }
+            else
+            {
+                ui.wheel += unsafe event.wheel.y;
+            }
             ui.sideWheel += unsafe event.wheel.x;
         }
         sdl.SDL_EVENT_KEY_DOWN, sdl.SDL_EVENT_KEY_UP =>

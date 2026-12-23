@@ -95,6 +95,7 @@ Start `crucio-ide`, or press **Run** in it. Everything works with the mouse, and
 - The debugger stops a program with one click next to a line, steps through it, and shows and changes its variables.
 - Files and folders can be made, renamed and moved to the trash everywhere.
 - The bodies of functions, types and blocks can be hidden with the arrow next to the line number.
+- Long lines have a scroll bar at the bottom, in the code and in the output. Shift with the wheel moves sideways as well.
 - Colors, fonts and sizes can be changed in the settings.
 
 To build it, SDL is needed first. The start of the file `get_sdl.py` says what that takes on Linux:
