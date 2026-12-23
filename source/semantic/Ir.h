@@ -178,6 +178,7 @@ enum class ExprKind : uint8_t {
     SliceElement, ///< a[b], where a is a slice
     Temporary, ///< The value of a, kept in `local` until the block around the statement ends.
     // Values
+    Type,     ///< `made`, as a value of the type `Type`
     Function, ///< `function`
     Capture,  ///< `function`, together with where the variables are that it captures
     Address,  ///< &a
@@ -238,6 +239,7 @@ struct Expr {
         Stmt* jump;
         uint64_t index;
         const MethodTable* table;
+        const Type* made;
     };
     List<SwitchBranch> branches; ///< Switch
     bool byAddress = false;      ///< Switch: a is a place that bindings point into.
@@ -324,6 +326,7 @@ struct Function {
     bool isUsed = false;  ///< Whether anything calls it or takes its address.
     Stmt* body = nullptr; ///< Null when defined elsewhere.
     uint64_t stepLimit = 0; ///< How much work it may do while compiling. 0 for the usual limit.
+    bool isUncertain = false; ///< Whether parts of its body depend on parameters without a value.
     bool isBroken = false;  ///< Whether an error was found in the body.
 };
 

@@ -62,7 +62,7 @@ struct CapturingValue {
 /// no data.
 struct Value {
     using Parts = std::vector<Value>;
-    std::variant<std::monostate, APSInt, APFloat, Reference, SliceValue, InterfaceValue, const Function*, CapturingValue, Parts> data;
+    std::variant<std::monostate, APSInt, APFloat, Reference, SliceValue, InterfaceValue, const Function*, CapturingValue, const Type*, Parts> data;
     /// The variant of an enum with data. For an optional, 1 if it has a value.
     /// For a result, 1 if it has an error.
     uint32_t index = 0;
@@ -387,6 +387,7 @@ private:
         case ExprKind::Float: return {.data = *expr->real};
         case ExprKind::Null: return type->isNullable() ? Value{} : whole({});
         case ExprKind::String: return textValue(expr);
+        case ExprKind::Type: return {.data = expr->made};
         case ExprKind::Function: return {.data = const_cast<const Function*>(expr->function)};
         case ExprKind::Capture: {
             CapturingValue made;
@@ -775,6 +776,7 @@ private:
         case TypeKind::Integer:
         case TypeKind::Character: return left.number() == right.number();
         case TypeKind::Float: return left.real().compare(right.real()) == APFloat::cmpEqual;
+        case TypeKind::Type: return std::get<const Type*>(left.data) == std::get<const Type*>(right.data);
         case TypeKind::Function: return std::get<const Function*>(left.data) == std::get<const Function*>(right.data);
         case TypeKind::Pointer: return left.reference().place == right.reference().place;
         case TypeKind::Slice: {
@@ -1082,7 +1084,9 @@ private:
 
     Value call(const Function& function, Value::Parts arguments, SourceRange range = {},
                const std::vector<std::shared_ptr<Object>>& captures = {}) {
-        if (function.isAbstract) {
+        // What builds a type can often tell its shape without real arguments.
+        const bool buildsType = function.success != nullptr && function.success->is(TypeKind::Type);
+        if (function.isAbstract && !(buildsType && prepare(const_cast<Function&>(function)) && !function.isUncertain)) {
             stop(Evaluation::Status::Unknown);
             return {};
         }
@@ -1495,6 +1499,11 @@ private:
         case TypeKind::Float: {
             Expr* expr = make(ExprKind::Float, type, range);
             expr->real = &program.reals.emplace_back(value.real());
+            return expr;
+        }
+        case TypeKind::Type: {
+            Expr* expr = make(ExprKind::Type, type, range);
+            expr->made = std::get<const Type*>(value.data);
             return expr;
         }
         case TypeKind::Function: {

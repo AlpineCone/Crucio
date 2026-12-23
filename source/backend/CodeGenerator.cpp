@@ -80,7 +80,8 @@ public:
         for (const bool hasBody : {true, false}) {
             for (const Function& function : program.functions) {
                 const bool isUnused = function.declaration != nullptr && function.declaration->body != nullptr && function.body == nullptr;
-                const bool isReal = !function.isTemplate && !function.isAbstract && !isUnused && (runsTests || !function.isTest);
+                const bool buildsType = function.success != nullptr && function.success->is(TypeKind::Type);
+                const bool isReal = !function.isTemplate && !function.isAbstract && !isUnused && !buildsType && (runsTests || !function.isTest);
                 if (isReal && !function.module->isLibrary && (function.body != nullptr) == hasBody) {
                     codeOf(function);
                 }
@@ -186,6 +187,7 @@ private:
         case TypeKind::Capturing: // The code, and what it gets behind its other arguments.
         case TypeKind::InterfacePointer: return llvm::StructType::get(context, {pointerType, pointerType});
         case TypeKind::Interface:
+        case TypeKind::Type:
         case TypeKind::Parameter: return nullptr;
         case TypeKind::Slice: return sliceType;
         case TypeKind::Array: return llvm::ArrayType::get(lower(type->element), type->length);
@@ -1445,6 +1447,7 @@ private:
         case ExprKind::Fill:
             return builder.CreateVectorSplat(static_cast<unsigned>(type->length), laneValue(value(expr->a), type));
         case ExprKind::Struct:
+        case ExprKind::Type:
         case ExprKind::Error: break;
         }
         return nullptr;

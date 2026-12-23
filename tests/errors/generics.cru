@@ -33,7 +33,7 @@ int32 main() {
     Holder<int32, int32> two = 1;                 // error: 'Holder' takes 1 type argument, and 2 are given
     Holder<int64> one = Holder<int32> { item = 1 }; // error: expected a Holder<int64>, found a Holder<int32>
     Plain<int32> wrong = 1;                       // error: 'Plain' takes no type arguments
-    Twin<int32, int32> types = 1;                 // error: there is no 'int32' here
+    Twin<int32, int32> types = 1;                 // error: 'int32' is a type
     val a = good(1, 2);                           // error: too many arguments
     val b = make();                               // error: cannot tell what 'T' of 'make' is
     val c = good;                                 // error: 'good' needs type arguments here

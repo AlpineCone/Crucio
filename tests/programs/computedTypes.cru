@@ -1,0 +1,80 @@
+// Functions that run while compiling and build a type.
+import std.console;
+import std.collections;
+
+Type pairOf<A, B>() {
+    return struct {
+        A first;
+        B second;
+        usize size(*self) { return sizeOf<A>() + sizeOf<B>(); }
+        Self make(A first, B second) { return Self { first = first, second = second }; }
+    };
+}
+type IntAndFlag = comptime pairOf<int32, bool>();
+type Same = comptime pairOf<int32, bool>();
+type Pair<A, B> = comptime pairOf<A, B>();
+
+/// The smallest type that holds all numbers up to a limit.
+Type unsignedFor<uint64 limit>() {
+    if (limit < 1 << 8) { return uint8; }
+    if (limit < 1 << 16) { return uint16; }
+    return if (limit < 1 << 32) uint32 else uint64;
+}
+type Smallest<uint64 limit> = comptime unsignedFor<limit>();
+
+type Items<T> = []T;
+Type listOf(bool isConstant, usize step) {
+    if (isConstant) { return Items<int32>; }
+    return switch (step) { 1 => collections.List<int32>, else => IntAndFlag };
+}
+type Constant = comptime listOf(true, 1);
+type Growing = comptime listOf(false, 1);
+type Other = comptime listOf(false, 2);
+
+Type choose<T, bool isSmall>() {
+    comptime if (isSmall && sizeOf<T>() > 8) { return *T; }
+    else { return T; }
+}
+Type chosen<T>() {
+    val isSmall = sizeOf<T>() < 100;
+    val T2 = if (isSmall) pairOf<T, uint8>() else pairOf<T, T>();
+    return T2;
+}
+type Chosen<T> = comptime chosen<T>();
+
+struct Counter<uint64 limit> {
+    Smallest<limit> count = 0;
+    void next(*var self) { if (self.count < limit) { self.count += 1; } }
+}
+struct Holder<T> { Chosen<T> pair; Pair<T, []T> other; }
+
+T firstOf<T : Copyable>(Holder<T> holder) { return holder.other.first; }
+
+void main() {
+    var pair = IntAndFlag { first = 3, second = true };
+    pair.first += 1;
+    console.printLine("{pair.first} {pair.second} {pair.size()} {sizeOf<IntAndFlag>()} {typeName<IntAndFlag>()}");
+    Same same = pair;
+    console.printLine("{same == pair}");
+    val made = Pair<string, float64>.make("text", 1.5);
+    console.printLine("{made.first} {made.second} {typeName<Pair<string, float64>>()}");
+    console.printLine("{typeName<Smallest<200>>()} {typeName<Smallest<60000>>()} {typeName<Smallest<70000>>()} {typeName<Smallest<1099511627776>>()}");
+    val numbers = [1, 2, 3];
+    Constant items = numbers[..];
+    var Growing list = Growing.create();
+    defer list.release();
+    list.append(items[1]);
+    console.printLine("{list.items()[0]} {typeName<Other>()} {typeName<Chosen<[200]int8>>()}");
+    var counter = Counter<2> { };
+    for (_ in 0..5) { counter.next(); }
+    console.printLine("{counter.count} {sizeOf<Counter<2>>()} {sizeOf<Counter<1000>>()}");
+    val holder = Holder<int32> { pair = Chosen<int32> { first = 1, second = 2 }, other = Pair<int32, []int32> { first = 9, second = items } };
+    console.printLine("{holder.pair.second} {firstOf(holder)}");
+}
+// prints: 4 true 5 8 pairOf<int32, bool>
+// prints: true
+// prints: text 1.5 pairOf<string, float64>
+// prints: uint8 uint16 uint32 uint64
+// prints: 2 pairOf<int32, bool> pairOf<[200]int8, [200]int8>
+// prints: 2 1 2
+// prints: 2 9

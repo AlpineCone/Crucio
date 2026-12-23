@@ -683,7 +683,7 @@ comptime for (field in typeInfo<T>().fields) {
 
 Each of the `fields` has a `name`, `typeName`, `offset` and `isPublic`. In a `comptime for`, `field.Type` is its type, and `field.pointerIn(&value)` is a pointer to that field of `value`. Each of the `variants` has a `name`, `number` and `dataCount`.
 
-A compile-time function can also build a type. Its return type is `Type`, which exists only at compile time.
+A compile-time function can also build or choose a type. Its return type is `Type`, which exists only at compile time.
 
 ```crucio
 Type pairOf<A, B>() {
@@ -692,6 +692,10 @@ Type pairOf<A, B>() {
 
 type IntAndFlag = comptime pairOf<int32, bool>();
 ```
+
+- Such a function returns the name of a type, or a struct without a name. That struct can have methods and defaults like any other, and can use the generic parameters of the function. The same arguments give the same type each time.
+- It can be called in `type Name = comptime ...;`, also with generic parameters as in `type Pair<A, B> = comptime pairOf<A, B>();`, and by other functions that return `Type`.
+- Generic code whose types depend on such a choice is checked for each set of arguments instead of once.
 
 There are no text macros.
 

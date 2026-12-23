@@ -37,6 +37,7 @@ enum class TypeKind : uint8_t {
     Interface, ///< Only behind a pointer, as the next one.
     InterfacePointer, ///< The address of a value and the methods of its type.
     Parameter, ///< Stands for any type, while generic code is checked.
+    Type,      ///< What a function that builds a type returns. Exists only while compiling.
 };
 
 /// An array whose length is a parameter of generic code has a length from here
@@ -81,6 +82,7 @@ public:
 
     const Type* error;
     const Type* voidType;
+    const Type* typeType;
     const Type* never;
     const Type* boolean;
     const Type* int32;

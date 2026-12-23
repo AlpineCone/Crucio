@@ -8,6 +8,7 @@ namespace crucio {
 TypeTable::TypeTable(uint16_t pointerBits) {
     error = builtin("<error>", {.kind = TypeKind::Error});
     voidType = builtin("void", {.kind = TypeKind::Void});
+    typeType = arena.create<Type>(Type{.kind = TypeKind::Type, .name = "Type"});
     never = builtin("never", {.kind = TypeKind::Never});
     boolean = builtin("bool", {.kind = TypeKind::Bool});
 

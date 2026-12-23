@@ -1,0 +1,35 @@
+// Functions that build types.
+Type pairOf<A, B>() { return struct { A first; B second; }; }
+type Pair = comptime pairOf<int32, bool>();
+type Number = comptime one();                        // error: this gives an int32, and not a type
+int32 one() { return 1; }
+type Endless = comptime endless();                   // error: the alias 'Endless' refers to itself
+Type endless() { return Endless; }
+type Failing = comptime failing();                   // error: this type must be a constant: division by zero
+Type failing() { val zero = 0; if (1 / zero == 0) { return int32; } return int8; }
+Type nothing() { return void; }                      // error: 'void' has no values
+type Nothing = comptime nothing();
+Type number() { return 5; }                          // error: expected a Type, found a whole number
+Type missing() { }                                   // error: must return a Type on every path
+struct Field { Type type1; }                         // error: 'Type' can only be the result
+void take(Type kind) { _ = kind; }                   // error: 'Type' can only be the result
+?Type maybe() { return null; }                       // error: 'Type' can only be the result
+!Type risky() { return int32; }                      // error: 'Type' can only be the result // error: 'int32' is a type
+struct Type { }                                      // error: 'Type' is the name of a built-in type
+Type wrong() { return struct { int32 a; int32 a; }; } // error: 'wrong' already has a field 'a'
+type Wrong = comptime wrong();
+Type broken<T>() { return struct { T value; int32 number(*self) { return self.value; } }; } // error: expected an int32, found a T
+Type holds() { return struct { resource1.File file; }; } // error: there is no module 'resource1' here
+Type recursive() { return struct { Self next; }; }   // error: 'recursive' would contain itself
+type Recursive = comptime recursive();
+
+void main() {
+    Pair pair = Pair { first = 1, second = true };
+    _ = pair.third;                                  // error: has no 'third'
+    pairOf<int32, bool>();                           // error: 'pairOf' builds a type, and a type is no value here
+    val kind = pairOf<int32, bool>();                // error: 'pairOf' builds a type
+    val function = one;
+    val builder = number;                            // error: 'number' builds a type
+    val name = struct { int32 a; };                  // error: a struct without a name can only be
+    val T = int32;                                   // error: 'int32' is a type
+}

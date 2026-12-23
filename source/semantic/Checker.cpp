@@ -161,6 +161,7 @@ private:
     std::vector<std::pair<Module*, const Block*>> blocks; ///< Those outside of functions.
     std::deque<Function> comptimeBlocks;
     size_t errorsFound = 0; ///< Even those that are not shown.
+    size_t unknownsFound = 0; ///< Expressions without a type in generic code.
     std::deque<Global> abstractGlobals; ///< With values that depend on a parameter.
     uint64_t unknownValues = 0; ///< How many value parameters have been given a number.
     std::map<std::pair<const TypeInfo*, const TypeInfo*>, MethodTable*> methodTables;
@@ -215,6 +216,8 @@ private:
         int deferLoops = -1;
         /// Locals that a pointer in an arm of a `switch` points into.
         std::vector<const Local*> locked;
+        /// Whether a type can be a value here.
+        bool buildsType = false;
     };
     Body body;
 
@@ -365,7 +368,13 @@ private:
     }
     /// Stands for code that was already reported.
     Expr* errorExpr(SourceRange range) {
-        if (!module->diagnostics.hasErrors() && !set.hasErrors()) {
+        const auto isAbstractHere = [this] {
+            return (currentType != nullptr && currentType->isAbstract) ||
+                   (currentArguments != nullptr && std::ranges::any_of(*currentArguments, isAbstractArgument));
+        };
+        if (isAbstractHere()) {
+            ++unknownsFound; // It may have a type that is not known here.
+        } else if (!module->diagnostics.hasErrors() && !set.hasErrors()) {
             // Never lets code through that the compiler did not understand.
             error(range, "this is a bug in the compiler: it cannot check this code");
         }
@@ -401,7 +410,7 @@ private:
 
     void declare(const Name& name, Symbol symbol) {
         symbol.range = rangeOf(name);
-        if (types.find(name.text) != nullptr || name.text == "Self" || name.text == "vector") {
+        if (types.find(name.text) != nullptr || name.text == "Self" || name.text == "vector" || name.text == "Type") {
             error(symbol.range, "'{}' is the name of a built-in type", name.text);
             return;
         }
@@ -484,10 +493,6 @@ private:
         case NodeKind::AliasDecl: {
             const auto& declaration = *as<AliasDecl>(item);
             checkModifiers(declaration.modifiers);
-            if (declaration.isComputed) {
-                unsupported(item, "computed aliases are");
-                break;
-            }
             if (!declaration.generics.empty()) {
                 declareTemplate(item, declaration);
                 break;
@@ -797,7 +802,7 @@ private:
         }
         const Visit visit(*this, generic.module, nullptr, &arguments);
         const auto* alias = as<AliasDecl>(generic.node);
-        return found->second = alias != nullptr ? resolveType(alias->target) : makeType(generic.node, arguments, isIdentity);
+        return found->second = alias != nullptr ? targetOf(*alias) : makeType(generic.node, arguments, isIdentity);
     }
 
     static std::string_view nameOf(const Node* node) {
@@ -1820,6 +1825,65 @@ private:
 
     static bool isOpaque(const Type* type) { return type->is(TypeKind::Struct) && type->structure->isOpaque; }
 
+    const Type* targetOf(const AliasDecl& alias) {
+        if (!alias.isComputed) {
+            return resolveType(alias.target);
+        }
+        const Body outer = enterComptime();
+        body.buildsType = true;
+        Expr* value = checkValue(alias.target, types.typeType);
+        body = outer;
+        if (value->kind == ExprKind::Error) {
+            return types.error;
+        }
+        if (!value->type->is(TypeKind::Type)) {
+            errorWithHint(rangeOf(alias.target), std::format("this gives {}, and not a type", withArticle(value->type)),
+                          "call a function that returns 'Type'");
+            return types.error;
+        }
+        value = computeConstant(value, alias.target, "this type");
+        if (value->kind == ExprKind::Type) {
+            return value->made;
+        }
+        // If it depends on what stands for the parameters, code that uses it is
+        // checked only when that is known.
+        return types.error;
+    }
+
+    Expr* typeExpr(const Type* type, SourceRange range) {
+        if (type->isError()) {
+            return errorExpr(range);
+        }
+        if (type->is(TypeKind::Void) || type->is(TypeKind::Never) || type->is(TypeKind::Interface) || isOpaque(type)) {
+            error(range, "{} has no values, so a function cannot give it as a type", quoted(type));
+            return errorExpr(range);
+        }
+        Expr* expr = make(ExprKind::Type, types.typeType, range);
+        expr->made = type;
+        return expr;
+    }
+
+    /// `struct { ... }` as a value.
+    Expr* checkStructType(const StructExpr& node) {
+        const SourceRange range = rangeOf(&node);
+        if (!body.buildsType || body.function == nullptr) {
+            errorWithHint(range, "a struct without a name can only be the result of a function that returns 'Type'",
+                          "declare it outside of the function, with a name");
+            return errorExpr(range);
+        }
+        // It can name what the function around it was made for.
+        GenericArguments arguments = body.function->arguments;
+        if (const TypeInfo* owner = typeAround(*body.function)) {
+            arguments.insert(arguments.end(), owner->arguments.begin(), owner->arguments.end());
+        }
+        auto* declaration = program.arena.create<StructDecl>();
+        declaration->firstToken = node.firstToken;
+        declaration->endToken = node.endToken;
+        declaration->name = {body.function->declaration->name.text, node.firstToken};
+        declaration->members = node.members;
+        return typeExpr(makeType(declaration, arguments, body.function->isIdentity), range);
+    }
+
     void resolveAlias(std::string_view name, Symbol& symbol) {
         if (symbol.alias == nullptr || symbol.type != nullptr) {
             return;
@@ -1831,7 +1895,7 @@ private:
         }
         symbol.isBusy = true;
         const Visit visit(*this, module, nullptr);
-        const Type* target = resolveType(symbol.alias->target);
+        const Type* target = targetOf(*symbol.alias);
         if (symbol.type == nullptr) {
             symbol.type = target;
         }
@@ -2035,6 +2099,11 @@ private:
         }
         if (name.text == "vector") {
             return resolveVector(named);
+        }
+        if (name.text == "Type") {
+            errorWithHint(rangeOf(&named), "'Type' can only be the result of a function that builds a type",
+                          "a type becomes known with 'type Name = comptime function();'");
+            return types.error;
         }
         const bool hasArguments = !named.arguments.empty();
         const auto takesNone = [&] {
@@ -2479,6 +2548,10 @@ private:
             } else {
                 function.infersErrors = true;
             }
+        } else if (const auto* named = as<NamedType>(declaration.result);
+                   named != nullptr && named->path.size() == 1 && named->path[0].text == "Type" && declaration.body != nullptr &&
+                   !function.isExtern) {
+            function.result = function.success = types.typeType;
         } else {
             function.result = function.success = resolveType(declaration.result);
         }
@@ -2690,6 +2763,7 @@ private:
         case ExprKind::Array:
             return std::ranges::all_of(expr->items, [](const Expr* item) { return item == nullptr || isConstant(item); });
         case ExprKind::Fill: return isConstant(expr->a);
+        case ExprKind::Type: return true;
         case ExprKind::Address: return isConstantPlace(expr->a);
         case ExprKind::MakeSlice: return isConstant(expr->a) && isConstant(expr->b);
         case ExprKind::Convert:
@@ -2940,13 +3014,17 @@ private:
         const Node* const outerCalled = std::exchange(calledNode, nullptr);
         ++bodyDepth;
         body.function = &function;
+        body.buildsType = function.success != nullptr && function.success->is(TypeKind::Type);
         for (Local* parameter : function.parameters) {
             if (parameter->name != "_") {
                 body.locals.push_back(parameter);
             }
         }
         const size_t errorCount = errorsFound;
+        const size_t unknownCount = unknownsFound;
         function.body = checkBlock(*function.declaration->body);
+        const bool isKnown = unknownsFound == unknownCount;
+        function.isUncertain = body.isUncertain || !isKnown;
         const SourceRange name = rangeOf(function.declaration->name);
         const Type* success = function.success;
         if (body.isReachable && !body.isUncertain && !success->isError()) {
@@ -2964,7 +3042,7 @@ private:
             }
             function.type = types.function(function.result, parameters);
         }
-        if (errorsFound == errorCount && !set.hasSyntaxErrors()) {
+        if (errorsFound == errorCount && isKnown && !set.hasSyntaxErrors()) {
             // The scopes of a capturing function are checked with those around it.
             const auto context = inlineContexts.find(&function);
             const bool isCapturing = context != inlineContexts.end() && !context->second.captures.empty();
@@ -4438,6 +4516,12 @@ private:
         while (wanted != nullptr && (wanted->is(TypeKind::Optional) || wanted->is(TypeKind::Result)) && node->kind != NodeKind::NameExpr) {
             wanted = wanted->element;
         }
+        if (body.buildsType && wanted != nullptr && wanted->is(TypeKind::Type) &&
+            (node->kind == NodeKind::NameExpr || node->kind == NodeKind::MemberExpr)) {
+            if (const Type* type = asTypeName(node)) {
+                return typeExpr(type, range);
+            }
+        }
         switch (node->kind) {
         case NodeKind::ErrorNode: return errorExpr(range);
         case NodeKind::LiteralExpr:
@@ -4445,6 +4529,7 @@ private:
                 return checkFormat(*as<LiteralExpr>(node));
             }
             return checkLiteral(*as<LiteralExpr>(node));
+        case NodeKind::StructExpr: return checkStructType(*as<StructExpr>(node));
         case NodeKind::NameExpr: return checkName(*as<NameExpr>(node));
         case NodeKind::SelfExpr:
             if (Local* self = findLocal("self")) {
@@ -5596,7 +5681,8 @@ private:
             if (Symbol* common = coreSymbol(name)) {
                 return symbolValue(*common, node.name, &node, node.arguments);
             }
-            error(range, "there is no '{}' here", name);
+            types.find(name) != nullptr ? error(range, "'{}' is a type, and a value is needed here", name)
+                                        : error(range, "there is no '{}' here", name);
             return errorExpr(range);
         }
         return symbolValue(found->second, node.name, &node, node.arguments);
@@ -5667,6 +5753,11 @@ private:
         if (!isCalled && function.isUnsafe && !body.inUnsafe) {
             errorWithHint(range, std::format("'{}' is unsafe, and its type does not show that", function.name),
                           "write 'unsafe' before it");
+        }
+        if (function.success->is(TypeKind::Type) && (!isCalled || !body.buildsType)) {
+            errorWithHint(range, std::format("'{}' builds a type, and a type is no value here", function.name),
+                          std::format("write 'type Name = comptime {}(...);' outside of all functions", function.name));
+            return errorExpr(range);
         }
         Expr* value = make(ExprKind::Function, function.type, range);
         value->function = &function;
