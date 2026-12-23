@@ -298,8 +298,8 @@ json::Value Answers::suggestions(const std::string& path, EditorPosition positio
         for (const std::string& name : place <= begin ? workspace.importableModules(path) : std::vector<std::string>()) {
             const std::string shortName = name.substr(name.rfind('.') + 1);
             if (seen.insert(shortName).second) {
-                const json::Object here = positionToJson(workspace.positionOf(file, place));
-                json::Array edits{json::Object{{"range", json::Object{{"start", json::Object(here)}, {"end", json::Object(here)}}},
+                const json::Object there = positionToJson(workspace.positionOf(file, place));
+                json::Array edits{json::Object{{"range", json::Object{{"start", json::Object(there)}, {"end", json::Object(there)}}},
                                                {"newText", textForImport(*module, name)}}};
                 items.push_back(json::Object{{"label", shortName}, {"kind", 9}, {"detail", "import " + name}, {"sortText", "8" + shortName},
                                              {"additionalTextEdits", std::move(edits)}});

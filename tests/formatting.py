@@ -185,7 +185,7 @@ def run(found, mode):
 def compute(found):
     """Writes some of the numbers while compiling."""
     lines = ["import std.textBuffers;",
-             "@stepLimit(1000000000) void check(Format written, string expected) { var buffer = ['\\0'; 1000]; "
+             "@stepLimit(1000000000) void check(Format written, string expected) { var buffer = ['\\0'; 2000]; "
              "if ((textBuffers.formatIntoBuffer(&var buffer[..], written) ?? \"?\") != expected) { val zero = 0; _ = 1 / zero; } }"]
     for name, options, numbers, texts in found:
         stored = f"uint{REALS[name][0]}" if name in REALS else name
