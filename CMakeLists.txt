@@ -66,7 +66,10 @@ if(LLVMClangStatic_FOUND)
     source/c/Calls.cpp
     source/c/ExportHeader.cpp
     source/comptime/Interpreter.cpp
+    source/driver/Analysis.cpp
     source/driver/Build.cpp
+    source/driver/Packages.cpp
+    source/driver/Project.cpp
     source/semantic/Checker.cpp
     source/semantic/Module.cpp
     source/semantic/Moves.cpp

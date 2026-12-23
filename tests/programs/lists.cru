@@ -1,0 +1,50 @@
+// Lists that are written out where a slice is wanted.
+import std.console;
+
+struct Step { string name; []int32 numbers = [7]; []Step next = []; }
+interface Shape { int32 area(*self); }
+struct Square : Shape { int32 side; int32 area(*self) { return self.side * self.side; } }
+
+[]int32 primes = [2, 3, 5];
+[]string names = ["one", "two"];
+[]Step steps = [
+    Step { name = "first", numbers = [1, 2] },
+    Step { name = "second", next = [Step { name = "inner", numbers = [] }, Step { name = "last" }] },
+];
+int32 counted = sum(primes) + sum([10, 20]);
+[]int32 computed = [sum([1, 2]), counted];
+
+int32 sum([]int32 numbers) {
+    var int32 total = 0;
+    for (number in numbers) { total += number; }
+    return total;
+}
+int32 areaOf([]*Shape shapes) {
+    var int32 total = 0;
+    for (shape in shapes) { total += shape.area(); }
+    return total;
+}
+[]int32 choose(bool isLong) { return if (isLong) [1, 2, 3] else [4]; }
+T first<T : Copyable>([]T items) { return items[0]; }
+usize countTwice<T : Copyable>(T item) { return countItems<T>([item, item]); }
+usize countItems<T>([]T items) { return items.length; }
+
+void main() {
+    console.printLine("{sum(primes)} {names[1]} {counted} {computed[0]} {computed[1]}"); // output: 10 two 40 3 40
+    console.printLine("{steps[1].next[1].numbers[0]} {steps[0].numbers.length} {steps[1].next.length}"); // output: 7 2 2
+    var x = 4;
+    console.printLine("{sum([x, x + 1, 1])} {sum([x; 3])} {sum([])} {sum([1; 5])}"); // output: 10 12 0 5
+    []int32 kept = [x, 2];
+    x = 9;
+    console.printLine("{kept[0]} {choose(true).length} {choose(false)[0]}"); // output: 4 3 4
+    val small = Square { side = 2 };
+    val large = Square { side = 3 };
+    console.printLine("{areaOf([&small, &large, &small])}"); // output: 17
+    for (i in 0..3) {
+        []int32 row = [i, i * i];
+        console.printLine("{sum(row)}"); // output: 0 2 6
+    }
+    console.printLine("""{first(["a", "b"])} {countTwice(x)} {countTwice("text")}"""); // output: a 2 2
+    ?[]int32 some = [1, 2];
+    console.printLine("{(some ?? []).length}"); // output: 2
+}

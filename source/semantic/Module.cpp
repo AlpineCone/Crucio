@@ -32,23 +32,26 @@ namespace {
 
 class Loader {
 public:
-    Loader(std::filesystem::path root, const FileReader& read, ModuleSet& set)
-        : root(std::move(root)), read(read), set(set) {}
+    Loader(const FileReader& read, ModuleSet& set) : read(read), set(set) {}
 
-    Module* load(const std::string& name, const std::string& path) {
+    Module* load(const std::string& name, const std::string& path, const Package* package) {
         std::string text;
-        return read(path, text) ? &add(name, path, std::move(text)) : nullptr;
+        return read(path, text) ? &add(name, path, std::move(text), package) : nullptr;
     }
 
-    Module& add(const std::string& name, const std::string& path, std::string text) {
+    Module& add(const std::string& name, const std::string& path, std::string text, const Package* package) {
         Module& module = set.modules.emplace_back();
         module.name = name;
+        module.package = package;
         module.file = std::make_unique<SourceFile>(path, std::move(text));
         parse(*module.file, module.diagnostics, module.tree, ParseMode::File);
         module.hasSyntaxErrors = module.diagnostics.hasErrors();
         known[name] = &module;
         return module;
     }
+
+    /// Gives a project file the types that can stand in it.
+    void loadProjects(Module& module) { module.projects = library("std.projects"); }
 
     /// Goes on until the imports of every module are loaded.
     void loadImports() {
@@ -67,7 +70,6 @@ public:
     }
 
 private:
-    std::filesystem::path root;
     const FileReader& read;
     ModuleSet& set;
     std::map<std::string, Module*> known;
@@ -102,7 +104,7 @@ private:
             if (each->name == name) {
                 std::string path = name + ".cru";
                 std::ranges::replace(path.begin(), path.end() - 4, '.', '/');
-                Module& module = add(name, path, each->text);
+                Module& module = add(name, path, each->text, nullptr);
                 module.isLibrary = true;
                 return &module;
             }
@@ -111,22 +113,34 @@ private:
     }
 
     Module* follow(Module& from, const ImportDecl& import) {
-        std::string name;
-        std::filesystem::path path = root;
-        for (const Name& part : import.path) {
-            if (!part) {
-                return nullptr; // A syntax error.
+        if (std::ranges::any_of(import.path, [](const Name& part) { return !part; })) {
+            return nullptr; // A syntax error.
+        }
+        const Package* package = from.package;
+        size_t first = 0;
+        if (package != nullptr) {
+            if (const auto used = package->dependencies.find(import.path[0].text); used != package->dependencies.end()) {
+                package = used->second;
+                first = 1;
             }
-            name += (name.empty() ? "" : ".") + std::string(part.text);
-            path /= part.text;
+        }
+        std::string name = package != nullptr ? package->name : "";
+        std::filesystem::path path = package != nullptr ? package->folder : std::filesystem::path();
+        const auto add = [&](std::string_view part) {
+            name += (name.empty() ? "" : ".") + std::string(part);
+            path /= part;
+        };
+        for (size_t i = first; i < import.path.size(); ++i) {
+            add(import.path[i].text);
+        }
+        if (first == import.path.size()) {
+            add(package->mainModule);
         }
         const auto& tokens = from.tree.source.tokens;
         const SourceRange range{tokens[import.path.front().token].range.begin,
                                 tokens[import.path.back().token].range.end};
-        if (const auto found = known.find(name); found != known.end()) {
-            return found->second;
-        }
         if (import.path[0].text == "std") {
+            name = name.substr(package == nullptr || package->name.empty() ? 0 : package->name.size() + 1);
             if (Module* const found = library(name)) {
                 return found;
             }
@@ -137,8 +151,11 @@ private:
             from.diagnostics.error(range, std::format("the standard library has no '{}'", name), "it has " + all);
             return nullptr;
         }
+        if (const auto found = known.find(name); found != known.end()) {
+            return found->second;
+        }
         path += ".cru";
-        Module* module = load(name, path.generic_string());
+        Module* module = load(name, path.generic_string(), package);
         if (module == nullptr) {
             from.diagnostics.error(range, std::format("there is no module '{}'", name),
                                    std::format("it would be the file '{}'", path.generic_string()));
@@ -149,11 +166,27 @@ private:
 
 } // namespace
 
-bool loadModules(const std::string& path, const FileReader& read, ModuleSet& set) {
+bool loadModules(const std::string& path, const FileReader& read, ModuleSet& set, const Package* package) {
     const std::filesystem::path file(path);
-    Loader loader(file.parent_path(), read, set);
-    if (loader.load(file.stem().string(), path) == nullptr) {
+    if (package == nullptr) {
+        package = &set.own;
+        set.own.folder = file.parent_path();
+    }
+    std::string name;
+    std::filesystem::path inside = file.lexically_relative(package->folder);
+    if (inside.empty() || *inside.begin() == "..") {
+        inside = file.filename();
+    }
+    for (const std::filesystem::path& part : inside.replace_extension()) {
+        name += (name.empty() ? "" : ".") + part.string();
+    }
+    Loader loader(read, set);
+    Module* const main = loader.load(name, path, package);
+    if (main == nullptr) {
         return false;
+    }
+    if (file.filename() == "project.cru") {
+        loader.loadProjects(*main);
     }
     loader.loadImports();
     return true;

@@ -1,0 +1,65 @@
+/// What can stand in `project.cru`. That file knows these names without an import.
+
+/// What a build produces.
+pub enum OutputKind
+{
+    Executable,
+    StaticLibrary,
+    SharedLibrary,
+    Object,
+}
+
+/// A program or library that a project builds.
+pub struct Output
+{
+    /// The name of the file, without what each system adds to it.
+    pub string name;
+    pub OutputKind kind = .Executable;
+    /// The file that the program starts with. Without it, that is `main.cru` for
+    /// a program and a file with the name of the output for everything else.
+    pub string source = "";
+    /// C and C++ files, object files and libraries that only this output needs.
+    pub []string files = [];
+    /// Names of libraries of the system that only this output needs, such as `m`.
+    pub []string libraries = [];
+    /// Where everything goes in memory. Only for programs that need it.
+    pub string linkerScript = "";
+}
+
+/// Another package that a project uses. Its modules are imported with this
+/// name in front: `import json.parser;`.
+pub struct Dependency
+{
+    pub string name;
+    /// The address of a Git repository.
+    pub string git = "";
+    /// The tag of the version in that repository, with or without a `v` in front.
+    pub string version = "";
+    /// A folder on this computer, instead of a repository.
+    pub string path = "";
+}
+
+/// The file `project.cru` has one value of this type, called `project`. All
+/// paths start at the folder of that file.
+pub struct Project
+{
+    pub string name;
+    pub string version = "0.1.0";
+    /// Where the Crucio files are.
+    pub string sourceFolder = "source";
+    /// Without any, the project builds one program that has its name.
+    pub []Output outputs = [];
+    pub []Dependency dependencies = [];
+    /// The systems to build for, such as `aarch64-linux`. Without any, that is
+    /// the one that the compiler runs on.
+    pub []string targets = [];
+    /// C and C++ files, object files and libraries that belong to the Crucio
+    /// code. Projects that use this one get them as well.
+    pub []string files = [];
+    /// Names of libraries of the system, for this project and those that use it.
+    pub []string libraries = [];
+    /// Folders with C headers.
+    pub []string includeFolders = [];
+    /// Macros for C, such as `"NDEBUG"` or `"LIMIT=8"`.
+    pub []string definitions = [];
+}

@@ -1,13 +1,11 @@
 #include "driver/Build.h"
 
-#include "backend/CodeGenerator.h"
 #include "backend/Linker.h"
-#include "c/Compile.h"
 #include "c/ExportHeader.h"
+#include "driver/Analysis.h"
 #include "driver/Files.h"
-#include "semantic/Checker.h"
+#include "driver/Project.h"
 
-#include <llvm/ADT/StringSwitch.h>
 #include <llvm/ADT/ScopeExit.h>
 #include <llvm/Support/FileSystem.h>
 #include <llvm/Support/Path.h>
@@ -18,63 +16,38 @@
 #include <algorithm>
 #include <iostream>
 #include <optional>
+#include <set>
 
 namespace crucio {
 
 namespace {
-
-struct Options {
-    std::string source;
-    std::vector<std::string> cSources;
-    std::vector<std::string> objects; ///< Object files and libraries that exist already.
-    std::string output;
-    std::string header; ///< Where the C header of a library goes. Empty for next to it.
-    std::string sysroot;
-    std::string linkerScript;
-    std::string runner; ///< Runs a program for another system.
-    std::vector<std::string> libraries;
-    std::vector<std::string> includePaths;
-    std::vector<std::string> defines;
-    std::vector<std::string> programArguments;
-    TargetOptions target;
-    bool writesLlvm = false; ///< Instead of code for the machine.
-
-    bool makesLibrary() const {
-        return !writesLlvm && (target.kind == OutputKind::StaticLibrary || target.kind == OutputKind::SharedLibrary);
-    }
-};
-
-bool fail(const std::string& message) {
-    std::cerr << "crucio: " << message << (message.ends_with('\n') ? "" : "\n");
-    return false;
-}
-
-std::string tripleOf(const Options& options) {
-    return options.target.triple.empty() ? llvm::sys::getDefaultTargetTriple()
-                                         : llvm::Triple::normalize(options.target.triple);
-}
-
-/// Fills in the parts of a target that `aarch64-linux` and similar leave out.
-std::string fullTriple(const std::string& name) {
-    const auto [architecture, system] = llvm::StringRef(name).split('-');
-    const std::string rest = llvm::StringSwitch<std::string>(system)
-                                 .Case("linux", "-unknown-linux-gnu")
-                                 .Case("macos", "-apple-macosx12.0")
-                                 .Case("windows", "-pc-windows-msvc")
-                                 .Case("none", "-unknown-none-elf")
-                                 .Default("");
-    return rest.empty() ? name : architecture.str() + rest;
-}
 
 /// Whether the name of a file has one of these endings.
 bool isOneOf(const std::string& path, std::initializer_list<llvm::StringRef> endings) {
     return std::ranges::contains(endings, llvm::sys::path::extension(path));
 }
 
+/// Reads the arguments of a command. Without a Crucio file, they are for a
+/// project. `runs` tells that what follows the file is for the program.
 bool parseOptions(const std::vector<std::string>& arguments, bool runs, Options& options) {
     for (size_t i = 0; i < arguments.size(); ++i) {
         const std::string& argument = arguments[i];
+        const auto rest = [&](size_t first) {
+            return std::vector<std::string>(arguments.begin() + static_cast<ptrdiff_t>(first), arguments.end());
+        };
+        if (argument == "--" && runs) {
+            options.programArguments = rest(i + 1);
+            break;
+        }
         if (!argument.starts_with("-") || argument == "-") {
+            if (options.source.empty() && !argument.ends_with(".cru") && !isCSource(argument) && !argument.contains('.')) {
+                if (runs) {
+                    options.programArguments = rest(i);
+                    break;
+                }
+                options.outputNames.push_back(argument);
+                continue;
+            }
             if (isCSource(argument)) {
                 options.cSources.push_back(argument);
                 continue;
@@ -86,9 +59,8 @@ bool parseOptions(const std::vector<std::string>& arguments, bool runs, Options&
             if (options.source.empty()) {
                 options.source = argument;
                 if (runs) {
-                    options.programArguments.assign(arguments.begin() + static_cast<ptrdiff_t>(i) + 1,
-                                                    arguments.end());
-                    return true;
+                    options.programArguments = rest(i + 1);
+                    break;
                 }
                 continue;
             }
@@ -100,6 +72,7 @@ bool parseOptions(const std::vector<std::string>& arguments, bool runs, Options&
         }
         if (argument == "--emit-llvm" && !runs) {
             options.writesLlvm = true;
+            options.hasFileOptions = true;
             continue;
         }
         if (argument.starts_with("-l") && argument.size() > 2) {
@@ -114,7 +87,8 @@ bool parseOptions(const std::vector<std::string>& arguments, bool runs, Options&
         const size_t equals = argument.find('=');
         const std::string name = argument.substr(0, equals);
         const bool isKnown = name == "-o" || name == "--mode" || name == "--kind" || name == "--target" ||
-                             name == "--sysroot" || name == "--header" || name == "--linker-script" || name == "--runner";
+                             name == "--sysroot" || name == "--header" || name == "--linker-script" || name == "--runner" ||
+                             name == "--project";
         if (!isKnown || (!runs && name == "--runner") || (runs && (name == "-o" || name == "--kind" || name == "--header"))) {
             return fail("unknown option '" + argument + "'");
         }
@@ -122,12 +96,16 @@ bool parseOptions(const std::vector<std::string>& arguments, bool runs, Options&
             return fail("'" + name + "' needs a value");
         }
         const std::string value = equals != std::string::npos ? argument.substr(equals + 1) : arguments[++i];
+        options.hasFileOptions |= name == "-o" || name == "--header" || name == "--kind" || name == "--linker-script";
         if (name == "-o") {
             options.output = value;
+        } else if (name == "--project") {
+            options.projectFolder = value;
         } else if (name == "--header") {
             options.header = value;
         } else if (name == "--target") {
             options.target.triple = fullTriple(value);
+            options.targetName = value;
         } else if (name == "--sysroot") {
             options.sysroot = value;
         } else if (name == "--linker-script") {
@@ -155,7 +133,13 @@ bool parseOptions(const std::vector<std::string>& arguments, bool runs, Options&
         }
     }
     if (options.source.empty()) {
-        return fail("no Crucio file given");
+        if (options.hasFileOptions || !options.cSources.empty() || !options.objects.empty()) {
+            return fail("no Crucio file given; for a project, all of this belongs in 'project.cru'");
+        }
+        return true;
+    }
+    if (!options.outputNames.empty() || !options.projectFolder.empty()) {
+        return fail("give either a Crucio file or names from a project");
     }
     if (const llvm::Triple triple(tripleOf(options)); !options.linkerScript.empty() && !triple.isOSBinFormatELF()) {
         return fail("linker scripts are only for Linux and for programs without an operating system");
@@ -176,41 +160,6 @@ bool parseOptions(const std::vector<std::string>& arguments, bool runs, Options&
     return true;
 }
 
-COptions cOptions(const Options& options) {
-    return {tripleOf(options), options.sysroot, options.includePaths, options.defines};
-}
-
-/// Everything that is known about a program before code is made for it.
-struct Analysis {
-    ModuleSet set;
-    Program program{64};
-    std::unique_ptr<Headers> headers;
-};
-
-/// Reads and checks a program, and prints its errors.
-bool analyze(const Options& options, Analysis& analysis) {
-    if (!loadModules(options.source, readSource, analysis.set)) {
-        return fail("cannot read '" + options.source + "'");
-    }
-    const llvm::Triple triple(tripleOf(options));
-    analysis.program.hasFloat128 = triple.isOSLinux();
-    analysis.program.target = {.operatingSystem = triple.isOSDarwin() ? "MacOs" : triple.isOSWindows() ? "Windows"
-                                                  : hasNoSystem(triple)  ? "None"
-                                                                         : "Linux",
-                               .architecture = triple.isAArch64() ? "Arm64" : "X64",
-                               .buildMode = options.target.mode == BuildMode::Debug         ? "Debug"
-                                       : options.target.mode == BuildMode::ReleaseSafe ? "ReleaseSafe"
-                                                                                       : "ReleaseFast"};
-    analysis.headers = std::make_unique<Headers>(cOptions(options), analysis.program);
-    // Broken syntax would only lead to more errors about the same places.
-    if (!analysis.set.hasSyntaxErrors()) {
-        analysis.headers->read(analysis.set);
-        check(analysis.set, *analysis.headers, analysis.program);
-    }
-    std::cerr << analysis.set.render();
-    return !analysis.set.hasErrors();
-}
-
 /// Writes the C header of a library.
 bool writeHeader(const Options& options, const Program& program) {
     const std::string text = makeExportHeader(program, options.header);
@@ -226,12 +175,8 @@ bool writeHeader(const Options& options, const Program& program) {
     return true;
 }
 
-/// The name of the output if the command does not give one.
-std::string defaultOutput(const Options& options, const llvm::Triple& triple) {
-    const std::string name = llvm::sys::path::stem(options.source).str();
-    if (options.writesLlvm) {
-        return name + ".ll";
-    }
+/// The name of a file with what each system adds to it.
+std::string fileName(const std::string& name, const Options& options, const llvm::Triple& triple) {
     const bool isWindows = triple.isOSWindows();
     switch (options.target.kind) {
     case OutputKind::Executable: break;
@@ -240,6 +185,12 @@ std::string defaultOutput(const Options& options, const llvm::Triple& triple) {
     case OutputKind::SharedLibrary: return isWindows ? name + ".dll" : "lib" + name + (triple.isOSDarwin() ? ".dylib" : ".so");
     }
     return name + (isWindows ? ".exe" : "");
+}
+
+/// The name of the output if the command does not give one.
+std::string defaultOutput(const Options& options, const llvm::Triple& triple) {
+    const std::string name = llvm::sys::path::stem(options.source).str();
+    return options.writesLlvm ? name + ".ll" : fileName(name, options, triple);
 }
 
 /// Where the C header goes: `libshapes.so` gets `shapes.h` next to it.
@@ -254,15 +205,23 @@ std::string defaultHeader(const std::string& output, const llvm::Triple& triple)
 }
 
 /// Builds one program. `options.output` must be set.
-bool compile(const Options& options) {
+bool compile(Options& options) {
     Analysis analysis;
     if (!analyze(options, analysis)) {
         return false;
     }
-    const Program& program = analysis.program;
-    if (options.target.runsTests && program.tests.empty()) {
-        return fail("'" + options.source + "' and what it imports have no tests");
+    if (options.target.runsTests) {
+        std::vector<Function*>& tests = analysis.program.tests;
+        std::erase_if(tests, [&](const Function* one) { return options.testedFiles.contains(one->file->path()); });
+        for (const Function* one : tests) {
+            options.testedFiles.insert(one->file->path());
+        }
+        options.hasTests = !tests.empty();
+        if (!options.hasTests) {
+            return false;
+        }
     }
+    const Program& program = analysis.program;
     if (options.target.kind == OutputKind::Executable && !options.writesLlvm && !options.target.runsTests && program.main == nullptr &&
         program.target.hasSystem()) {
         return fail("'" + options.source + "' has no function 'main'");
@@ -372,7 +331,127 @@ bool compile(const Options& options) {
     return link(linking, target->getTargetTriple(), problem) || fail("linking failed\n" + problem);
 }
 
+/// Prints how to get a project if there is none.
+bool openProject(const Options& options, const TargetOptions& target, ProjectGraph& graph) {
+    const std::filesystem::path start = options.projectFolder.empty() ? "." : options.projectFolder;
+    const std::optional<std::filesystem::path> folder = findProject(start);
+    if (!folder) {
+        return fail("give a Crucio file, or go to a folder with a 'project.cru'; 'crucio create <name>' makes one");
+    }
+    return loadProject(*folder, target, graph);
+}
+
+/// The options for one output of a project.
+Options optionsFor(const Options& options, const ProjectGraph& graph, const ProjectOutput& output) {
+    Options made = options;
+    made.source = output.source;
+    made.package = &graph.packages[0];
+    made.target.kind = output.kind;
+    made.linkerScript = output.linkerScript;
+    const auto append = [](std::vector<std::string>& all, const std::vector<std::string>& more) { all.insert(all.end(), more.begin(), more.end()); };
+    append(made.includePaths, graph.includeFolders);
+    append(made.defines, graph.definitions);
+    if (output.kind == OutputKind::Object && !options.target.runsTests) {
+        return made; // It has only the Crucio code.
+    }
+    const bool canLink = output.kind != OutputKind::StaticLibrary || options.target.runsTests;
+    for (const std::vector<std::string>* files : {&output.files, &graph.files}) {
+        for (const std::string& file : *files) {
+            if (isCSource(file)) {
+                made.cSources.push_back(file);
+            } else if (canLink || isOneOf(file, {".o", ".obj"})) {
+                made.objects.push_back(file);
+            }
+        }
+    }
+    if (canLink) {
+        append(made.libraries, output.libraries);
+        append(made.libraries, graph.libraries);
+    } else {
+        made.libraries.clear();
+    }
+    return made;
+}
+
+/// Builds one output, below the folder `build` of the project.
+bool buildOutput(Options& made, const ProjectGraph& graph, const ProjectOutput& output) {
+    const llvm::Triple triple(tripleOf(made));
+    std::filesystem::path folder = graph.project.folder / "build";
+    if (!made.targetName.empty()) {
+        folder /= made.targetName;
+    }
+    folder /= made.target.mode == BuildMode::Debug ? "debug" : made.target.mode == BuildMode::ReleaseSafe ? "release-safe" : "release-fast";
+    std::error_code failure;
+    std::filesystem::create_directories(folder, failure);
+    if (failure) {
+        return fail("cannot make the folder '" + folder.string() + "': " + failure.message());
+    }
+    made.output = (folder / fileName(output.name, made, triple)).generic_string();
+    if (made.makesLibrary()) {
+        made.header = defaultHeader(made.output, triple);
+    }
+    return compile(made);
+}
+
+int buildProject(const Options& options) {
+    std::vector<std::string> targets = {options.targetName};
+    if (options.targetName.empty()) {
+        ProjectGraph graph;
+        if (!openProject(options, options.target, graph)) {
+            return 1;
+        }
+        if (!graph.project.targets.empty()) {
+            targets = graph.project.targets;
+        }
+    }
+    bool isGood = true;
+    std::set<std::string> found;
+    for (const std::string& target : targets) {
+        Options aimed = options;
+        aimed.targetName = target;
+        aimed.target.triple = fullTriple(target);
+        ProjectGraph graph;
+        if (!openProject(options, aimed.target, graph)) {
+            return 1;
+        }
+        for (const ProjectOutput& output : graph.project.outputs) {
+            if (!options.outputNames.empty() && !std::ranges::contains(options.outputNames, output.name)) {
+                continue;
+            }
+            found.insert(output.name);
+            Options made = optionsFor(aimed, graph, output);
+            if (!buildOutput(made, graph, output)) {
+                isGood = false;
+                continue;
+            }
+            std::error_code failure;
+            const std::filesystem::path shown = std::filesystem::proximate(made.output, failure);
+            std::cout << "built " << (failure ? made.output : shown.generic_string()) << "\n";
+        }
+    }
+    for (const std::string& name : options.outputNames) {
+        if (!found.contains(name)) {
+            isGood = fail("the project has no output '" + name + "'");
+        }
+    }
+    return isGood ? 0 : 1;
+}
+
 } // namespace
+
+bool checkProject() {
+    const Options options;
+    ProjectGraph graph;
+    if (!openProject(options, options.target, graph)) {
+        return false;
+    }
+    bool isGood = true;
+    for (const ProjectOutput& output : graph.project.outputs) {
+        Analysis analysis;
+        isGood &= analyze(optionsFor(options, graph, output), analysis);
+    }
+    return isGood;
+}
 
 bool checkProgram(const std::string& path) {
     Options options;
@@ -403,22 +482,20 @@ Running findRunner(const Options& options, std::string& program, std::vector<llv
     return Running::Possible;
 }
 
-int test(const std::vector<std::string>& arguments) {
-    Options options;
-    if (!parseOptions(arguments, true, options)) {
-        return 2;
-    }
-    if (options.programArguments.size() > 1) {
-        fail("after the file there can be a part of the names of the tests to run");
-        return 2;
-    }
-    options.target.runsTests = true;
+/// How many tests were good and bad. Nothing if they could not be run.
+struct TestCount {
+    size_t good = 0;
+    size_t bad = 0;
+};
+
+std::optional<TestCount> runTests(Options& options) {
+    options.target.kind = OutputKind::Executable;
     llvm::SmallString<128> path;
     llvm::SmallString<128> progress;
     if (llvm::sys::fs::createTemporaryFile("crucio-test", llvm::Triple(tripleOf(options)).isOSWindows() ? "exe" : "", path) ||
         llvm::sys::fs::createTemporaryFile("crucio-test", "txt", progress)) {
         fail("cannot make a temporary file");
-        return 1;
+        return std::nullopt;
     }
     const llvm::scope_exit cleanup([&] {
         llvm::sys::fs::remove(path);
@@ -426,7 +503,7 @@ int test(const std::vector<std::string>& arguments) {
     });
     options.output = std::string(path);
     if (!compile(options)) {
-        return 1;
+        return options.hasTests ? std::nullopt : std::optional(TestCount());
     }
     std::string program;
     std::vector<llvm::StringRef> before;
@@ -434,13 +511,12 @@ int test(const std::vector<std::string>& arguments) {
         if (running == Running::OtherSystem) {
             fail("the tests are for another system, so name an emulator with '--runner'");
         }
-        return 1;
+        return std::nullopt;
     }
 
     // A test that stops the program is known from the file with the progress.
     // The program is started again then for the tests behind that one.
-    size_t good = 0;
-    size_t bad = 0;
+    TestCount count;
     size_t first = 0;
     while (true) {
         std::string problem;
@@ -452,42 +528,130 @@ int test(const std::vector<std::string>& arguments) {
         std::string lines;
         if (!readSource(std::string(progress), lines)) {
             fail("the tests could not be run" + (problem.empty() ? "" : ": " + problem));
-            return 1;
+            return std::nullopt;
         }
         // "3" is a test that was started, and "3 1" one that ended well.
-        good = 0;
-        bad = 0;
+        count = {};
         std::optional<size_t> running;
         for (size_t at = 0; at < lines.size();) {
             const size_t end = std::min(lines.find('\n', at), lines.size());
             const llvm::StringRef line = llvm::StringRef(lines).slice(at, end);
             const auto [number, state] = line.split(' ');
             if (state.empty()) {
-                bad += running.has_value() ? 1 : 0;
+                count.bad += running.has_value() ? 1 : 0;
                 size_t value = 0;
                 running = number.getAsInteger(10, value) ? 0 : value;
             } else {
                 running.reset();
-                (state == "1" ? good : bad) += 1;
+                (state == "1" ? count.good : count.bad) += 1;
             }
             at = end + 1;
         }
         if (!running.has_value()) {
             if (result != 0) {
                 fail("the program with the tests stopped" + (problem.empty() ? "" : ": " + problem));
-                return 1;
+                return std::nullopt;
             }
             break;
         }
         std::cerr << "the test stopped the program\n\n";
         first = *running + 1;
     }
-    std::cout << good + bad << (good + bad == 1 ? " test, " : " tests, ") << bad << " failed\n";
-    if (good + bad == 0) {
+    return count;
+}
+
+int test(const std::vector<std::string>& arguments) {
+    Options options;
+    if (!parseOptions(arguments, true, options)) {
+        return 2;
+    }
+    if (options.programArguments.size() > 1) {
+        fail("there can be only one part of the names of the tests to run");
+        return 2;
+    }
+    options.target.runsTests = true;
+    std::vector<Options> programs = {options};
+    ProjectGraph graph;
+    if (options.source.empty()) {
+        if (!openProject(options, options.target, graph)) {
+            return 1;
+        }
+        programs.clear();
+        for (const ProjectOutput& output : graph.project.outputs) {
+            programs.push_back(optionsFor(options, graph, output));
+        }
+    }
+    TestCount all;
+    std::set<std::string> done;
+    for (Options& program : programs) {
+        program.testedFiles = std::move(done);
+        const std::optional<TestCount> count = runTests(program);
+        if (!count) {
+            return 1;
+        }
+        done = std::move(program.testedFiles);
+        all.good += count->good;
+        all.bad += count->bad;
+    }
+    const size_t sum = all.good + all.bad;
+    if (done.empty()) {
+        fail((options.source.empty() ? "the project" : "'" + options.source + "' with what it imports") + " has no tests");
+        return 1;
+    }
+    std::cout << sum << (sum == 1 ? " test, " : " tests, ") << all.bad << " failed\n";
+    if (sum == 0) {
         fail("no test has '" + options.programArguments[0] + "' in its name");
         return 1;
     }
-    return bad == 0 ? 0 : 1;
+    return all.bad == 0 ? 0 : 1;
+}
+
+/// Starts the program that was built, and gives its exit code.
+int runProgram(const Options& options) {
+    std::string program;
+    std::vector<llvm::StringRef> command;
+    switch (findRunner(options, program, command)) {
+    case Running::Possible: break;
+    case Running::NoRunner: return 1;
+    case Running::OtherSystem:
+        std::cerr << "crucio: the program was built and not run, because it is for another system; '--runner' can name an emulator\n";
+        return 0;
+    }
+    command.push_back(options.runner.empty() ? options.source : options.output);
+    command.insert(command.end(), options.programArguments.begin(), options.programArguments.end());
+    std::string problem;
+    const int result = llvm::sys::ExecuteAndWait(program, command, std::nullopt, {}, 0, 0, &problem);
+    if (result < 0) {
+        // The shell reports a program that was stopped by a signal in this way.
+        fail(problem.empty() ? "the program could not be run" : "the program stopped: " + problem);
+        return 134;
+    }
+    return result;
+}
+
+int runProject(Options& options) {
+    ProjectGraph graph;
+    if (!openProject(options, options.target, graph)) {
+        return 1;
+    }
+    std::vector<const ProjectOutput*> programs;
+    for (const ProjectOutput& output : graph.project.outputs) {
+        if (output.kind == OutputKind::Executable) {
+            programs.push_back(&output);
+        }
+    }
+    std::vector<std::string>& arguments = options.programArguments;
+    const auto named = arguments.empty() ? programs.end() : std::ranges::find(programs, arguments[0], &ProjectOutput::name);
+    if (named != programs.end()) {
+        programs = {*named};
+        arguments.erase(arguments.begin());
+    }
+    if (programs.size() != 1) {
+        fail(programs.empty() ? "the project builds no program" : "the project builds several programs, so give the name of one");
+        return 1;
+    }
+    Options made = optionsFor(options, graph, *programs[0]);
+    return buildOutput(made, graph, *programs[0]) ? runProgram(made) : 1;
 }
 
 int build(const std::vector<std::string>& arguments, bool runs) {
@@ -496,6 +660,9 @@ int build(const std::vector<std::string>& arguments, bool runs) {
         return 2;
     }
     const llvm::Triple triple(tripleOf(options));
+    if (options.source.empty()) {
+        return runs ? runProject(options) : buildProject(options);
+    }
     if (!runs) {
         if (options.output.empty()) {
             options.output = defaultOutput(options, triple);
@@ -517,28 +684,7 @@ int build(const std::vector<std::string>& arguments, bool runs) {
     }
     const llvm::scope_exit cleanup([&] { llvm::sys::fs::remove(path); });
     options.output = std::string(path);
-    if (!compile(options)) {
-        return 1;
-    }
-    std::string program;
-    std::vector<llvm::StringRef> command;
-    switch (findRunner(options, program, command)) {
-    case Running::Possible: break;
-    case Running::NoRunner: return 1;
-    case Running::OtherSystem:
-        std::cerr << "crucio: the program was built and not run, because it is for another system; '--runner' can name an emulator\n";
-        return 0;
-    }
-    command.push_back(options.runner.empty() ? options.source : options.output);
-    command.insert(command.end(), options.programArguments.begin(), options.programArguments.end());
-    std::string problem;
-    const int result = llvm::sys::ExecuteAndWait(program, command, std::nullopt, {}, 0, 0, &problem);
-    if (result < 0) {
-        // The shell reports a program that was stopped by a signal in this way.
-        fail(problem.empty() ? "the program could not be run" : "the program stopped: " + problem);
-        return 134;
-    }
-    return result;
+    return compile(options) ? runProgram(options) : 1;
 }
 
 } // namespace crucio

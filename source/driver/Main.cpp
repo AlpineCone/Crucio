@@ -19,6 +19,14 @@ constexpr std::string_view usage =
     "usage: crucio <command> [options] <files>\n"
     "\n"
 #ifdef CRUCIO_HAS_BACKEND
+    "in a folder with a project.cru:\n"
+    "  build [names]    build the project, or only the outputs with these names\n"
+    "  run [name] ...   build a program of the project and run it with the arguments\n"
+    "  test [x]         run the tests of the project, or only those with x in their name\n"
+    "  check            report errors without building\n"
+    "  create <folder>  make a new project\n"
+    "\n"
+    "with files:\n"
     "  build <files>    build a program from one Crucio file, C and C++ files and libraries\n"
     "  run <files> ...  build a program and run it with the arguments after the Crucio file\n"
     "  test <file> [x]  run the tests in a program, or only those with x in their name\n"
@@ -38,6 +46,7 @@ constexpr std::string_view usage =
     "  -D<name>=<value> define a macro for C\n"
     "  --target <name>  system to build for: x86_64 or aarch64, and linux, macos,\n"
     "                   windows or none, as in aarch64-linux\n"
+    "  --project <dir>  use the project in this folder\n"
     "  --sysroot <dir>  where the C library of that system is\n"
     "  --linker-script <path>  says where everything goes in memory\n"
     "\n"
@@ -61,6 +70,12 @@ int run(const std::vector<std::string>& arguments) {
         return 0;
     }
 #ifdef CRUCIO_HAS_BACKEND
+    if (command == "create") {
+        return createProject({arguments.begin() + 1, arguments.end()});
+    }
+    if (command == "check" && arguments.size() == 1) {
+        return checkProject() ? 0 : 1;
+    }
     if (command == "test") {
         return test({arguments.begin() + 1, arguments.end()});
     }

@@ -1,0 +1,244 @@
+#!/usr/bin/env python3
+"""Tests projects and packages: builds them in new folders with real Git
+repositories next to them.
+
+usage: projects.py <crucio>
+"""
+
+import os
+import pathlib
+import shutil
+import stat
+import subprocess
+import sys
+import tempfile
+
+compiler = str(pathlib.Path(sys.argv[1]).resolve())
+EXE = ".exe" if os.name == "nt" else ""
+problems = []
+checks = 0
+
+
+def crucio(folder, *arguments):
+    result = subprocess.run([compiler, *arguments], cwd=folder, capture_output=True, text=True, timeout=100)
+    return result.returncode, result.stdout + result.stderr
+
+
+def expect(name, result, code, *texts):
+    global checks
+    checks += 1
+    if result[0] != code or not all(text in result[1] for text in texts):
+        problems.append(f"{name}: exit code {result[0]} instead of {code}, wanted {texts}\n{result[1]}")
+
+
+def write(folder, files):
+    for name, text in files.items():
+        path = folder / name
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(text, newline="\n")
+
+
+def git(folder, *arguments):
+    subprocess.run(["git", "-c", "user.name=test", "-c", "user.email=test@localhost", "-c", "core.autocrlf=false", *arguments],
+                   cwd=folder, check=True, capture_output=True)
+
+
+def package(root, name, tag, files):
+    """Puts a version of a package into its repository."""
+    folder = root / name
+    if not folder.exists():
+        folder.mkdir()
+        git(folder, "init", "-q")
+    write(folder, files)
+    git(folder, "add", "-A")
+    git(folder, "commit", "-q", "-m", tag)
+    git(folder, "tag", tag)
+    return folder.as_posix()
+
+
+def new_project(root):
+    expect("create", crucio(root, "create", "hello"), 0, "made 'hello'")
+    expect("create twice", crucio(root, "create", "hello"), 1, "exists already")
+    expect("a bad name", crucio(root, "create", "hel lo"), 2, "letters")
+    hello = root / "hello"
+    expect("run", crucio(hello, "run"), 0, "Hello, world")
+    expect("run below", crucio(hello / "source", "run"), 0, "Hello, world")
+    expect("run from outside", crucio(root, "run", "--project", "hello"), 0, "Hello, world")
+    expect("build", crucio(hello, "build", "--mode", "release-safe"), 0, "built build/release-safe/hello" + EXE)
+    expect("no project", crucio(root, "build"), 1, "project.cru")
+    expect("check", crucio(hello, "check"), 0)
+
+
+def outputs(root):
+    folder = root / "outputs"
+    write(folder, {
+        "project.cru": """string shared = "common.c";
+Project project = Project {
+    name = "several",
+    outputs = [
+        Output { name = "first", source = "source/first.cru", files = ["c/only.c"] },
+        Output { name = "second" },
+        Output { name = "shapes", kind = .StaticLibrary },
+        Output { name = "loaded", kind = .SharedLibrary, source = "source/shapes.cru" },
+        Output { name = "single", kind = .Object, source = "source/shapes.cru" },
+    ],
+    files = if (target.operatingSystem == .Windows) ["c/common.c"] else ["c/common.c"],
+    includeFolders = ["c/include"],
+    definitions = ["LIMIT=8"],
+};
+""",
+        "source/first.cru": """import std.console;
+import parts.helper;
+extern "C" int32 only();
+void main() { console.printLine("first {helper.twice(4)} {unsafe only()}"); }
+test "in first" { expect(helper.twice(1) == 2); }
+""",
+        "source/main.cru": """import std.console;
+import std.processes;
+import parts.helper;
+void main() {
+    console.printLine("second {helper.fromHeader()}");
+    val arguments = processes.programArguments();
+    defer arguments.release();
+    for (argument in arguments.items()) { console.printLine("<{argument}>"); }
+}
+""",
+        "source/parts/helper.cru": """import c "common.h" as common;
+pub int32 twice(int32 value) { return value * 2; }
+pub int32 fromHeader() { return common.commonNumber(); }
+test "helper works" { expect(twice(2) == 4); }
+""",
+        "source/shapes.cru": 'pub extern "C" int32 area(int32 side) { return side * side; }\n',
+        "c/only.c": "int only(void) { return 3; }\n",
+        "c/common.c": '#include "common.h"\nint commonNumber(void) { return LIMIT; }\n',
+        "c/include/common.h": "int commonNumber(void);\n",
+    })
+    expect("all outputs", crucio(folder, "build"), 0, "debug/first", "debug/second", "shapes", "loaded", "single")
+    built = {path.name for path in (folder / "build" / "debug").iterdir()}
+    for name in ("first" + EXE, "second" + EXE, "shapes.h", "loaded.h"):
+        if name not in built:
+            problems.append(f"{name} was not built: {built}")
+    expect("one output", crucio(folder, "build", "first"), 0, "built build/debug/first")
+    expect("no such output", crucio(folder, "build", "third"), 1, "no output 'third'")
+    expect("which program", crucio(folder, "run"), 1, "several programs")
+    expect("run first", crucio(folder, "run", "first"), 0, "first 8 3")
+    expect("run second", crucio(folder, "run", "second", "a", "-b"), 0, "second 8", "<a>", "<-b>")
+    expect("tests", crucio(folder, "test"), 0, "2 tests, 0 failed")
+    expect("some tests", crucio(folder, "test", "in first"), 0, "1 test, 0 failed")
+    expect("options for files", crucio(folder, "build", "-o", "x"), 2, "project.cru")
+    expect("another target", crucio(folder, "build", "single", "--target", "aarch64-linux"), 0, "build/aarch64-linux/debug/single.o")
+
+
+def mistakes(root):
+    cases = {
+        "no value": ("int32 a = 3;", "a value with the name 'project'"),
+        "wrong type": ("int32 project = 3;", "is no 'Project'"),
+        "calls": ('string f() { return "a"; } Project project = Project { name = f() };', "has only values"),
+        "a call": ('Project project = Project { name = embed("x") };', "cannot call functions"),
+        "imports": ('import std.console; Project project = Project { name = "a" };', "has only values"),
+        "a bad name": ('Project project = Project { name = "a/b" };', "the name of a project"),
+        "outputs": ('Project project = Project { name = "a", outputs = [Output { name = "b" }, Output { name = "b" }] };', "two outputs"),
+        "both": ('Project project = Project { name = "a", dependencies = [Dependency { name = "b" }] };', "either 'git' or 'path'"),
+        "version": ('Project project = Project { name = "a", dependencies = [Dependency { name = "b", git = "x" }] };', "needs a 'version'"),
+        "import name": ('Project project = Project { name = "a", dependencies = [Dependency { name = "b-c", path = "x" }] };', "cannot be imported"),
+        "missing": ('Project project = Project { name = "a", dependencies = [Dependency { name = "b", path = "x" }] };', "has no file"),
+        "unknown field": ('Project project = Project { name = "a", color = "red" };', "color"),
+    }
+    folder = root / "mistakes"
+    for name, (text, message) in cases.items():
+        write(folder, {"project.cru": text, "source/main.cru": "void main() {}"})
+        expect(name, crucio(folder, "build"), 1, message)
+
+
+def packages(root):
+    repositories = root / "repositories"
+    repositories.mkdir()
+    manifest = 'Project project = Project {{ name = "{}", version = "{}", {} }};\n'
+    base = lambda version, number: {
+        "project.cru": manifest.format("base", version, 'files = ["part.c"]'),
+        "source/base.cru": f"extern \"C\" int32 partOfBase();\npub int32 number() {{ return {number} + unsafe partOfBase(); }}\n"
+                           "test \"not ours\" { expect(false); }\n",
+        "part.c": "int partOfBase(void) { return 1000; }\n",
+    }
+    address = package(repositories, "base", "1.0.0", base("1.0.0", 100))
+    package(repositories, "base", "v1.2.0", base("1.2.0", 120))
+    package(repositories, "base", "1.3.0", base("1.3.0", 130))
+    package(repositories, "base", "2.0.0", base("2.0.0", 200))
+    use = lambda name, version: f'Dependency {{ name = "{name}", git = "{address}", version = "{version}" }}'
+    middle = package(repositories, "middle", "0.1.0", {
+        "project.cru": manifest.format("middle", "0.1.0", f'dependencies = [{use("ground", "1.2.0")}]'),
+        "source/tools/first.cru": "import ground;\nimport helper;\npub int32 value() { return ground.number() + helper.one(); }\n",
+        "source/helper.cru": "pub int32 one() { return 1; }\n",
+    })
+    app = root / "app"
+    local = 'Dependency { name = "near", path = "../near" }'
+    remote = f'Dependency {{ name = "middle", git = "{middle}", version = "0.1.0" }}'
+    write(root / "near", {
+        "project.cru": 'Project project = Project { name = "base", sourceFolder = "code/" };\n',
+        "code/base.cru": "import helper;\npub int32 number() { return helper.two(); }\n",
+        "code/helper.cru": "pub int32 two() { return 2; }\n",
+    })
+    project = lambda *all: {"project.cru": manifest.format("app", "1.0.0", f'dependencies = [{", ".join(all)}]')}
+    write(app, {
+        **project(use("base", "1.0.0"), local, remote),
+        "source/main.cru": """import std.console;
+import base;
+import near.base as near;
+import middle.tools.first;
+import helper;
+void main() { console.printLine("{base.number()} {near.number()} {first.value()} {helper.name()}"); }
+test "ours" { expect(base.number() == 1120); }
+""",
+        "source/helper.cru": 'pub string name() { return "own"; }\n',
+    })
+    # Both use 1.2.0, the lowest version that is new enough for both.
+    expect("packages", crucio(app, "run"), 0, "1120 2 1121 own", "getting version 1.2.0")
+    lock = (app / "project.lock").read_text()
+    lines = [line.split() for line in lock.splitlines() if not line.startswith("#")]
+    if [line[:2] for line in lines] != sorted([[address, "1.0.0"], [address, "1.2.0"], [middle, "0.1.0"]]):
+        problems.append(f"project.lock is wrong:\n{lock}")
+    result = crucio(app, "run")
+    expect("again", result, 0, "1120 2 1121 own")
+    if "getting" in result[1]:
+        problems.append("packages are fetched again")
+    expect("tests of packages do not run", crucio(app, "test"), 0, "1 test, 0 failed")
+
+    fetched = next((app / "build" / "packages").glob("base-1.2.0-*"))
+    write(fetched, {"source/base.cru": "pub int32 number() { return 0; }\n"})
+    expect("changed files", crucio(app, "build"), 1, "were changed")
+    shutil.rmtree(fetched)
+    expect("fetched again", crucio(app, "run"), 0, "1120 2 1121 own")
+
+    # The tag moves to other code.
+    shutil.rmtree(app / "build")
+    write(repositories / "base", base("1.2.0", 666))
+    git(repositories / "base", "commit", "-q", "-a", "-m", "changed")
+    git(repositories / "base", "tag", "-f", "v1.2.0")
+    expect("a tag that moved", crucio(app, "run"), 1, "is not what 'project.lock' says")
+
+    write(app, project(use("base", "1.3.0"), local, remote))
+    expect("a newer version", crucio(app, "run"), 0, "1130 2 1131 own")
+    if "1.0.0" in (app / "project.lock").read_text():
+        problems.append("project.lock keeps versions that are not used")
+    write(app, project(use("base", "2.0.0"), local, remote))
+    expect("different first numbers", crucio(app, "run"), 1, "do not mix")
+    write(app, project(use("base", "9.0.0"), local))
+    expect("no such version", crucio(app, "run"), 1, "cannot get version 9.0.0")
+    write(app, project(use("base", "main"), local))
+    expect("no version", crucio(app, "run"), 1, "has to look like")
+
+
+def remove(function, path, _):
+    os.chmod(path, stat.S_IWRITE)
+    function(path)
+
+
+root = pathlib.Path(tempfile.mkdtemp(prefix="crucio-projects-")).resolve()
+try:
+    for part in (new_project, outputs, mistakes, packages):
+        part(root)
+finally:
+    shutil.rmtree(root, onerror=remove)
+print("\n".join(problems))
+print(f"{checks} checks, {len(problems)} problems")
+sys.exit(1 if problems else 0)

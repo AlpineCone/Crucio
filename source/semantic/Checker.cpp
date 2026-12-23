@@ -8,6 +8,7 @@
 #include "semantic/NameStyle.h"
 #include "semantic/Registers.h"
 #include "semantic/Scopes.h"
+#include "syntax/Walk.h"
 
 #include <llvm/ADT/SmallString.h>
 #include <llvm/ADT/StringExtras.h>
@@ -61,6 +62,9 @@ public:
             for (const Node* node : item.tree.items) {
                 declareItem(node, false);
             }
+        }
+        if (module = &set.modules[0]; module->projects != nullptr) {
+            checkProjectFile();
         }
         // Generic code is checked once for all arguments, before it is used.
         for (size_t i = 0; i < templates.size(); ++i) {
@@ -581,7 +585,10 @@ private:
         declaration->body = test.body;
         Function* function = declareFunction(*declaration, nullptr, false);
         function->isTest = true;
-        program.tests.push_back(function);
+        // Those of other packages are the matter of their authors.
+        if (module->package == nullptr || module->package->name.empty()) {
+            program.tests.push_back(function);
+        }
     }
 
     /// `expect(a == b)` tells the library what both sides are, if that is false.
@@ -1136,7 +1143,10 @@ private:
                         return nullptr;
                     }
                     if (!ready[i]->isUntyped && ready[i]->kind != ExprKind::Null && patternOf(i) != nullptr) {
-                        learn(patternOf(i), ready[i]->type);
+                        const bool isList = ready[i]->kind == ExprKind::Array || ready[i]->kind == ExprKind::Fill;
+                        const auto* slice = as<SliceType>(patternOf(i));
+                        isList && slice != nullptr ? learn(slice->element, ready[i]->type->element)
+                                                   : learn(patternOf(i), ready[i]->type);
                     }
                 }
             }
@@ -2793,6 +2803,35 @@ private:
         global.state = State::Done;
     }
 
+    /// Opening a project must not run code, so its file has only values.
+    void checkProjectFile() {
+        bool hasProject = false;
+        const std::function<void(const Node*)> visit = [&](const Node* node) {
+            const auto* unary = as<UnaryExpr>(node);
+            if (as<CallExpr>(node) != nullptr || as<InlineFunction>(node) != nullptr ||
+                (unary != nullptr && unary->op == UnaryOperator::Comptime)) {
+                error(rangeOf(node), "a project file cannot call functions, so that opening a project never runs its code");
+                return;
+            }
+            forEachChild(node, visit);
+        };
+        for (const Node* item : module->tree.items) {
+            const auto* global = as<GlobalDecl>(item);
+            if (global == nullptr) {
+                if (as<ErrorNode>(item) == nullptr) {
+                    error(rangeOf(item), "a project file has only values");
+                }
+                continue;
+            }
+            hasProject |= global->name.text == "project";
+            visit(item);
+        }
+        if (!hasProject) {
+            errorWithHint({0, 0}, "a project file needs a value with the name 'project'",
+                          "write 'Project project = Project { name = \"example\" };'");
+        }
+    }
+
     void reportUnusedImports() {
         for (Module& item : set.modules) {
             // With an error somewhere, the use may just not have been reached.
@@ -3399,7 +3438,15 @@ private:
     Symbol* coreSymbol(std::string_view name) {
         Symbols& core = symbolsOf[&set.core];
         const auto found = core.find(name);
-        return found != core.end() && found->second.isPublic ? &found->second : nullptr;
+        if (found != core.end() && found->second.isPublic) {
+            return &found->second;
+        }
+        if (module->projects == nullptr) {
+            return nullptr;
+        }
+        Symbols& projects = symbolsOf[module->projects];
+        const auto known = projects.find(name);
+        return known != projects.end() && known->second.isPublic ? &known->second : nullptr;
     }
 
     const Type* coreType(std::string_view name) { return symbolsOf[&set.core].at(name).type; }
@@ -4416,6 +4463,13 @@ private:
         if (from->is(TypeKind::Function) && type->is(TypeKind::Capturing) && from->element == type->element &&
             std::ranges::equal(from->parameters, type->parameters)) {
             return convert(value, Conversion::Capture, type);
+        }
+        // The elements of a list that is written out need a place of their own.
+        if ((value->kind == ExprKind::Array || value->kind == ExprKind::Fill) && type->is(TypeKind::Slice) && !type->isMutable &&
+            from->is(TypeKind::Array) && from->element == type->element && isCopyable(from->element)) {
+            const bool isFixed = isConstant(value) && !hasUnknown(value);
+            return make(ExprKind::ArraySlice, type, value->range,
+                        isFixed ? globalValue(*makeGlobal("list", value), value->range) : temporary(value, "a list that is written here"));
         }
         // A string literal ends with a zero byte, so C can read it.
         if (value->kind == ExprKind::String && type->is(TypeKind::Pointer) && !type->isMutable &&
@@ -5643,9 +5697,9 @@ private:
     }
 
     /// Keeps a value in memory while the statement around it runs.
-    Expr* temporary(Expr* value) {
+    Expr* temporary(Expr* value, std::string_view name = "a value of this text") {
         Local* local = program.arena.create<Local>();
-        local->name = "a value of this text";
+        local->name = name;
         local->type = value->type;
         local->range = value->range;
         Expr* expr = make(ExprKind::Temporary, value->type, value->range, value);
@@ -7427,7 +7481,7 @@ private:
 
     Expr* checkFill(const ArrayFill& node, const Type* wanted) {
         const SourceRange range = rangeOf(&node);
-        const Type* element = wanted != nullptr && wanted->isRow() ? wanted->element : nullptr;
+        const Type* element = wanted != nullptr && (wanted->isRow() || wanted->is(TypeKind::Slice)) ? wanted->element : nullptr;
         Expr* value = checkValue(node.value, element);
         value = element != nullptr ? coerce(value, element) : settle(value);
         const std::optional<uint64_t> length = arrayLength(node.count);

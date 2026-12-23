@@ -15,4 +15,10 @@ int test(const std::vector<std::string>& arguments);
 /// `crucio check` for one program. Returns whether it has no errors.
 bool checkProgram(const std::string& path);
 
+/// The same for all outputs of the project around the current folder.
+bool checkProject();
+
+/// `crucio create`: a new folder with a project. Returns the exit code.
+int createProject(const std::vector<std::string>& arguments);
+
 } // namespace crucio

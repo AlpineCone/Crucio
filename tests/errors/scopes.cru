@@ -133,3 +133,7 @@ struct Bad : Keeper {
 }
 @escapes struct Nothing { int32 x; }                           // error: '@escapes' has no meaning here
 int32 main() { return 0; }
+
+[]int32 listOf(int32 x) { return [x, 1]; }           // error: the result may point to 'a list that is written here'
+[]var int32 changeable() { return [1, 2]; }          // error: expected a []var int32
+void keepList(*var []int32 place, int32 x) { *place = [x]; } // error: 'a list that is written here'

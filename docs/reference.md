@@ -1,6 +1,6 @@
 # Crucio language reference
 
-The compiler does everything in this document except for what is about tools, which comes next: project files, packages, `crucio format`, `crucio doc`, thread sanitizer builds, and linking for other systems without their libraries. The [README](../README.md) lists smaller gaps.
+The compiler does everything in this document except for what is about tools, which comes next: `crucio format`, `crucio doc`, thread sanitizer builds, and linking for other systems without their libraries. The [README](../README.md) lists smaller gaps.
 
 [grammar.lark](grammar.lark) is the formal grammar. It decides what parses, and this document decides what a program that parses means. `tools/check_grammar.py` checks that every sample here parses in exactly one way.
 
@@ -202,7 +202,7 @@ writable[0] = 1;
 ```
 
 - `a[i..j]` includes `i` and excludes `j`. Either end may be left out.
-- `[]` where a slice is wanted is an empty slice.
+- A list such as `[1, 2, 3]` can stand where a read-only slice is wanted. If its values are known at compile time it is a part of the program, and otherwise it lives until the end of the block around the statement. `[]` is an empty slice.
 - An index may be any integer type. A negative one counts as outside the array.
 - An index or range outside the array traps, or is an error when the compiler can see it.
 - `a[i..j]` is read-only. `&var a[i..j]` is writable and needs a mutable `a`.
@@ -965,7 +965,7 @@ import app.model.user;
 pub import app.shared.colors;
 ```
 
-- `import app.model.user;` loads `app/model/user.cru` and makes `user` available. `as` changes the name. The path starts at the source folder of the project, or at the folder of the file that is built when there is no project.
+- `import app.model.user;` loads `app/model/user.cru` and makes `user` available. `as` changes the name. The path starts at the source folder of the project, or at the folder of the file that is built when there is no project. If the first name is that of a [package](#173-packages), the rest is a path in the package.
 - Everything is private to its module unless marked `pub`. This includes fields and methods.
 - `pub import` also passes the module on to importers.
 - Modules may import each other. Unused imports are a warning.
@@ -1067,7 +1067,37 @@ void main() {
 }
 ```
 
-`crucio build` reads `project.cru`, which holds one `Project` value. Conditions on `target` are allowed. Loops, calls and file access are not, so opening a project never runs its code.
+Larger programs are projects. `crucio create game` makes one:
+
+| File | |
+| --- | --- |
+| `project.cru` | What the project is called, what it builds and what it needs |
+| `source/main.cru` | The program |
+| `build` | Everything that is made, such as `build/debug/game` |
+| `project.lock` | The exact versions of its packages, if it has any |
+
+Below that folder, `crucio build`, `crucio run`, `crucio test` and `crucio check` need no files. `crucio build first second` builds only these outputs, and `crucio run first` starts that program.
+
+```crucio
+Project project = Project {
+    name = "game",
+    version = "1.2.0",
+    outputs = [
+        Output { name = "game", libraries = ["SDL3"] },
+        Output { name = "server", source = "source/server.cru" },
+        Output { name = "engine", kind = .StaticLibrary },
+    ],
+    files = if (target.operatingSystem == .Windows) ["c/windows.c"] else ["c/unix.c"],
+    includeFolders = ["c/include"],
+    targets = ["x86_64-linux", "x86_64-windows"],
+};
+```
+
+- The file has only values, one of which is called `project`. `Project`, `Output`, `OutputKind` and `Dependency` are known there without an import, and `library/std/projects.cru` describes all their fields.
+- Conditions on `target` are allowed. Calls and imports are not, so opening a project never runs its code.
+- Paths start at the folder of the project. A project without `outputs` builds one program that has its name. A program starts with `source/main.cru`, and everything else with a file that has the name of the output, unless `source` says otherwise.
+- With `targets`, one command builds the outputs for all of them. They go to `build/x86_64-linux/debug` and similar then.
+- `files` can be C and C++ files, object files and libraries.
 
 ### 17.1 What a build produces
 
@@ -1082,8 +1112,6 @@ void main() {
 crucio build --kind static-library app.cru
 crucio build --kind shared-library --mode release-fast -o build/libapp.so app.cru table.c
 ```
-
-One project can list several outputs, such as a library and a program that uses it. Object output can also be one file per module.
 
 - A library exports only what is marked `pub extern "C"`. Everything else in it is hidden, so two libraries can use the same names inside.
 - Building a library also writes a C header for those functions, such as `app.h` next to `libapp.a`, or where `--header` says. It works in C and in C++, and keeps comments that start with `///`.
@@ -1111,18 +1139,23 @@ The first targets are `x86_64` and `aarch64`, each for `linux`, `macos` and `win
 
 ### 17.3 Packages
 
-```crucio-statements
-val dependencies = [
-    Dependency { name = "json", git = "https://example.com/json", version = "1.2.0" },
-    Dependency { name = "shared", path = "../shared" },
-];
+```crucio
+Project project = Project {
+    name = "game",
+    dependencies = [
+        Dependency { name = "json", git = "https://example.com/json", version = "1.2.0" },
+        Dependency { name = "shared", path = "../shared" },
+    ],
+};
 ```
 
-- A dependency is a local folder or a Git repository. There is no central registry. The list above is a field of `Project`.
-- `version` names a Git tag. When two packages need the same dependency, the build uses the lowest version that is new enough for both. Versions with different first numbers do not mix, and needing both is an error.
+- A dependency is a local folder or a Git repository. There is no central registry. Both are projects of their own, with a `project.cru`.
+- `version` names a Git tag, such as `1.2.0` or `v1.2.0`. When two packages need the same dependency, the build uses the lowest version that is new enough for both. Versions with different first numbers do not mix, and needing both is an error.
 - `project.lock` records the exact commit and a hash of the contents. A build with changed contents stops.
 - Building a package never runs its code outside the compile-time interpreter, which cannot reach files or the network.
-- `import json.parser;` imports a module from the package `json`.
+- `import json.parser;` imports a module from the package `json`, and `import json;` the one that has the name of the package. Inside of it, imports start at its own source folder.
+- The `files`, `libraries`, `includeFolders` and `definitions` of a package go into every program that uses it.
+- `crucio test` does not run the tests of packages.
 
 ### 17.4 Debug information
 

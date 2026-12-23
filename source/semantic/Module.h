@@ -3,6 +3,7 @@
 #include "syntax/Parser.h"
 
 #include <deque>
+#include <filesystem>
 #include <functional>
 #include <map>
 #include <memory>
@@ -10,6 +11,14 @@
 #include <vector>
 
 namespace crucio {
+
+/// Where the modules of a project or of something it uses are.
+struct Package {
+    std::string name;             ///< Different for each. Empty for the project that is built.
+    std::string mainModule{};     ///< What an import of the whole package means.
+    std::filesystem::path folder; ///< Of its Crucio files.
+    std::map<std::string, const Package*, std::less<>> dependencies{};
+};
 
 /// One parsed file of a program.
 struct Module {
@@ -24,6 +33,8 @@ struct Module {
     /// The modules it imports. Null after an import that failed.
     std::map<const Node*, Module*> imports;
     Module* testing = nullptr; ///< `std.testing` if it has tests.
+    const Package* package = nullptr;
+    Module* projects = nullptr; ///< `std.projects` if this is a project file.
 };
 
 /// Reads a file. Returns false if that is not possible.
@@ -33,6 +44,7 @@ using FileReader = std::function<bool(const std::string& path, std::string& text
 struct ModuleSet {
     std::deque<Module> modules; ///< The first one is where the program starts.
     std::deque<Module> headers;
+    Package own; ///< Where the imports lead when there is no project.
     Module core; ///< What every module can use without an import.
 
     bool hasErrors() const;
@@ -42,8 +54,8 @@ struct ModuleSet {
 };
 
 /// Parses a file and everything it imports. The names in an import are folders
-/// and a file below the folder of the first file. Returns false if the first
+/// and a file below the folder of the first file, or of its package. Returns false if the first
 /// file cannot be read. Errors in the files are in their diagnostics.
-bool loadModules(const std::string& path, const FileReader& read, ModuleSet& set);
+bool loadModules(const std::string& path, const FileReader& read, ModuleSet& set, const Package* package = nullptr);
 
 } // namespace crucio

@@ -17,6 +17,7 @@ The compiler builds and runs programs. What works so far:
 - Inline functions, which can use the variables around them without allocating
 - Text with values, such as `"{name} is {age}"`, written exactly and without allocating, and the first modules of the standard library: `std.console`, `std.textBuffers` and `std.operatingSystem`
 - `test` blocks and `crucio test`
+- Projects with several outputs and targets, and packages from folders and Git repositories. `crucio create hello` makes a project
 - Threads, locks and atomics in `std.threads` and `std.atomics`
 - `std.files`, `std.time` and `std.processes` on Linux, macOS and Windows
 - `std.mathematics` and `std.texts`, loops over iterators, and generic code for numbers
@@ -35,7 +36,7 @@ The compiler builds and runs programs. What works so far:
 - Programs without an operating system, with `--linker-script`
 - Debug information with types and variables, for GDB, LLDB and Visual Studio
 
-These parts of the reference are still missing: project files and packages, `crucio format` and `crucio doc`, thread sanitizer builds, and linking for another system without its libraries.
+These parts of the reference are still missing: `crucio format` and `crucio doc`, thread sanitizer builds, and linking for another system without its libraries.
 
 From C headers, `long double` on x86-64, atomic types and function pointers with `...` cannot be used yet.
 
@@ -58,6 +59,7 @@ On Windows, give the first command the folder with forward slashes, build with `
 ```
 ctest --test-dir build                       # the parser
 python tests/run.py build/crucio             # programs, traps and error messages
+python tests/projects.py build/crucio        # projects and packages from Git
 python tests/arithmetic.py build/crucio      # integer arithmetic against exact results
 python tests/formatting.py build/crucio      # numbers as text against exact results
 python tests/containers.py build/crucio     # lists, maps and sets against those of Python

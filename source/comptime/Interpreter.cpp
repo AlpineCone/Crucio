@@ -81,6 +81,7 @@ struct Object {
     Value value;
     bool isAlive = true;
     bool isAllocated = false; ///< Whether it is on the heap.
+    bool isLasting = false; ///< Whether it belongs to a value that the program keeps.
     const Global* global = nullptr;
     /// Parts that were replaced as a whole. Pointers may still lead there.
     std::vector<Value::Parts> retired;
@@ -308,6 +309,7 @@ private:
             }
             declare(expr->local, std::move(value));
             frame->temporaries.push_back(expr->local);
+            frame->locals[expr->local]->isLasting = frame->function == nullptr;
             return pointerTo(frame->locals[expr->local]);
         }
         case ExprKind::Global: {
@@ -1597,7 +1599,7 @@ private:
             expr->text = program.texts.emplace_back(std::move(text));
             return expr;
         }
-        if (slice.length == 0 || (slice.first.object->isAllocated && !type->isMutable)) {
+        if (slice.length == 0 || ((slice.first.object->isAllocated || slice.first.object->isLasting) && !type->isMutable)) {
             // Memory from the heap stays in the program as a constant.
             std::vector<Expr*> items;
             for (uint64_t i = 0; i < slice.length; ++i) {
