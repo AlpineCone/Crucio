@@ -63,6 +63,28 @@ jobs:
         run: which gdb || (sudo apt-get update && sudo apt-get install -y gdb)
       - name: Programs, traps and errors
         run: $PYTHON tests/run.py $CRUCIO
+      - name: SDL for the IDE
+        if: matrix.name != 'Linux with sanitizers' && !cancelled() && steps.build.outcome == 'success'
+        id: sdl
+        run: |
+          if [ "$RUNNER_OS" = Linux ]; then
+            sudo apt-get update
+            sudo apt-get install -y libx11-dev libxext-dev libxrandr-dev libxcursor-dev libxi-dev libxfixes-dev libxss-dev \
+              libxtst-dev libxkbcommon-dev libwayland-dev wayland-protocols libegl-dev libgl-dev libdbus-1-dev libibus-1.0-dev
+          fi
+          $PYTHON ide/get_sdl.py
+      - name: IDE
+        if: "!cancelled() && steps.sdl.outcome == 'success'"
+        id: ide
+        run: |
+          $PYTHON tests/ide.py $CRUCIO package/window.bmp
+          $PYTHON ide/pack.py $CRUCIO package/crucio-${{ matrix.package }}
+      - uses: actions/upload-artifact@v7
+        if: "!cancelled() && steps.ide.outcome == 'success'"
+        with:
+          name: crucio-${{ matrix.package }}
+          path: package
+          retention-days: 14
       - name: Projects and packages
         if: "!cancelled() && steps.build.outcome == 'success'"
         run: $PYTHON tests/projects.py $CRUCIO
@@ -105,28 +127,6 @@ jobs:
       - name: Damaged programs
         if: "!cancelled() && steps.build.outcome == 'success'"
         run: $PYTHON tests/fuzz.py $CRUCIO 60
-      - name: SDL for the IDE
-        if: matrix.name != 'Linux with sanitizers' && !cancelled() && steps.build.outcome == 'success'
-        id: sdl
-        run: |
-          if [ "$RUNNER_OS" = Linux ]; then
-            sudo apt-get update
-            sudo apt-get install -y libx11-dev libxext-dev libxrandr-dev libxcursor-dev libxi-dev libxfixes-dev libxss-dev \
-              libxtst-dev libxkbcommon-dev libwayland-dev wayland-protocols libegl-dev libgl-dev libdbus-1-dev libibus-1.0-dev
-          fi
-          $PYTHON ide/get_sdl.py
-      - name: IDE
-        if: "!cancelled() && steps.sdl.outcome == 'success'"
-        id: ide
-        run: |
-          $PYTHON tests/ide.py $CRUCIO package/window.bmp
-          $PYTHON ide/pack.py $CRUCIO package/crucio-${{ matrix.package }}
-      - uses: actions/upload-artifact@v7
-        if: "!cancelled() && steps.ide.outcome == 'success'"
-        with:
-          name: crucio-${{ matrix.package }}
-          path: package
-          retention-days: 14
 
   grammar:
     name: Parser against the formal grammar

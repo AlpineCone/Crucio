@@ -58,6 +58,8 @@ void wakeUp()
 
 void main()
 {
+    // Closing the window asks about changes first, so that is not the end yet.
+    _ = unsafe sdl.SDL_SetHint(sdl.SDL_HINT_QUIT_ON_LAST_WINDOW_CLOSE.pointer, "0".pointer);
     if (!sdl.SDL_Init(sdl.SDL_INIT_VIDEO))
     {
         console.printErrorLine("There is no screen to draw on.");
@@ -259,6 +261,20 @@ var [32]?*var sdl.SDL_Cursor cursors = [null; 32];
     return cursors[kind];
 }
 
+/// On macOS, Cmd and an arrow go to the end of the line or of the file.
+widgets.Key keyOf(uint32 code, bool control, bool alt, bool shift)
+{
+    val isJump = target.operatingSystem == .MacOs && control;
+    return switch (code)
+    {
+        sdl.SDLK_LEFT => widgets.Key { code = if (isJump) sdl.SDLK_HOME else code, control = control && !isJump, shift = shift, alt = alt },
+        sdl.SDLK_RIGHT => widgets.Key { code = if (isJump) sdl.SDLK_END else code, control = control && !isJump, shift = shift, alt = alt },
+        sdl.SDLK_UP => widgets.Key { code = if (isJump) sdl.SDLK_HOME else code, control = control, shift = shift, alt = alt },
+        sdl.SDLK_DOWN => widgets.Key { code = if (isJump) sdl.SDLK_END else code, control = control, shift = shift, alt = alt },
+        else => widgets.Key { code = code, control = control, shift = shift, alt = alt },
+    };
+}
+
 /// Notes what happened. Returns true if it has to be drawn before anything else.
 bool handleEvent(*var widgets.Interface ui, *var workbench.Workbench bench, *sdl.SDL_Event event, *var sdl.SDL_Window handle)
 {
@@ -267,6 +283,12 @@ bool handleEvent(*var widgets.Interface ui, *var workbench.Workbench bench, *sdl
     switch (unsafe event.type)
     {
         sdl.SDL_EVENT_QUIT => bench.execute(.Quit),
+        sdl.SDL_EVENT_WINDOW_CLOSE_REQUESTED =>
+        {
+            // The menu that macOS puts at the top of the screen takes Cmd+W for itself.
+            val isKey = target.operatingSystem == .MacOs && sdl.SDL_GetModState() & sdl.SDL_KMOD_GUI != 0;
+            bench.execute(if (isKey && bench.canDo(.CloseFile)) .CloseFile else .Quit);
+        }
         sdl.SDL_EVENT_MOUSE_MOTION =>
         {
             ui.mouseX = unsafe event.motion.x * density;
@@ -312,7 +334,7 @@ bool handleEvent(*var widgets.Interface ui, *var workbench.Workbench bench, *sdl
             ui.isControlDown = control;
             if (key.down)
             {
-                ui.keys.append(widgets.Key { code = key.key, control = control, shift = ui.isShiftDown, alt = key.mod & sdl.SDL_KMOD_ALT != 0 });
+                ui.keys.append(keyOf(key.key, control, key.mod & sdl.SDL_KMOD_ALT != 0, ui.isShiftDown));
                 return true;
             }
         }

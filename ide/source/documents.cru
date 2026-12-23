@@ -440,6 +440,14 @@ pub resource struct Document
             indentation.writeText(if (letter == ' ') " " else "\t");
         }
         val outer = indentation.length();
+        // What gets a block of several lines has its opening brace on a line of its own.
+        val isPair = before.length > 0 && before[before.length - 1] == '{' && range.isEmpty() && range.end < self.letters.count() && self.text()[range.end] == '}';
+        val owner = if (isPair) texts.trimSpacesAtEnd(before[..before.length - 1]) else "";
+        if (texts.trimSpacesAtStart(owner).length > 0)
+        {
+            self.openBlock(range.start - before.length + owner.length, indentation.text());
+            return;
+        }
         val isOpen = texts.endsWith(texts.trimSpacesAtEnd(before), "{");
         if (isOpen)
         {
@@ -455,6 +463,23 @@ pub resource struct Document
             indentation.writeText(copy.text());
         }
         self.replace(range, indentation.text(), false);
+        self.moveTo(cursor, false);
+    }
+
+    /// Puts the braces that follow a position on lines of their own, with the cursor
+    /// on an empty line between them.
+    void openBlock(*var self, usize position, string lineStart)
+    {
+        var lines = texts.TextBuilder.create();
+        defer lines.release();
+        lines.writeText(lineStart);
+        lines.writeText("{");
+        lines.writeText(lineStart);
+        lines.writeText("    ");
+        val cursor = position + lines.length();
+        lines.writeText(lineStart);
+        lines.writeText("}");
+        self.replace(Range { start = position, end = self.cursor + 1 }, lines.text(), false);
         self.moveTo(cursor, false);
     }
 
@@ -741,7 +766,7 @@ test "typing, undoing and lines"
     expect(document.lineText(0) == "one(a) {}");
     document.insertLine();
     document.typeText("x");
-    expect(document.text() == "one(a) {\n    x\n}\ntwo\nthree");
+    expect(document.text() == "one(a)\n{\n    x\n}\ntwo\nthree");
     requireSameLines(&document);
     while (document.canUndo())
     {
@@ -753,7 +778,7 @@ test "typing, undoing and lines"
     {
         document.redo();
     }
-    expect(document.text() == "one(a) {\n    x\n}\ntwo\nthree" && document.isChanged());
+    expect(document.text() == "one(a)\n{\n    x\n}\ntwo\nthree" && document.isChanged());
 }
 
 test "comments and indentation"
@@ -822,4 +847,22 @@ test "a file that can only be read"
     document.toggleComments();
     expect(document.text() == "one {\n");
     expect(document.cursor == 5 && !document.canUndo() && !document.isChanged());
+}
+
+test "a block that opens"
+{
+    var document = Document.create("", "    if (true) ");
+    defer document.release();
+    document.moveTo(14, false);
+    document.typeText("{");
+    document.insertLine();
+    expect(document.text() == "    if (true)\n    {\n        \n    }");
+    expect(document.cursor == 28);
+    document.undo();
+    expect(document.text() == "    if (true) {}");
+    document.moveTo(document.text().length, false);
+    document.insertLine();
+    document.typeText("{");
+    document.insertLine();
+    expect(document.text() == "    if (true) {}\n    {\n        \n    }");
 }

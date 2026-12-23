@@ -1,5 +1,6 @@
 // 'python get_sdl.py' puts SDL into the folder 'external'.
-Project project = Project {
+Project project = Project
+{
     name = "crucio-ide",
     outputs = [Output { name = "crucio-ide", hasConsole = false }],
     includeFolders = ["external/include"],

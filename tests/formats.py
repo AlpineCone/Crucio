@@ -19,7 +19,7 @@ compiler = str(pathlib.Path(sys.argv[1]).resolve())
 rounds = int(sys.argv[2]) if len(sys.argv) > 2 else 5
 seed = int(sys.argv[3]) if len(sys.argv) > 3 else random.randrange(1 << 32)
 
-STYLED = """import std.console;
+SAME_LINE = """import std.console;
 
 struct Point { int32 x = 1; int32 y; }
 
@@ -59,6 +59,63 @@ int32 main() {
         console.printLine("{text} {point.x}");
     } else {}
     unsafe {
+        asm("nop") { in("reg") sum, clobber("memory") };
+    }
+    return 0;
+}
+"""
+# The same with every opening brace on a line of its own, which is the usual style.
+STYLED = """import std.console;
+
+struct Point { int32 x = 1; int32 y; }
+
+@align(16) uint8 last(@escapes (*uint8) p) { return *p; }
+
+enum Color
+{
+    Red,
+    Green,
+}
+
+// Two loops.
+int32 main()
+{
+    val list = [1, 2, 3]; // first
+    var sum = -list[0] + (2 - 1) * 3; // second
+    outer: while (true)
+    {
+        for (i, *item in &list)
+        {
+            if (*item == 2 && i >> 1 != 7) { continue; }
+            sum += *item;
+        }
+        break outer;
+    }
+
+    val text = switch (sum)
+    {
+        0 => "none",
+        1..=5 => "few",
+        else => if (sum > 100) "many"
+            else "some",
+    };
+    val point = Point
+    {
+        x = 3,
+        y = int32(?*[]var uint8 bytes) { return 5; },
+    };
+    if (sum == 3)
+    {
+        console.printLine("three");
+    }
+    else if (sum == 4 ||
+        sum == 5)
+    {
+        console.printLine("{text} {point.x}");
+    }
+    else {}
+    unsafe
+    {
         asm("nop") { in("reg") sum, clobber("memory") };
     }
     return 0;
@@ -105,15 +162,14 @@ int32 main ( )
   else if(sum==4||
 sum==5){
       console.printLine("{text} {point.x}");
-  } else { 
-  }
+  } else { }
   unsafe{asm ("nop"){in ("reg")sum,clobber("memory")};
   }
   return 0 ; }"""
 
 
-def format(text):
-    return subprocess.run([compiler, "format", "-"], input=text, capture_output=True, text=True, encoding="utf-8", timeout=60)
+def format(text, *options):
+    return subprocess.run([compiler, "format", *options, "-"], input=text, capture_output=True, text=True, encoding="utf-8", timeout=60)
 
 
 def shaken(text, source):
@@ -146,11 +202,12 @@ def check(path, number):
 
 def main():
     problems = []
-    for name, text in (("styled", STYLED), ("messy", MESSY)):
-        result = format(text)
-        if result.stdout != STYLED:
-            different = difflib.unified_diff(STYLED.splitlines(), result.stdout.splitlines(), "wanted", "made", lineterm="")
-            problems.append(f"the {name} example is wrong: {result.stderr}" + "\n".join(different))
+    for name, text in (("styled", STYLED), ("messy", MESSY), ("same line", SAME_LINE)):
+        for wanted, *options in ((STYLED,), (SAME_LINE, "--same-line-braces")):
+            result = format(text, *options)
+            if result.stdout != wanted:
+                different = difflib.unified_diff(wanted.splitlines(), result.stdout.splitlines(), "wanted", "made", lineterm="")
+                problems.append(f"the {name} example is wrong with {options}: {result.stderr}" + "\n".join(different))
     library = TESTS.parent / "library"
     checked = subprocess.run([compiler, "format", "--check", str(library)], capture_output=True, text=True, timeout=60)
     if checked.returncode or checked.stdout:

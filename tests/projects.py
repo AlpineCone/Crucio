@@ -136,9 +136,20 @@ def windows_and_frameworks(root):
     name = "windowed",
     outputs = [Output { name = "quiet", hasConsole = false }, Output { name = "loud" }],
     frameworks = ["CoreFoundation"],
+    files = ["version.c"],
 };
 """,
-        "source/main.cru": "void main() {}\n",
+        # On macOS the check needs a function that is not in the C library.
+        "version.c": """int hasFeature(void) {
+#ifdef __APPLE__
+    if (__builtin_available(macOS 12.0, *)) { return 1; }
+    return 0;
+#else
+    return 1;
+#endif
+}
+""",
+        "source/main.cru": 'extern "C" { int32 hasFeature(); }\nint32 main() { return unsafe hasFeature() - 1; }\n',
     })
     for architecture in ("x86_64", "aarch64"):
         expect("windows", crucio(folder, "build", "--target", f"{architecture}-windows", "--self-contained"), 0)

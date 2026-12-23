@@ -1061,6 +1061,7 @@ void showMenu(*var Window window, *var widgets.Interface ui, *var workbench.Work
     }
     val menu = window.menu ?? return;
     val entries = commands.commandsOf(menu);
+    var keyNames = ['\0'; 32];
     var float32 height = 10;
     var float32 width = 170;
     for (entry in entries)
@@ -1069,7 +1070,7 @@ void showMenu(*var Window window, *var widgets.Interface ui, *var workbench.Work
         if (entry != null)
         {
             val shortcut = entry.shortcut();
-            val space = if (shortcut != null) ui.canvas.widthOf(shortcut.name, .Text, theme.smallSize) + 30 else 0;
+            val space = if (shortcut != null) ui.canvas.widthOf(shortcut.text(&var keyNames), .Text, theme.smallSize) + 30 else 0;
             width = mathematics.maximumOf(width, ui.canvas.widthOf(entry.title(), .Text, theme.textSize) + 54 + space);
         }
     }
@@ -1114,7 +1115,7 @@ void showMenu(*var Window window, *var widgets.Interface ui, *var workbench.Work
         val shortcut = entry.shortcut();
         if (shortcut != null)
         {
-            _ = ui.canvas.write(row.cutRight(ui.canvas.widthOf(shortcut.name, .Text, theme.smallSize) + 1), shortcut.name, .Text, theme.smallSize, theme.faintText);
+            _ = ui.canvas.write(row.cutRight(ui.canvas.widthOf(shortcut.text(&var keyNames), .Text, theme.smallSize) + 1), shortcut.text(&var keyNames), .Text, theme.smallSize, theme.faintText);
         }
         _ = ui.canvas.write(row, entry.title(), .Text, theme.textSize, color);
         if (touch.isClicked && isEnabled)

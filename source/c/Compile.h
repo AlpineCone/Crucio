@@ -23,7 +23,7 @@ bool compileInternal(const std::string& source, const COptions& options, const s
                      const std::string& output, std::string& messages);
 
 /// Compiles the functions that programs for Windows need and that its C library
-/// lacks, or that programs without an operating system need.
+/// lacks, or that programs for macOS or without an operating system need.
 bool compileRuntime(const COptions& options, const std::string& output, std::string& messages);
 
 } // namespace crucio

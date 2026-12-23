@@ -46,9 +46,10 @@ struct Piece {
 
 class Formatter {
 public:
-    explicit Formatter(const SyntaxTree& tree)
+    Formatter(const SyntaxTree& tree, BraceStyle style)
         : tree(tree), text(tree.file->text()), roles(tree.source.tokens.size()), braces(roles.size()), partner(roles.size()),
-          startsItem(roles.size()), startsLine(roles.size()), isElse(roles.size()), indents(roles.size()) {}
+          startsItem(roles.size()), startsLine(roles.size()), isElse(roles.size()), indents(roles.size()),
+          hasOwnLineBraces(style == BraceStyle::OwnLine) {}
 
     std::string run() {
         for (const Node* item : tree.items) {
@@ -57,7 +58,6 @@ public:
         }
         matchBrackets();
         collectPieces();
-        chooseBraces();
         for (size_t i = 0; i < pieces.size(); ++i) {
             write(i);
         }
@@ -103,7 +103,7 @@ private:
     std::string line;
     size_t indent = 0;
     bool isLineStart = true;
-    bool hasOwnLineBraces = false;
+    bool hasOwnLineBraces;
 
     TokenKind kindOf(uint32_t token) const { return tree.source.tokens[token].kind; }
 
@@ -305,18 +305,6 @@ private:
     bool isBroken(uint32_t opening) const {
         const auto& tokens = tree.source.tokens;
         return breaksBetween(tokens[opening].range.end, tokens[partner[opening]].range.begin) != 0;
-    }
-
-    /// Finds out whether opening braces have their own lines in most places.
-    void chooseBraces() {
-        int own = 0;
-        for (size_t i = 1; i < pieces.size(); ++i) {
-            const uint32_t token = pieces[i].token;
-            if (!pieces[i].isComment && kindOf(token) == TokenKind::LeftBrace && braces[token].isKnown && !startsItem[token] && isBroken(token)) {
-                own += breaksBefore(i) != 0 ? 1 : -1;
-            }
-        }
-        hasOwnLineBraces = own > 0;
     }
 
     /// How many lines end between the piece before this one and this one.
@@ -576,6 +564,6 @@ private:
 
 } // namespace
 
-std::string format(const SyntaxTree& tree) { return Formatter(tree).run(); }
+std::string format(const SyntaxTree& tree, BraceStyle style) { return Formatter(tree, style).run(); }
 
 } // namespace crucio

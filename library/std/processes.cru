@@ -290,7 +290,8 @@ pub resource struct RunningProgram
 /// // Any program that reads and writes would do here.
 /// if (target.operatingSystem != .Windows)
 /// {
-///     var program = try processes.startProgram(["cat"], processes.StartOptions {
+///     var program = try processes.startProgram(["cat"], processes.StartOptions
+///     {
 ///         connectsInput = true,
 ///         connectsOutput = true,
 ///     });

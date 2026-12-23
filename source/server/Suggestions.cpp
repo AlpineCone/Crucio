@@ -58,10 +58,10 @@ struct Snippet {
 };
 
 constexpr Snippet inFunctions[] = {
-    {"if", "if (${1:condition}) {\n    $0\n}"},
-    {"while", "while (${1:condition}) {\n    $0\n}"},
-    {"for", "for (${1:item} in ${2:items}) {\n    $0\n}"},
-    {"switch", "switch (${1:value}) {\n    ${2:.Name} => $0,\n}"},
+    {"if", "if (${1:condition})\n{\n    $0\n}"},
+    {"while", "while (${1:condition})\n{\n    $0\n}"},
+    {"for", "for (${1:item} in ${2:items})\n{\n    $0\n}"},
+    {"switch", "switch (${1:value})\n{\n    ${2:.Name} => $0,\n}"},
     {"return", {}}, {"fail", {}}, {"break", {}}, {"continue", {}}, {"defer", {}}, {"errdefer", {}}, {"val", "val ${1:name} = $0;"},
     {"var", "var ${1:name} = $0;"}, {"try", {}}, {"catch", {}}, {"unsafe", {}}, {"comptime", {}}, {"true", {}}, {"false", {}}, {"null", {}},
     {"self", {}}, {"else", {}}, {"in", {}}, {"struct", {}}, {"asm", {}},
@@ -70,16 +70,16 @@ constexpr Snippet inFunctions[] = {
 constexpr Snippet outside[] = {
     {"import", "import $0;"},
     {"pub", {}},
-    {"struct", "struct ${1:Name} {\n    $0\n}"},
-    {"resource", "resource struct ${1:Name} {\n    $0\n\n    pub void release(self) {}\n}"},
-    {"enum", "enum ${1:Name} {\n    $0\n}"},
-    {"interface", "interface ${1:Name} {\n    $0\n}"},
+    {"struct", "struct ${1:Name}\n{\n    $0\n}"},
+    {"resource", "resource struct ${1:Name}\n{\n    $0\n\n    pub void release(self) {}\n}"},
+    {"enum", "enum ${1:Name}\n{\n    $0\n}"},
+    {"interface", "interface ${1:Name}\n{\n    $0\n}"},
     {"union", {}},
     {"type", "type ${1:Name} = $0;"},
-    {"test", "test \"${1:name}\" {\n    $0\n}"},
-    {"extern", "extern \"C\" {\n    $0\n}"},
+    {"test", "test \"${1:name}\"\n{\n    $0\n}"},
+    {"extern", "extern \"C\"\n{\n    $0\n}"},
     {"unsafe", {}}, {"comptime", {}}, {"val", {}}, {"var", {}},
-    {"main", "void main() {\n    $0\n}"},
+    {"main", "void main()\n{\n    $0\n}"},
 };
 
 /// Characters that the name before the cursor consists of.

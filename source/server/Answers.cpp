@@ -417,7 +417,7 @@ std::string Answers::codeOf(const View& view, const Definition& definition) {
     if (count > 20) {
         inside += std::format("    // and {} more\n", count - 20);
     }
-    return inside.empty() ? code : std::format("{}{}{{\n{}}}", code, code.contains('\n') ? "\n" : " ", inside);
+    return inside.empty() ? code : std::format("{}\n{{\n{}}}", code, inside);
 }
 
 std::string Answers::documentationOf(const View& view, const Definition& definition) {

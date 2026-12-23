@@ -214,7 +214,8 @@ writable[0] = 1;
 
 ```crucio-statements
 val node = findNode(key);
-if (node != null) {
+if (node != null)
+{
     use(node);
 }
 val size = config.size ?? 64;
@@ -244,8 +245,10 @@ for (letter in 'a'..='z') { console.printLine("{letter}"); }
 for (i, item in items) { console.printLine("{i}: {item}"); }
 for (*var item in &var items) { item.reset(); }
 
-rows: for (row in grid) {
-    for (cell in row) {
+rows: for (row in grid)
+{
+    for (cell in row)
+    {
         if (cell == 0) { continue rows; }
     }
 }
@@ -261,15 +264,18 @@ while (queue.length() > 0) { step(); }
 ### 5.1 switch
 
 ```crucio-statements
-val price = switch (seat) {
+val price = switch (seat)
+{
     .Standard => 10,
     .Premium, .Box => 25,
     .Custom(amount) => amount,
 };
 
-switch (code) {
+switch (code)
+{
     0 => console.printLine("ok"),
-    1..=9 => {
+    1..=9 =>
+    {
         log(code);
         retry();
     }
@@ -287,15 +293,18 @@ switch (code) {
 ## 6. Functions
 
 ```crucio
-int32 add(int32 a, int32 b) {
+int32 add(int32 a, int32 b)
+{
     return a + b;
 }
 
-void greet(string name, string greeting = "Hello") {
+void greet(string name, string greeting = "Hello")
+{
     console.printLine("{greeting}, {name}");
 }
 
-never crash(string message) {
+never crash(string message)
+{
     io.printError("{message}");
     os.exit(1);
 }
@@ -327,9 +336,11 @@ An inline function is a declaration without a name. It never allocates.
 A parameter of a capturing type takes both kinds, so most functions that call what they are given should have one:
 
 ```crucio
-usize count<T>([]T items, capturing bool(*T) isWanted) {
+usize count<T>([]T items, capturing bool(*T) isWanted)
+{
     var usize total = 0;
-    for (*item in items) {
+    for (*item in items)
+    {
         if (isWanted(item)) { total += 1; }
     }
     return total;
@@ -343,20 +354,24 @@ A capturing function is as large as two pointers, one to the code and one to wha
 ### 7.1 Structs
 
 ```crucio
-pub struct Point {
+pub struct Point
+{
     pub float32 x;
     pub float32 y = 0;
 
-    pub float32 length(*self) {
+    pub float32 length(*self)
+    {
         return math.sqrt(self.x * self.x + self.y * self.y);
     }
 
-    pub void scale(*var self, float32 factor) {
+    pub void scale(*var self, float32 factor)
+    {
         self.x *= factor;
         self.y *= factor;
     }
 
-    pub Point zero() {
+    pub Point zero()
+    {
         return Point { x = 0 };
     }
 }
@@ -374,13 +389,16 @@ pub struct Point {
 ```crucio
 pub enum Color : uint8 { Red = 1, Green, Blue }
 
-pub enum Shape {
+pub enum Shape
+{
     Circle(float32 radius),
     Rect(float32 width, float32 height),
     Empty,
 
-    pub float32 area(*self) {
-        return switch (*self) {
+    pub float32 area(*self)
+    {
+        return switch (*self)
+        {
             .Circle(r) => math.pi * r * r,
             .Rect(w, h) => w * h,
             .Empty => 0,
@@ -394,7 +412,8 @@ pub enum Shape {
 ### 7.3 Unions
 
 ```crucio
-union Bits {
+union Bits
+{
     uint32 whole;
     [4]uint8 bytes;
 }
@@ -407,20 +426,24 @@ A `union` stores its fields in the same memory, as in C. A literal gives one of 
 ```crucio
 pub enum WriteError { Closed, Full }
 
-pub interface Writer {
+pub interface Writer
+{
     WriteError!usize write(*var self, []uint8 bytes);
 }
 
-struct Counter : Writer {
+struct Counter : Writer
+{
     usize total;
 
-    WriteError!usize write(*var self, []uint8 bytes) {
+    WriteError!usize write(*var self, []uint8 bytes)
+    {
         self.total += bytes.length;
         return bytes.length;
     }
 }
 
-void saveTo(*var Writer writer, []uint8 data) {
+void saveTo(*var Writer writer, []uint8 data)
+{
     _ = writer.write(data) catch (_) 0;
 }
 ```
@@ -456,22 +479,26 @@ An alias is another name for the same type.
 ### 8.1 Errors
 
 ```crucio
-enum ParseError {
+enum ParseError
+{
     Empty,
     BadDigit(usize position),
 }
 
-ParseError!int32 parseNumber(string text) {
+ParseError!int32 parseNumber(string text)
+{
     if (text.length == 0) { fail .Empty; }
     var int32 value = 0;
-    for (i, c in text) {
+    for (i, c in text)
+    {
         if (c < '0' || c > '9') { fail .BadDigit(i); }
         value = value * 10 + cast<int32>(c - '0');
     }
     return value;
 }
 
-!int32 sum(string a, string b) {
+!int32 sum(string a, string b)
+{
     return try parseNumber(a) + try parseNumber(b);
 }
 ```
@@ -489,7 +516,8 @@ The result of `c - '0'` for two characters of the same type is the integer of th
 ### 8.2 defer and errdefer
 
 ```crucio
-!Image loadImage(string path) {
+!Image loadImage(string path)
+{
     val file = try fs.open(path);
     defer file.close();
 
@@ -506,10 +534,12 @@ The result of `c - '0'` for two characters of the same type is the integer of th
 ### 8.3 Resources
 
 ```crucio
-pub resource struct File {
+pub resource struct File
+{
     int32 handle;
 
-    pub void close(self) {
+    pub void close(self)
+    {
         os.closeHandle(self.handle);
     }
 }
@@ -568,14 +598,17 @@ A pointer, slice or capturing function is *scoped* when it is derived from the a
 - before a function, for a result that does not depend on the arguments
 
 ```crucio
-struct Node {
+struct Node
+{
     int32 value;
     @escapes ?*var Node next;
 }
-struct List {
+struct List
+{
     @escapes ?*var Node first;
 
-    void push(*var self, @escapes *var Node node) {
+    void push(*var self, @escapes *var Node node)
+    {
         node.next = self.first;
         self.first = node;
     }
@@ -591,7 +624,8 @@ The check looks at one function at a time and never needs lifetime names. It is 
 
 ```crucio-statements
 val raw = unsafe offset(start, 3);
-unsafe {
+unsafe
+{
     memory.copy(target, source, count);
 }
 ```
@@ -611,11 +645,13 @@ Errors are the same in every mode.
 ## 10. Generics
 
 ```crucio
-T max<T : Ordered>(T a, T b) {
+T max<T : Ordered>(T a, T b)
+{
     return if (a.isLessThan(&b)) b else a;
 }
 
-struct Buffer<T, usize size> {
+struct Buffer<T, usize size>
+{
     [size]T items;
     usize count = 0;
 }
@@ -633,7 +669,8 @@ Buffer<int32, 64> buffer = createBuffer();
 - Numbers in generic code can be used like this:
 
 ```crucio
-T average<T : Real>([]T items) {
+T average<T : Real>([]T items)
+{
     var T total = 0;
     for (item in items) { total += item; }
     return total / cast<T>(items.length);
@@ -653,11 +690,13 @@ T average<T : Real>([]T items) {
 comptime val table = buildTable();
 val mask = comptime computeMask(12);
 
-comptime if (target.operatingSystem == .Windows) {
+comptime if (target.operatingSystem == .Windows)
+{
     useConsoleApi();
 }
 
-comptime for (field in typeInfo<T>().fields) {
+comptime for (field in typeInfo<T>().fields)
+{
     console.printLine("{field.name} = {*field.pointerIn(&value)}");
 }
 ```
@@ -686,7 +725,8 @@ Each of the `fields` has a `name`, `typeName`, `offset` and `isPublic`. In a `co
 A compile-time function can also build or choose a type. Its return type is `Type`, which exists only at compile time.
 
 ```crucio
-Type pairOf<A, B>() {
+Type pairOf<A, B>()
+{
     return struct { A first; B second; };
 }
 
@@ -726,11 +766,13 @@ Without a precision, a number with a fraction gets as few digits as it takes to 
 These can stand in a text: numbers except `float128`, characters, `bool`, strings, enums without data, other values of type `Format`, which take no options, optionals of all these, which give `null` if they are empty, and types that declare `Formattable`:
 
 ```crucio
-struct Point : Formattable {
+struct Point : Formattable
+{
     int32 x;
     int32 y;
 
-    void format(*self, *var TextWriter writer, FormatOptions options) {
+    void format(*self, *var TextWriter writer, FormatOptions options)
+    {
         Format text = "({self.x}, {self.y})";
         text.writeTo(writer);
     }
@@ -772,9 +814,11 @@ Names in the standard library are whole words that say what something does.
 | `TextBuilder` | A text that grows, with `append("{x}")`, `appendJoined(texts, separator)`, `appendReplaced(text, wanted, replacement)`, `text()` and `release()` |
 
 ```crucio-statements
-for (line in texts.splitLines(settings)) {
+for (line in texts.splitLines(settings))
+{
     val setting = texts.splitAtFirst(line, "=") ?? continue;
-    if (texts.trimSpaces(setting.before) == "width") {
+    if (texts.trimSpaces(setting.before) == "width")
+    {
         width = try texts.readInteger<int32>(texts.trimSpaces(setting.after));
     }
 }
@@ -788,7 +832,8 @@ for (line in texts.splitLines(settings)) {
 import std.files;
 import std.texts;
 
-files.FileError!usize countLines(string path) {
+files.FileError!usize countLines(string path)
+{
     val text = try files.readTextFile(path);
     defer text.release();
     var usize count = 0;
@@ -874,13 +919,16 @@ All of these also run while compiling. Results of functions such as `sineOf` may
 import std.collections;
 import std.console;
 
-int32 countWords(@escapes []string words) {
+int32 countWords(@escapes []string words)
+{
     var counts = collections.Map<string, int32>.create();
     defer counts.release();
-    for (word in words) {
+    for (word in words)
+    {
         *counts.getOrAdd(word, 0) += 1;
     }
-    for (i, word in counts.keys()) {
+    for (i, word in counts.keys())
+    {
         console.printLine("{word}: {counts.values()[i]}");
     }
     return cast<int32>(counts.count());
@@ -951,7 +999,8 @@ collections.sortItemsBy(people.mutableItems(), bool(*Person a, *Person b) { retu
 `std.memory` is for types that manage memory themselves. An allocator is anything that declares `Allocator`:
 
 ```crucio
-pub interface Allocator {
+pub interface Allocator
+{
     ?*var void allocateBytes(*var self, usize size, usize alignment);
     void releaseBytes(*var self, *var void memory, usize size, usize alignment);
 }
@@ -990,7 +1039,8 @@ import c "SDL3/SDL.h" as sdl;
 extern "C" int32 puts(*char8 text);
 extern "C" int32 printf(*char8 format, ...);
 
-pub extern "C" int32 crucioAdd(int32 a, int32 b) {
+pub extern "C" int32 crucioAdd(int32 a, int32 b)
+{
     return a + b;
 }
 ```
@@ -1029,7 +1079,8 @@ Threads are a part of the library and not of the language.
 import std.console;
 import std.threads;
 
-void main() {
+void main()
+{
     var squares = [cast<uint64>(0); 1000];
     threads.runForEachIndex(squares.length, void(usize i) { squares[i] = i * i; });
     console.printLine("{squares[999]}");
@@ -1056,7 +1107,8 @@ void main() {
 ```crucio
 int32 add(int32 a, int32 b) { return a + b; }
 
-test "add works" {
+test "add works"
+{
     expect(add(2, 3) == 5);
 }
 ```
@@ -1074,7 +1126,8 @@ A program starts at `main`, which takes no parameters (see `programArguments` in
 ```crucio
 import std.console;
 
-void main() {
+void main()
+{
     console.printLine("Hello, world");
 }
 ```
@@ -1091,7 +1144,8 @@ Larger programs are projects. `crucio create game` makes one:
 Below that folder, `crucio build`, `crucio run`, `crucio test` and `crucio check` need no files. `crucio build first second` builds only these outputs, and `crucio run first` starts that program.
 
 ```crucio
-Project project = Project {
+Project project = Project
+{
     name = "game",
     version = "1.2.0",
     outputs = [
@@ -1164,7 +1218,8 @@ The first targets are `x86_64` and `aarch64`, each for `linux`, `macos` and `win
 ### 17.3 Packages
 
 ```crucio
-Project project = Project {
+Project project = Project
+{
     name = "game",
     dependencies = [
         Dependency { name = "json", git = "https://example.com/json", version = "1.2.0" },
@@ -1218,7 +1273,7 @@ pub struct Plant {
 
 - It changes only spaces and line breaks, so a program means the same afterwards. Where a long line is split is up to the writer.
 - Every level is indented by four spaces, and what continues a line by four more. Statements get lines of their own, unless the whole block is in one line. There is never more than one empty line.
-- Opening braces are at the end of a line, or all on their own lines. A file keeps what it uses more often.
+- An opening brace has a line of its own, unless its whole block is in one line. With `--same-line-braces` it stays at the end of the line before.
 - Comments at the ends of lines that follow each other stay lined up.
 
 ### 17.7 Editors
@@ -1253,7 +1308,8 @@ Such a program is several times slower. This works on Linux only, with the libra
 ### 18.2 Inline assembly
 
 ```crucio
-uint64 readCycles() {
+uint64 readCycles()
+{
     var uint32 low = 0;
     var uint32 high = 0;
     unsafe asm("rdtsc") {
@@ -1263,7 +1319,8 @@ uint64 readCycles() {
     return cast<uint64>(high) << 32 | low;
 }
 
-void writePort(uint16 port, uint8 value) {
+void writePort(uint16 port, uint8 value)
+{
     unsafe asm("out {0}, {1}") { in("dx") port, in("al") value, clobber("memory") };
 }
 ```
@@ -1283,15 +1340,18 @@ void writePort(uint16 port, uint8 value) {
 The targets `x86_64-none` and `aarch64-none` have no operating system. Only what needs no import is available, there is no default allocator, and the program supplies its own entry point and trap handler:
 
 ```crucio
-@trapHandler never onTrap(TrapInfo info) {
-    while (true) { }
+@trapHandler never onTrap(TrapInfo info)
+{
+    while (true) {}
 }
 
-extern "C" {
+extern "C"
+{
     uint8 kernelEnd; // From the linker script.
 }
 
-@naked @section(".text.boot") @name("_start") pub extern "C" never start() {
+@naked @section(".text.boot") @name("_start") pub extern "C" never start()
+{
     unsafe asm("hlt");
 }
 ```

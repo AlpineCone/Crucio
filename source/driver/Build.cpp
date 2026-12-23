@@ -312,7 +312,8 @@ bool compile(Options& options) {
 
     LinkOptions linking;
     // One for the Crucio code, one for each C file, and one for the runtime.
-    const bool needsRuntime = target->getTargetTriple().isWindowsMSVCEnvironment() || !program.target.hasSystem();
+    const bool needsRuntime = target->getTargetTriple().isWindowsMSVCEnvironment() || !program.target.hasSystem() ||
+                              (target->getTargetTriple().isMacOSX() && !(options.cSources.empty() && options.objects.empty()));
     const size_t made = 1 + options.cSources.size() + (needsRuntime ? 1 : 0);
     const llvm::scope_exit cleanup([&] {
         for (size_t i = 0; i < made && i < linking.objects.size(); ++i) {

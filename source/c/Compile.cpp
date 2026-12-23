@@ -163,8 +163,8 @@ bool compileRuntime(const COptions& options, const std::string& output, std::str
         return compileFile(std::string(virtualFolder) + "/runtime.c", options, {"-O2", "-fno-builtin"}, output, messages,
                            {{"runtime.c", std::string(windowsRuntime) + bareRuntime}});
     }
-    return compileFile(std::string(virtualFolder) + "/runtime.c", options, {"-O2"}, output, messages,
-                       {{"runtime.c", windowsRuntime}});
+    const char* const text = llvm::Triple(options.triple).isMacOSX() ? macosRuntime : windowsRuntime;
+    return compileFile(std::string(virtualFolder) + "/runtime.c", options, {"-O2"}, output, messages, {{"runtime.c", text}});
 }
 
 } // namespace crucio

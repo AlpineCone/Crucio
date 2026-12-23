@@ -1,5 +1,7 @@
 // Everything that menus, buttons and keys can do.
 
+import std.textBuffers;
+import std.texts;
 import icons;
 import c "SDL3/SDL.h" as sdl;
 
@@ -152,7 +154,19 @@ pub struct Shortcut
     pub uint32 code;
     pub bool hasControl = true;
     pub bool hasShift = false;
-    pub string name;
+    string name;
+
+    /// What the menu shows. macOS has another key in place of Ctrl.
+    pub string text(*self, *var [32]char8 buffer)
+    {
+        val control = "Ctrl+";
+        if (target.operatingSystem == .MacOs && texts.startsWith(self.name, control))
+        {
+            val written = textBuffers.formatIntoBuffer(&var buffer[..], "Cmd+{self.name[control.length..]}") ?? return self.name;
+            return buffer[..written.length];
+        }
+        return self.name;
+    }
 }
 
 pub enum MenuKind

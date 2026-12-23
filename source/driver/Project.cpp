@@ -208,8 +208,8 @@ int createProject(const std::vector<std::string>& arguments) {
     }
     std::filesystem::create_directories(folder / "source", failure);
     const std::pair<std::filesystem::path, std::string> files[] = {
-        {folder / "project.cru", "Project project = Project {\n    name = \"" + name + "\",\n};\n"},
-        {folder / "source" / "main.cru", "import std.console;\n\nvoid main() {\n    console.printLine(\"Hello, world\");\n}\n"},
+        {folder / "project.cru", "Project project = Project\n{\n    name = \"" + name + "\",\n};\n"},
+        {folder / "source" / "main.cru", "import std.console;\n\nvoid main()\n{\n    console.printLine(\"Hello, world\");\n}\n"},
         {folder / ".gitignore", "/build/\n"},
     };
     for (const auto& [path, text] : files) {

@@ -27,7 +27,7 @@ bool isSame(const TokenList& a, const SourceFile& fileA, const TokenList& b, con
 }
 
 /// The text of a file in the style of Crucio, or nothing if it has errors.
-std::optional<std::string> formatText(const std::string& path, const std::string& text) {
+std::optional<std::string> formatText(const std::string& path, const std::string& text, BraceStyle style) {
     const SourceFile file(path, text);
     Diagnostics diagnostics;
     SyntaxTree tree;
@@ -36,7 +36,7 @@ std::optional<std::string> formatText(const std::string& path, const std::string
         std::cerr << diagnostics.render(file);
         return std::nullopt;
     }
-    std::string made = format(tree);
+    std::string made = format(tree, style);
     // Nobody should lose code to a mistake in here.
     const SourceFile result(path, made);
     Diagnostics others;
@@ -72,13 +72,17 @@ void addFiles(const fs::path& folder, std::vector<std::string>& paths) {
 
 int formatFiles(const std::vector<std::string>& arguments) {
     bool isCheck = false;
+    // All options count, also those that come later.
+    const BraceStyle style = std::ranges::contains(arguments, "--same-line-braces") ? BraceStyle::SameLine : BraceStyle::OwnLine;
     std::vector<std::string> paths;
     for (const std::string& argument : arguments) {
         if (argument == "--check") {
             isCheck = true;
+        } else if (argument == "--same-line-braces") {
+            continue;
         } else if (argument == "-") {
             const std::string text{std::istreambuf_iterator<char>(std::cin), {}};
-            const std::optional<std::string> made = formatText("-", text);
+            const std::optional<std::string> made = formatText("-", text, style);
             std::cout << made.value_or("");
             return made ? 0 : 1;
         } else if (argument.starts_with("-")) {
@@ -90,7 +94,7 @@ int formatFiles(const std::vector<std::string>& arguments) {
             paths.push_back(argument);
         }
     }
-    if (paths.empty() && std::ranges::count(arguments, "--check") == static_cast<std::ptrdiff_t>(arguments.size())) {
+    if (paths.empty() && std::ranges::all_of(arguments, [](const std::string& argument) { return argument.starts_with("--"); })) {
         addFiles(".", paths);
     }
     if (paths.empty()) {
@@ -105,7 +109,7 @@ int formatFiles(const std::vector<std::string>& arguments) {
             isGood = false;
             continue;
         }
-        const std::optional<std::string> made = formatText(path, text);
+        const std::optional<std::string> made = formatText(path, text, style);
         isGood &= made.has_value();
         if (!made || *made == text) {
             continue;

@@ -431,7 +431,7 @@ def test_problems(folder):
     editor.change(path, "void main() {\n  val x=1;\n    _ = x;\n}\n")
     edits = editor.ask("textDocument/formatting", {"textDocument": {"uri": address(path)}, "options": {}})
     changed = applied(editor.texts[path], edits, editor)
-    expect("formatting", changed == "void main() {\n    val x = 1;\n    _ = x;\n}\n" and edits[0]["range"]["end"]["line"] <= 2, edits)
+    expect("formatting", changed == "void main()\n{\n    val x = 1;\n    _ = x;\n}\n" and edits[0]["range"]["end"]["line"] <= 2, edits)
     editor.change(path, "void main() {")
     expect("formatting broken code", editor.ask("textDocument/formatting", {"textDocument": {"uri": address(path)}, "options": {}}) is None)
     expect("syntax errors", len(editor.problems_of(path)) == 1, editor.diagnostics)

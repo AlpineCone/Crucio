@@ -41,7 +41,8 @@ constexpr std::string_view usage =
     "  check <files>    report syntax errors\n"
 #endif
     "  format [files]   put files and those in folders into the usual style; without any, those here.\n"
-    "                   With --check, only list them. With -, read one and print the result\n"
+    "                   With --check, only list them. With -, read one and print the result.\n"
+    "                   With --same-line-braces, no opening brace gets a line of its own\n"
 #ifdef CRUCIO_HAS_BACKEND
     "  language-server  help an editor to understand Crucio, with the Language Server Protocol\n"
 #endif
