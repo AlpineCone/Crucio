@@ -897,7 +897,7 @@ void Headers::Reader::read(ModuleSet& set) {
 
     const auto readAll = [&](const std::string& text) {
         consumer = std::make_unique<Diagnostics>(*this);
-        const auto system = createFileSystem({{"imports.c", text + "#pragma " + probePragma + "\n"}});
+        const auto system = createFileSystem(options, {{"imports.c", text + "#pragma " + probePragma + "\n"}});
         std::vector<std::string> command = clangCommand(options);
         command.insert(command.end(), {"-fsyntax-only", "-w", "-ferror-limit=0", "-fno-spell-checking",
                                        std::string(virtualFolder) + "/imports.c"});
@@ -976,7 +976,7 @@ std::unique_ptr<llvm::Module> Headers::Reader::makeBridges(llvm::LLVMContext& co
     llvm::raw_string_ostream stream(problem);
     clang::DiagnosticOptions diagnosticOptions;
     clang::TextDiagnosticPrinter printer(stream, diagnosticOptions);
-    const auto system = createFileSystem({{"bridges.c", text}});
+    const auto system = createFileSystem(options, {{"bridges.c", text}});
     std::vector<std::string> command = clangCommand(options);
     command.insert(command.end(), {"-w", isOptimized ? "-O2" : "-O0", "-Xclang", "-disable-llvm-passes",
                                    std::string(virtualFolder) + "/bridges.c"});

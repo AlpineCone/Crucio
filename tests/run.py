@@ -4,6 +4,11 @@ programs give exactly the expected errors, and that mistakes at run time stop th
 program with the right message.
 
 usage: run.py <crucio> [part of a name]
+
+CRUCIO_TEST_OPTIONS holds options for each build, such as `--self-contained` or
+`--target aarch64-linux`, and CRUCIO_TEST_RUNNER a program that starts what was
+built, such as `qemu-aarch64`. Tests that need the libraries of the system or a
+build of another kind are left out then.
 """
 
 import concurrent.futures
@@ -22,8 +27,15 @@ compiler = str(pathlib.Path(sys.argv[1]).resolve())
 wanted = sys.argv[2] if len(sys.argv) > 2 else ""
 
 
-def crucio(*arguments):
-    return subprocess.run([compiler, *arguments], capture_output=True, text=True, timeout=60)
+options = os.environ.get("CRUCIO_TEST_OPTIONS", "").split()
+runner = os.environ.get("CRUCIO_TEST_RUNNER", "").split()
+
+
+def crucio(command, *arguments):
+    more = options if command != "check" else []
+    if runner and command in ("run", "test"):
+        more = [*more, "--runner", *runner]
+    return subprocess.run([compiler, command, *more, *arguments], capture_output=True, text=True, timeout=60)
 
 
 def program(path, mode):
@@ -111,8 +123,9 @@ def trap(code, message, mode):
         built = crucio("build", "--mode", mode, "-o", output, path)
         if built.returncode != 0:
             return [built.stderr.strip()]
-        result = subprocess.run([output], capture_output=True, text=True, timeout=60)
-    if not re.fullmatch(r".*trap\.cru:9:\d+: trap: " + re.escape(message) + r"\n", result.stderr):
+        result = subprocess.run([*runner, output], capture_output=True, text=True, timeout=60)
+    said = re.sub(r"qemu: .*\n", "", result.stderr)
+    if not re.fullmatch(r".*trap\.cru:9:\d+: trap: " + re.escape(message) + r"\n", said):
         return [f"printed '{result.stdout.strip()}{result.stderr.strip()}'"]
     return [] if result.returncode in STOPPED and not result.stdout else [f"stopped with {result.returncode}"]
 
@@ -136,7 +149,7 @@ def memory(code, message):
         built = crucio("build", "-o", output, path)
         if built.returncode != 0:
             return [built.stderr.strip()]
-        result = subprocess.run([output], capture_output=True, text=True, timeout=60)
+        result = subprocess.run([*runner, output], capture_output=True, text=True, timeout=60)
     said = re.sub(r"^.*trap\.cru:\d+:\d+", "trap.cru", result.stderr.partition("\n")[0])
     is_normal = message.startswith("at the end:")
     if said != message.removeprefix("at the end:").strip():
@@ -186,7 +199,7 @@ failed: error
         result = crucio("test", "--mode", mode, path, name)
         if result.stdout.strip() != output or result.returncode != code:
             problems.append(f"{name}: {result.stdout.strip()!r} and exit code {result.returncode}, {result.stderr}")
-    if os.name != "nt":  # `env` runs a program just as an emulator does.
+    if os.name != "nt" and not runner:  # `env` runs a program just as an emulator does.
         result = crucio("test", "--mode", mode, "--runner", "env", path, "works")
         if result.stdout.strip() != "1 test, 0 failed":
             problems.append(f"with a runner: {result.stdout.strip()!r}, {result.stderr}")
@@ -202,7 +215,7 @@ def processes(mode):
         built = crucio("build", "--mode", mode, "-o", output, str(LIBRARIES / "processes.cru"))
         if built.returncode != 0:
             return [built.stderr.strip()]
-        result = subprocess.run([output, output], input="one\r\n\n".encode() + b"x" * 9000 + b"\nlast", capture_output=True,
+        result = subprocess.run([*runner, output, output], input="one\r\n\n".encode() + b"x" * 9000 + b"\nlast", capture_output=True,
                                 env={**os.environ, "CRUCIO_TEST": "vä lue"}, timeout=60)
     expected = '7 [a b][][q"\\][\\\\"x" y\\][hé 😀][*](one)()(' + "x" * 9000 + ")(last)\nnot found\nvä lue\n"
     printed = result.stdout.decode("utf-8", "replace").replace("\r\n", "\n")
@@ -320,7 +333,8 @@ def main():
     jobs = {}
     with concurrent.futures.ThreadPoolExecutor(os.cpu_count()) as pool:
         for path in sorted((TESTS / "programs").glob("*.cru")):
-            if f"// not on: {platform.system()}" in path.read_text():
+            text = path.read_text()
+            if f"// not on: {platform.system()}" in text or (options and re.search(r"sources: .*\.cpp", text)):
                 continue
             for mode in MODES:
                 jobs[f"programs/{path.name} ({mode})"] = (program, path, mode)
@@ -330,17 +344,19 @@ def main():
             for mode in MODES[:2]:
                 jobs[f"traps.txt:{number} ({mode}): {code}"] = (trap, code, message, mode)
         for mode in MODES:
-            jobs[f"processes ({mode})"] = (processes, mode)
+            if not runner:  # The system could not start a program for another one.
+                jobs[f"processes ({mode})"] = (processes, mode)
             jobs[f"test blocks ({mode})"] = (test_blocks, mode)
         for number, code, message in traps("memory.txt"):
             jobs[f"memory.txt:{number}: {code}"] = (memory, code, message)
-        for kind in ("static-library", "shared-library"):
-            for mode in MODES:
-                jobs[f"libraries ({kind}, {mode})"] = (library, kind, mode)
-        for mode in MODES[:2]:
-            jobs[f"without a system ({mode})"] = (bare, mode)
-        jobs["debugger"] = (debugger,)
-        jobs["libraries (header)"] = (header,)
+        if not options:
+            for kind in ("static-library", "shared-library"):
+                for mode in MODES:
+                    jobs[f"libraries ({kind}, {mode})"] = (library, kind, mode)
+            for mode in MODES[:2]:
+                jobs[f"without a system ({mode})"] = (bare, mode)
+            jobs["debugger"] = (debugger,)
+            jobs["libraries (header)"] = (header,)
         chosen = {name: pool.submit(*job) for name, job in jobs.items() if wanted in name}
         failed = 0
         for name, job in chosen.items():

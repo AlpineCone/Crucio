@@ -1,6 +1,7 @@
 #include "backend/Linker.h"
 
 #include "c/Clang.h"
+#include "c/LinuxLibrary.h"
 
 #include <clang/Basic/Diagnostic.h>
 #include <clang/Basic/DiagnosticIDs.h>
@@ -48,9 +49,61 @@ bool linkBare(const LinkOptions& options, llvm::raw_ostream& stream) {
     return lld::lldMain(command, stream, stream, drivers).retCode == 0;
 }
 
+/// Links a program for Linux with the C library that the compiler brings along.
+bool linkLinux(const LinkOptions& options, const llvm::Triple& triple, std::string& problem) {
+    LinuxLibrary library;
+    if (!findLinuxLibrary(triple, library, problem)) {
+        return false;
+    }
+    std::vector<std::string> command = {"ld.lld", "-static", "-pie", "--no-dynamic-linker", "-z", "text", "-z", "relro", "-z", "now",
+                                        "--gc-sections", "--eh-frame-hdr", "-o", options.output};
+    if (!options.script.empty()) {
+        command.insert(command.end(), {"-T", options.script});
+    }
+    if (!options.keepsDebugInfo) {
+        command.emplace_back("-s");
+    }
+    command.push_back(library.start);
+    command.insert(command.end(), options.objects.begin(), options.objects.end());
+    for (const std::string& name : options.libraries) {
+        // These are parts of the library itself.
+        if (!llvm::is_contained({"m", "c", "pthread", "dl", "rt", "util", "resolv", "crypt"}, name)) {
+            command.push_back("-l" + name);
+        }
+    }
+    command.push_back(library.library);
+    std::vector<const char*> pointers;
+    for (const std::string& argument : command) {
+        pointers.push_back(argument.c_str());
+    }
+    static constexpr lld::DriverDef drivers[] = {{lld::Gnu, &lld::elf::link}};
+    llvm::raw_string_ostream stream(problem);
+    return lld::lldMain(pointers, stream, stream, drivers).retCode == 0;
+}
+
 } // namespace
 
+bool hasSystemLibrary(const llvm::Triple& triple) {
+    clang::IgnoringDiagConsumer ignore;
+    clang::DiagnosticOptions options;
+    clang::DiagnosticsEngine diagnostics(llvm::makeIntrusiveRefCnt<clang::DiagnosticIDs>(), options, &ignore, false);
+    clang::driver::Driver driver("clang", triple.str(), diagnostics);
+    // The names stay as they are here if there are no such files.
+    const std::unique_ptr<clang::driver::Compilation> compilation(driver.BuildCompilation({"clang", "-pie", "program.o"}));
+    int found = 0;
+    for (const clang::driver::Command& job : compilation->getJobs()) {
+        for (const llvm::StringRef argument : job.getArguments()) {
+            const llvm::StringRef name = llvm::sys::path::filename(argument);
+            found += (name == "Scrt1.o" || name == "crtbeginS.o") && llvm::sys::fs::exists(argument) ? 1 : 0;
+        }
+    }
+    return found == 2;
+}
+
 bool link(const LinkOptions& options, const llvm::Triple& triple, std::string& problem) {
+    if (options.isSelfContained && triple.isOSLinux()) {
+        return linkLinux(options, triple, problem);
+    }
     llvm::raw_string_ostream stream(problem);
     if (triple.getOS() == llvm::Triple::UnknownOS) {
         return linkBare(options, stream);

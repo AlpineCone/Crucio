@@ -1634,6 +1634,27 @@ private:
     /// A value to be used later: the address of a copy for an aggregate.
     Value* operand(const Expr* expr) { return isAggregate(expr->type) ? snapshot(expr) : value(expr); }
 
+    /// The rest of a division of numbers with a fraction.
+    Value* remainder(Value* left, Value* right) {
+        const llvm::Triple& triple = module->getTargetTriple();
+        llvm::Type* type = left->getType();
+        if (!type->getScalarType()->isFP128Ty() || !triple.isMusl() || !triple.isX86()) {
+            return builder.CreateFRem(left, right);
+        }
+        // LLVM would call `fmodl`, which is for shorter numbers here. See runtime/linux.c.
+        llvm::Type* number = type->getScalarType();
+        const llvm::FunctionCallee function = module->getOrInsertFunction("__crucio_remainder128", number, number, number);
+        if (!type->isVectorTy()) {
+            return builder.CreateCall(function, {left, right});
+        }
+        Value* result = llvm::PoisonValue::get(type);
+        for (unsigned i = 0; i < llvm::cast<llvm::FixedVectorType>(type)->getNumElements(); ++i) {
+            result = builder.CreateInsertElement(
+                result, builder.CreateCall(function, {builder.CreateExtractElement(left, i), builder.CreateExtractElement(right, i)}), i);
+        }
+        return result;
+    }
+
     /// Memory with the bytes of what `expr` converts, for its own type.
     Value* bytesOf(const Expr* expr) {
         const Type* from = expr->a->type;
@@ -2454,7 +2475,7 @@ private:
             case Subtract: return builder.CreateFSub(left, right);
             case Multiply: return builder.CreateFMul(left, right);
             case Divide: return builder.CreateFDiv(left, right);
-            default: return builder.CreateFRem(left, right);
+            default: return remainder(left, right);
             }
         }
         if (op == Divide || op == Remainder) {

@@ -1,5 +1,6 @@
 #include "driver/Analysis.h"
 
+#include "backend/Linker.h"
 #include "driver/Files.h"
 
 #include <llvm/ADT/StringSwitch.h>
@@ -30,8 +31,24 @@ std::string fullTriple(const std::string& name) {
     return rest.empty() ? name : architecture.str() + rest;
 }
 
+void chooseLibrary(Options& options) {
+    llvm::Triple triple(tripleOf(options));
+    if (!triple.isOSLinux() || !options.sysroot.empty()) {
+        return;
+    }
+    options.isSelfContained |= triple.isMusl() || (options.target.kind == OutputKind::Executable && !hasSystemLibrary(triple));
+    if (options.isSelfContained && !triple.isMusl()) {
+        triple.setEnvironment(llvm::Triple::Musl);
+        options.target.triple = triple.str();
+    }
+}
+
 COptions cOptions(const Options& options) {
-    return {tripleOf(options), options.sysroot, options.includePaths, options.defines};
+    return {.triple = tripleOf(options),
+            .sysroot = options.sysroot,
+            .includePaths = options.includePaths,
+            .defines = options.defines,
+            .isSelfContained = options.isSelfContained};
 }
 
 bool analyze(const Options& options, Analysis& analysis) {

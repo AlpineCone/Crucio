@@ -46,21 +46,26 @@ target_link_libraries(crucio PRIVATE crucioCompiler)
 # whole compiler.
 find_package(LLVMClangStatic CONFIG)
 if(LLVMClangStatic_FOUND)
-  include(cmake/EmbedClangHeaders.cmake)
+  include(cmake/EmbedArchives.cmake)
   set(clangHeaders "${CMAKE_CURRENT_BINARY_DIR}/ClangHeaders.cpp")
   embed_clang_headers("${LLVMClangStatic_RESOURCE_DIR}/include" "${clangHeaders}")
+  set(linuxLibrary "${CMAKE_CURRENT_BINARY_DIR}/Linux.cpp")
+  embed_archive("${CMAKE_CURRENT_SOURCE_DIR}/runtime/linux.tar.zst" packedLinux 8000000 "${linuxLibrary}")
   include(cmake/EmbedLibrary.cmake)
   embed_library("${CMAKE_CURRENT_BINARY_DIR}/Library.cpp")
   # The headers of Clang do not compile as C++23 with MSVC.
   add_library(crucioClang OBJECT
     source/backend/Linker.cpp
+    source/c/Archives.cpp
     source/c/Clang.cpp
     source/c/Compile.cpp
-    source/c/Headers.cpp)
+    source/c/Headers.cpp
+    source/c/LinuxLibrary.cpp)
   set_target_properties(crucioClang PROPERTIES CXX_STANDARD 20)
   add_library(crucioBackend STATIC
     $<TARGET_OBJECTS:crucioClang>
     ${clangHeaders}
+    ${linuxLibrary}
     "${CMAKE_CURRENT_BINARY_DIR}/Library.cpp"
     source/backend/CodeGenerator.cpp
     source/c/Calls.cpp

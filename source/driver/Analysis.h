@@ -19,6 +19,7 @@ struct Options {
     std::string output;
     std::string header; ///< Where the C header of a library goes. Empty for next to it.
     std::string sysroot;
+    bool isSelfContained = false; ///< Whether programs need nothing from the system, not even to be linked.
     std::string linkerScript;
     std::string runner; ///< Runs a program for another system.
     std::vector<std::string> libraries;
@@ -47,6 +48,9 @@ std::string tripleOf(const Options& options);
 
 /// Fills in the parts of a target that `aarch64-linux` and similar leave out.
 std::string fullTriple(const std::string& name);
+
+/// Decides where the C library comes from, now that everything else is known.
+void chooseLibrary(Options& options);
 
 COptions cOptions(const Options& options);
 

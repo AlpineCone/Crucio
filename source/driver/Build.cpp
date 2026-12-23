@@ -70,6 +70,10 @@ bool parseOptions(const std::vector<std::string>& arguments, bool runs, Options&
             options.target.hasDebugInfo = true;
             continue;
         }
+        if (argument == "--self-contained") {
+            options.isSelfContained = true;
+            continue;
+        }
         if (argument == "--emit-llvm" && !runs) {
             options.writesLlvm = true;
             options.hasFileOptions = true;
@@ -157,6 +161,7 @@ bool parseOptions(const std::vector<std::string>& arguments, bool runs, Options&
             return fail("a static library cannot contain other libraries; name them where the program is linked");
         }
     }
+    chooseLibrary(options);
     return true;
 }
 
@@ -236,6 +241,14 @@ bool compile(Options& options) {
         if (options.target.mode != BuildMode::ReleaseFast && program.trapHandler == nullptr) {
             return fail("without an operating system, the program has to say what happens after a mistake, with a function such as "
                         "'@trapHandler never onTrap(TrapInfo info) { while (true) { } }'");
+        }
+    }
+    if (options.isSelfContained) {
+        if (options.target.kind == OutputKind::SharedLibrary) {
+            return fail("a shared library uses the C library of the system, so give the folder where that is with '--sysroot'");
+        }
+        if (std::ranges::any_of(options.cSources, isCppSource)) {
+            return fail("C++ files need the C++ library of the system, so give the folder where that is with '--sysroot'");
         }
     }
     if (options.makesLibrary() && !writeHeader(options, program)) {
@@ -319,6 +332,7 @@ bool compile(Options& options) {
         return makeArchive(members, options.output, target->getTargetTriple(), problem) ||
                fail("cannot write '" + options.output + "': " + problem);
     }
+    linking.isSelfContained = options.isSelfContained;
     linking.isShared = options.target.kind == OutputKind::SharedLibrary;
     linking.libraries = options.libraries;
     if (!target->getTargetTriple().isOSWindows() && program.target.hasSystem()) {
@@ -352,6 +366,7 @@ Options optionsFor(const Options& options, const ProjectGraph& graph, const Proj
     append(made.includePaths, graph.includeFolders);
     append(made.defines, graph.definitions);
     if (output.kind == OutputKind::Object && !options.target.runsTests) {
+        chooseLibrary(made);
         return made; // It has only the Crucio code.
     }
     const bool canLink = output.kind != OutputKind::StaticLibrary || options.target.runsTests;
@@ -370,6 +385,7 @@ Options optionsFor(const Options& options, const ProjectGraph& graph, const Proj
     } else {
         made.libraries.clear();
     }
+    chooseLibrary(made);
     return made;
 }
 
@@ -456,6 +472,7 @@ bool checkProject() {
 bool checkProgram(const std::string& path) {
     Options options;
     options.source = path;
+    chooseLibrary(options);
     Analysis analysis;
     return analyze(options, analysis);
 }

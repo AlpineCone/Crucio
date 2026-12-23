@@ -65,6 +65,9 @@ jobs:
       - name: Projects and packages
         if: "!cancelled() && steps.build.outcome == 'success'"
         run: $PYTHON tests/projects.py $CRUCIO
+      - name: Programs without the libraries of the system
+        if: "!cancelled() && steps.build.outcome == 'success' && runner.os == 'Linux'"
+        run: CRUCIO_TEST_OPTIONS=--self-contained $PYTHON tests/run.py $CRUCIO
       - name: Integer arithmetic
         if: "!cancelled() && steps.build.outcome == 'success'"
         run: $PYTHON tests/arithmetic.py $CRUCIO 150

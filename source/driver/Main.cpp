@@ -47,6 +47,7 @@ constexpr std::string_view usage =
     "  --target <name>  system to build for: x86_64 or aarch64, and linux, macos,\n"
     "                   windows or none, as in aarch64-linux\n"
     "  --project <dir>  use the project in this folder\n"
+    "  --self-contained  use nothing from the system, not even its C library\n"
     "  --sysroot <dir>  where the C library of that system is\n"
     "  --linker-script <path>  says where everything goes in memory\n"
     "\n"

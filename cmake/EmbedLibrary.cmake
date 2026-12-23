@@ -19,6 +19,7 @@ endfunction()
 function(embed_library output)
   quote_file("${CMAKE_CURRENT_SOURCE_DIR}/runtime/windows.c" runtime)
   quote_file("${CMAKE_CURRENT_SOURCE_DIR}/runtime/bare.c" bare)
+  quote_file("${CMAKE_CURRENT_SOURCE_DIR}/runtime/linux.c" linux)
   quote_file("${CMAKE_CURRENT_SOURCE_DIR}/library/core.cru" core)
   file(GLOB_RECURSE modules RELATIVE "${CMAKE_CURRENT_SOURCE_DIR}/library" CONFIGURE_DEPENDS
     "${CMAKE_CURRENT_SOURCE_DIR}/library/std/*.cru")
@@ -36,6 +37,7 @@ namespace crucio {
 
 const char* const windowsRuntime = @runtime@;
 const char* const bareRuntime = @bare@;
+const char* const linuxRuntime = @linux@;
 const char* const coreSource = @core@;
 const LibraryModule libraryModules[] = {
 @all@    {nullptr, nullptr}};

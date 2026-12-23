@@ -7,9 +7,14 @@
 #include <clang/Driver/Driver.h>
 #include <clang/Driver/Job.h>
 #include <clang/Frontend/CompilerInstance.h>
+#include <clang/Frontend/FrontendActions.h>
 #include <clang/Frontend/TextDiagnosticPrinter.h>
+#include <llvm/IR/LLVMContext.h>
+#include <llvm/IR/Module.h>
+#include <llvm/Support/MemoryBuffer.h>
 #include <llvm/Support/Path.h>
 #include <llvm/Support/raw_ostream.h>
+#include <llvm/Target/TargetMachine.h>
 
 namespace crucio {
 
@@ -18,9 +23,33 @@ bool isCppSource(const std::string& path) {
     return ending == ".cpp" || ending == ".cc" || ending == ".cxx";
 }
 
-bool isCSource(const std::string& path) { return llvm::sys::path::extension(path) == ".c" || isCppSource(path); }
+bool isAssembly(const std::string& path) {
+    const llvm::StringRef ending = llvm::sys::path::extension(path);
+    return ending == ".s" || ending == ".S";
+}
+
+bool isCSource(const std::string& path) {
+    return llvm::sys::path::extension(path) == ".c" || isCppSource(path) || isAssembly(path);
+}
 
 namespace {
+
+/// Makes an object file out of assembly. `text` has gone through the
+/// preprocessor.
+bool assemble(const std::string& text, const std::string& name, const std::string& triple, const std::string& output, std::string& messages) {
+    TargetOptions options;
+    options.triple = triple;
+    const std::unique_ptr<llvm::TargetMachine> target = createTarget(options, messages);
+    if (target == nullptr) {
+        return false;
+    }
+    llvm::LLVMContext context;
+    llvm::Module module(name, context);
+    module.setTargetTriple(target->getTargetTriple());
+    module.setDataLayout(target->createDataLayout());
+    module.setModuleInlineAsm(text);
+    return writeObject(module, *target, output, messages);
+}
 
 /// Compiles `source`, which may be one of `extraFiles` in the virtual folder.
 bool compileFile(const std::string& source, const COptions& options, const std::vector<std::string>& flags,
@@ -31,8 +60,11 @@ bool compileFile(const std::string& source, const COptions& options, const std::
     if (isCppSource(source)) {
         arguments.push_back("-std=c++23"); // The default is older for Windows.
     }
-    arguments.insert(arguments.end(),
-                     {"-ffunction-sections", "-fdata-sections", "-c", source, "-o", output});
+    if (isAssembly(source)) {
+        arguments.insert(arguments.end(), {"-E", "-P", "-x", "assembler-with-cpp", source});
+    } else {
+        arguments.insert(arguments.end(), {"-ffunction-sections", "-fdata-sections", "-c", source, "-o", output});
+    }
     std::vector<const char*> pointers;
     for (const std::string& argument : arguments) {
         pointers.push_back(argument.c_str());
@@ -43,7 +75,15 @@ bool compileFile(const std::string& source, const COptions& options, const std::
     clang::TextDiagnosticPrinter printer(stream, diagnosticOptions);
     const auto diagnostics = llvm::makeIntrusiveRefCnt<clang::DiagnosticsEngine>(
         llvm::makeIntrusiveRefCnt<clang::DiagnosticIDs>(), diagnosticOptions, &printer, false);
-    const auto files = createFileSystem(extraFiles);
+    const auto files = createFileSystem(options, extraFiles);
+    if (source.ends_with(".s")) { // Only `.S` has directives for the preprocessor.
+        const auto text = files->getBufferForFile(source);
+        if (!text) {
+            stream << "cannot read '" << source << "'\n";
+            return false;
+        }
+        return assemble((*text)->getBuffer().str(), source, options.triple, output, messages);
+    }
     clang::driver::Driver driver(arguments[0], options.triple, *diagnostics, "crucio", files);
     const std::unique_ptr<clang::driver::Compilation> compilation(driver.BuildCompilation(pointers));
     if (compilation == nullptr || compilation->containsError() || diagnostics->hasErrorOccurred()) {
@@ -63,15 +103,37 @@ bool compileFile(const std::string& source, const COptions& options, const std::
         clang::CompilerInstance compiler(std::move(invocation));
         compiler.setVirtualFileSystem(files);
         compiler.createDiagnostics(&printer, false);
+        if (isAssembly(source)) {
+            compiler.getFrontendOpts().OutputFile = output;
+            clang::PrintPreprocessedAction print;
+            if (!compiler.ExecuteAction(print)) {
+                return false;
+            }
+            continue;
+        }
         clang::EmitObjAction emit;
         if (!compiler.ExecuteAction(emit)) {
             return false;
         }
     }
-    return true;
+    if (!isAssembly(source)) {
+        return true;
+    }
+    // The text is where the object file goes now.
+    const auto text = llvm::MemoryBuffer::getFile(output);
+    if (!text) {
+        stream << "cannot read '" << output << "'\n";
+        return false;
+    }
+    return assemble((*text)->getBuffer().str(), source, options.triple, output, messages);
 }
 
 } // namespace
+
+bool compileInternal(const std::string& source, const COptions& options, const std::vector<std::string>& flags,
+                     const std::string& output, std::string& messages) {
+    return compileFile(std::string(virtualFolder) + "/" + source, options, flags, output, messages);
+}
 
 bool compileC(const std::string& source, const COptions& options, const TargetOptions& target,
               const std::string& output, std::string& messages) {
