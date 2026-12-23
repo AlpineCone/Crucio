@@ -1133,8 +1133,18 @@ crucio build --target x86_64-windows --kind shared-library
 The first targets are `x86_64` and `aarch64`, each for `linux`, `macos` and `windows`. The project file can list several, and one command then builds them all.
 
 - Compile-time code sees the target's sizes, layout and `target` value, never those of the machine that is building.
-- Pure Crucio programs need no system files. The compiler carries what it needs to link against each operating system.
-- C and C++ files need the target's system headers and libraries. `--sysroot` says where they are. Apple's and Microsoft's licenses do not allow shipping theirs with the compiler.
+- Programs need no files of the target's system. If there are none, or with `--self-contained`, the compiler uses what it brings along:
+
+| Target | What programs are linked with | What they need where they run |
+|---|---|---|
+| Linux | musl, inside of the program | nothing, any Linux works |
+| Windows | mingw-w64 | Windows 10 or newer |
+| macOS | the names in the library of the system | macOS 12 or newer |
+
+- The compiler compiles musl and mingw-w64 itself the first time they are needed, which takes a few seconds, and keeps the result in the user's folder for such files.
+- C files and `import c` work the same way for Linux and Windows, with the headers of musl and mingw-w64. For macOS they need Apple's headers, whose license does not allow shipping them.
+- `--sysroot` says where the headers and libraries of a system are, to use those instead. C++ files always need the C++ library of a system, and so does a shared library for Linux.
+- Files of a program can also be assembly: `.s`, or `.S` with the preprocessor of C.
 - `crucio run` for another target stops after building, unless `--runner` names an emulator. `crucio test` needs one. Longer names of targets, such as `aarch64-unknown-linux-musl`, work as well.
 
 ### 17.3 Packages

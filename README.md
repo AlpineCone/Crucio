@@ -29,14 +29,15 @@ The compiler builds and runs programs. What works so far:
 - Errors with `try`, `catch` and `fail`
 - The `debug`, `release-safe` and `release-fast` modes, with checks for overflow, bounds, division, shifts and casts
 - `float128` on Linux only, because other systems lack the functions it needs
-- Executables and shared libraries for the system it runs on, and static libraries and object files for Linux, macOS and Windows on x86-64 and ARM64. Libraries come with a C header
-
+- Executables, static and shared libraries and object files for Linux, macOS and Windows on x86-64 and ARM64, from any of them. Libraries come with a C header
+- Programs for Linux and Windows, also with C files, without anything of the system: `crucio build --target aarch64-linux`
+- Projects with a `project.cru`, several outputs and packages from git
 - Vectors, unions, functions that build types, inline assembly and volatile access
 - Structs, unions and vectors by value between C and Crucio, also in callbacks, and the bit-fields of C
 - Programs without an operating system, with `--linker-script`
 - Debug information with types and variables, for GDB, LLDB and Visual Studio
 
-These parts of the reference are still missing: `crucio format` and `crucio doc`, thread sanitizer builds, and linking for another system without its libraries.
+These parts of the reference are still missing: `crucio format` and `crucio doc`, and thread sanitizer builds.
 
 From C headers, `long double` on x86-64, atomic types and function pointers with `...` cannot be used yet.
 
@@ -50,7 +51,7 @@ cmake --build build
 build/crucio run tests/programs/basics.cru
 ```
 
-Without the package the result can only check syntax. Linking a program needs the C library of the system: on Linux the `libc6-dev` and `gcc` packages, on macOS the Xcode command line tools, and on Windows the C++ build tools of Visual Studio.
+Without the package the result can only check syntax. Linking uses the C library of the system if its files are there: on Linux those of the packages `libc6-dev` and `gcc`, on macOS the Xcode command line tools, and on Windows the C++ build tools of Visual Studio. Otherwise the compiler uses its own, which are musl for Linux and mingw-w64 for Windows. Their licenses are in the archives in `runtime/`.
 
 On Windows, give the first command the folder with forward slashes, build with `cmake --build build --config Release`, and find the compiler at `build/Release/crucio.exe`.
 

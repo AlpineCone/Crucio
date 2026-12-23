@@ -156,6 +156,7 @@ bool hasSystemLibrary(const llvm::Triple& triple) {
     clang::DiagnosticOptions options;
     clang::DiagnosticsEngine diagnostics(llvm::makeIntrusiveRefCnt<clang::DiagnosticIDs>(), options, &ignore, false);
     clang::driver::Driver driver("clang", triple.str(), diagnostics);
+    driver.setCheckInputsExist(false); // It would not work out a command otherwise.
     // The names stay as they are here if there are no such files.
     const std::unique_ptr<clang::driver::Compilation> compilation(driver.BuildCompilation({"clang", "-pie", "program.o"}));
     int found = 0;
