@@ -599,6 +599,10 @@ void showCode(*var Window window, *var widgets.Interface ui, *var workbench.Work
     {
         useSuggestionKeys(ui, bench);
     }
+    if (ui.focused == 0 && ui.hasKey(sdl.SDLK_TAB) && file.goToNextStop())
+    {
+        _ = ui.takeKey(sdl.SDLK_TAB);
+    }
     var typed = '\0';
     if (ui.typedText.length() > 0)
     {
@@ -1189,18 +1193,34 @@ void findFitting(*var workbench.Workbench bench, *var collections.List<usize> fi
         return;
     }
     val typed = file.document.text()[bench.suggestionStart..cursor];
-    for (wantsStart in [true, false])
+    for (wanted in 0..4)
     {
         for (i, *suggestion in helper.suggestions.items())
         {
-            val label = suggestion.label();
-            val isStart = label.length >= typed.length && texts.isEqualIgnoringAsciiCase(label[..typed.length], typed);
-            if (isStart == wantsStart && (isStart || containsIgnoringCase(label, typed)))
+            if (distanceOf(suggestion.label(), typed) == wanted)
             {
                 fitting.append(i);
             }
         }
     }
+}
+
+/// How far a name is from what was typed. 0 is the same, and 4 has nothing to do with it.
+int32 distanceOf(string label, string typed)
+{
+    if (label == typed)
+    {
+        return 0;
+    }
+    if (texts.startsWith(label, typed))
+    {
+        return 1;
+    }
+    if (label.length >= typed.length && texts.isEqualIgnoringAsciiCase(label[..typed.length], typed))
+    {
+        return 2;
+    }
+    return if (containsIgnoringCase(label, typed)) 3 else 4;
 }
 
 bool containsIgnoringCase(string text, string wanted)

@@ -480,6 +480,18 @@ pub resource struct Interface
         return isDone;
     }
 
+    pub bool hasKey(*self, uint32 code)
+    {
+        for (key in self.keys.items())
+        {
+            if (key.code == code)
+            {
+                return true;
+            }
+        }
+        return false;
+    }
+
     /// Takes one key out of those that were pressed, if it is there.
     pub bool takeKey(*var self, uint32 code)
     {

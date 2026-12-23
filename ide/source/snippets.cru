@@ -1,0 +1,85 @@
+// Suggestions with places to fill in, such as 'if (${1:condition})'. Tab goes from
+// one place to the next.
+
+import std.collections;
+import std.texts;
+
+/// A place to fill in. The one with the number 0 comes last.
+pub struct Stop
+{
+    pub usize number;
+    pub usize start;
+    pub usize end;
+}
+
+/// Writes the code of a suggestion, and finds the places in it. Every line but the
+/// first one is indented as well.
+pub void expandSnippet(string snippet, string indentation, *var texts.TextBuilder code, *var collections.List<Stop> stops)
+{
+    var usize position = 0;
+    while (position < snippet.length)
+    {
+        val letter = snippet[position];
+        position += 1;
+        if (letter != '$' || position == snippet.length)
+        {
+            code.writeText(snippet[position - 1..position]);
+            if (letter == '\n')
+            {
+                code.writeText(indentation);
+            }
+            continue;
+        }
+        val hasText = snippet[position] == '{';
+        if (hasText)
+        {
+            position += 1;
+        }
+        val numberStart = position;
+        while (position < snippet.length && texts.isAsciiDigit(snippet[position]))
+        {
+            position += 1;
+        }
+        val number = texts.readInteger<usize>(snippet[numberStart..position]) catch (_) 0;
+        val start = code.length();
+        if (hasText)
+        {
+            val end = position + (texts.positionOf(snippet[position..], "}") ?? snippet.length - position);
+            if (position < end)
+            {
+                code.writeText(snippet[position + 1..end]); // Behind the colon.
+            }
+            position = if (end < snippet.length) end + 1 else end;
+        }
+        insertInOrder(stops, Stop { number = number, start = start, end = code.length() });
+    }
+}
+
+void insertInOrder(*var collections.List<Stop> stops, Stop stop)
+{
+    var index = stops.count();
+    while (index > 0 && stop.number != 0 && (stops.items()[index - 1].number == 0 || stops.items()[index - 1].number > stop.number))
+    {
+        index -= 1;
+    }
+    stops.insertAt(index, stop);
+}
+
+test "places in a suggestion"
+{
+    var code = texts.TextBuilder.create();
+    defer code.release();
+    var stops = collections.List<Stop>.create();
+    defer stops.release();
+    expandSnippet("switch (${1:value})\n{\n    ${2:.Name} => $0,\n}", "  ", &var code, &var stops);
+    expect(code.text() == "switch (value)\n  {\n      .Name => ,\n  }");
+    val found = stops.items();
+    expect(found.length == 3 && found[2].number == 0 && found[2].start == found[2].end);
+    expect(code.text()[found[0].start..found[0].end] == "value");
+    expect(code.text()[found[1].start..found[1].end] == ".Name");
+
+    code.clear();
+    stops.clear();
+    expandSnippet("add($0)", "", &var code, &var stops);
+    expect(code.text() == "add()" && stops.items()[0].start == 4);
+}

@@ -9,6 +9,7 @@ import documents;
 import highlighting;
 import icons;
 import problems;
+import snippets;
 import theme;
 import widgets;
 
@@ -28,10 +29,49 @@ pub resource struct OpenFile
     pub bool showsCursor = true;
     /// Lines from here to there stay selected as a whole while the mouse moves.
     documents.Range pressedRange = documents.Range { start = 0, end = 0 };
+    /// The places of a suggestion that are not filled in yet. They count from the
+    /// end of the file, which does not change while something in front of them does.
+    collections.List<snippets.Stop> stops;
+    /// Where that suggestion starts, and how much follows it.
+    usize filledStart = 0;
+    usize filledRest = 0;
 
     pub Self create(documents.Document document)
     {
-        return Self { document = document, highlights = collections.List<highlighting.Highlight>.create() };
+        return Self { document = document, highlights = collections.List<highlighting.Highlight>.create(), stops = collections.List<snippets.Stop>.create() };
+    }
+
+    /// Goes to the first place of a suggestion that was just written.
+    pub void fillIn(*var self, []snippets.Stop stops, usize start, usize length)
+    {
+        self.stops.clear();
+        val textLength = self.document.text().length;
+        for (stop in stops)
+        {
+            self.stops.append(snippets.Stop { number = stop.number, start = textLength - start - stop.start, end = textLength - start - stop.end });
+        }
+        self.filledStart = start;
+        self.filledRest = textLength - start - length;
+        _ = self.goToNextStop();
+    }
+
+    /// Returns false if there is none, or if people went on somewhere else.
+    pub bool goToNextStop(*var self)
+    {
+        val textLength = self.document.text().length;
+        val isInside = self.document.cursor >= self.filledStart && self.document.cursor + self.filledRest <= textLength;
+        if (!isInside)
+        {
+            self.stops.clear();
+        }
+        if (self.stops.isEmpty())
+        {
+            return false;
+        }
+        val stop = unsafe self.stops.removeAt(0);
+        self.document.select(documents.Range { start = textLength - stop.start, end = textLength - stop.end });
+        self.showsCursor = true;
+        return true;
     }
 
     /// What the letter in front of a position belongs to.
@@ -48,6 +88,7 @@ pub resource struct OpenFile
     {
         self.document.release();
         self.highlights.release();
+        self.stops.release();
     }
 }
 

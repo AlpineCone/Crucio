@@ -12,6 +12,7 @@ import editor;
 import fileTree;
 import problems;
 import settings;
+import snippets;
 import theme;
 import c "SDL3/SDL.h" as sdl;
 
@@ -824,49 +825,30 @@ pub resource struct Workbench
         val document = &var file.document;
         var code = texts.TextBuilder.create();
         defer code.release();
-        var ?usize cursor = null;
+        var stops = collections.List<snippets.Stop>.create();
+        defer stops.release();
         // Every line of a longer one is indented like the first one.
         val line = document.lineText(document.lineOf(self.suggestionStart));
         val indentation = assistant.copyOf(line[..line.length - texts.trimSpacesAtStart(line).length]);
         defer indentation.release();
-        var isFirst = true;
-        for (part in texts.split(suggestion.code(), "\n"))
-        {
-            if (!isFirst)
-            {
-                code.writeText("\n");
-                code.writeText(indentation.text());
-            }
-            isFirst = false;
-            val split = texts.splitAtFirst(part, "$0");
-            if (split != null)
-            {
-                code.writeText(split.before);
-                cursor = code.length();
-                code.writeText(split.after);
-            }
-            else
-            {
-                code.writeText(part);
-            }
-        }
+        snippets.expandSnippet(suggestion.code(), indentation.text(), &var code, &var stops);
         val range = documents.Range { start = self.suggestionStart, end = document.wordAt(document.cursor).end };
         // The brackets may be there already.
         val text = document.text();
         val hasBracket = range.end < text.length && text[range.end] == '(';
         val written = if (hasBracket) (texts.splitAtFirst(code.text(), "(") ?? texts.SplitText { before = code.text(), after = "" }).before else code.text();
         document.replace(range, written, false);
-        val place = cursor;
-        if (place != null && !hasBracket)
-        {
-            document.moveTo(range.start + place, false);
-        }
+        val writtenLength = written.length;
         if (suggestion.addedImport().length > 0)
         {
             val position = document.positionOf(suggestion.importPlace);
             val end = document.cursor;
             document.replace(documents.Range { start = position, end = position }, suggestion.addedImport(), true);
             document.moveTo(end + suggestion.addedImport().length, false);
+        }
+        if (!hasBracket)
+        {
+            file.fillIn(stops.items(), range.start + suggestion.addedImport().length, writtenLength);
         }
         file.showsCursor = true;
     }
