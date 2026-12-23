@@ -199,9 +199,13 @@ std::vector<std::string> commandForC(const COptions& options, const TargetOption
     return command;
 }
 
-bool compileC(const std::string& source, const COptions& options, const TargetOptions& target,
+bool compileC(const std::string& source, bool isQuiet, const COptions& options, const TargetOptions& target,
               const std::string& output, std::string& messages, std::vector<std::string>& readFiles) {
-    return compileFile(source, options, flagsFor(options, target), output, messages, {}, &readFiles);
+    std::vector<std::string> flags = flagsFor(options, target);
+    if (isQuiet) {
+        flags.push_back("-w");
+    }
+    return compileFile(source, options, flags, output, messages, {}, &readFiles);
 }
 
 bool compileRuntime(const COptions& options, const std::string& output, std::string& messages) {

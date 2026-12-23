@@ -15,6 +15,7 @@ namespace crucio {
 struct Options {
     std::string source;
     std::vector<std::string> cSources;
+    std::set<std::string> packageSources; ///< Those of them that belong to packages, whose warnings are not for the user.
     std::vector<std::string> objects; ///< Object files and libraries that exist already.
     std::string output;
     std::string header; ///< Where the C header of a library goes. Empty for next to it.

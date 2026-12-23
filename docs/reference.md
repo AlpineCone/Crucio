@@ -1188,7 +1188,7 @@ Project project = Project
 - Paths start at the folder of the project. A project without `outputs` builds one program that has its name. A program starts with `source/main.cru`, and everything else with a file that has the name of the output, unless `source` says otherwise.
 - With `targets`, one command builds the outputs for all of them. They go to `build/x86_64-linux/debug` and similar then.
 - `files` can be C, C++ and Objective-C files, object files and libraries.
-- C files are compiled on all processors at once. The results stay in the user's folder for such files, for all projects, until a file that went into them changes or nobody used them for 30 days.
+- C files are compiled on all processors at once. The results stay in the user's folder for such files, for all projects, until a file that went into them changes or nobody used them for 30 days. Warnings about C files of packages are not shown.
 - Objective-C files (`.m`, and `.mm` together with C++) are compiled with automatic reference counting. They need Apple's headers, and `libraries = ["objc"]`.
 - `frameworks = ["Cocoa"]` links frameworks of macOS, for the project or for one output. Other systems skip them.
 - An output with `hasConsole = false` does not open a console on Windows. That is for programs with windows of their own.

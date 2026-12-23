@@ -116,8 +116,8 @@ public:
         common += current.str().str() + "\n"; // Debug information has it.
     }
 
-    bool compile(const std::string& source, std::string& object, std::string& messages) {
-        const std::string record = folder + "/" + hashOf(common + source) + ".txt";
+    bool compile(const std::string& source, bool isQuiet, std::string& object, std::string& messages) {
+        const std::string record = folder + "/" + hashOf(common + (isQuiet ? "quiet\n" : "\n") + source) + ".txt";
         if (find(record, object, messages)) {
             return true;
         }
@@ -133,7 +133,7 @@ public:
         const llvm::scope_exit cleanup([&] { llvm::sys::fs::remove(unfinished); });
         const llvm::sys::TimePoint<> start = std::chrono::system_clock::now();
         std::vector<std::string> readFiles;
-        if (!compileC(source, options, target, std::string(unfinished), messages, readFiles)) {
+        if (!compileC(source, isQuiet, options, target, std::string(unfinished), messages, readFiles)) {
             return false;
         }
         const auto made = llvm::MemoryBuffer::getFile(unfinished, false, false);
@@ -236,8 +236,8 @@ private:
 
 } // namespace
 
-bool compileSources(const std::vector<std::string>& sources, const COptions& options, const TargetOptions& target,
-                    std::vector<std::string>& objects, std::string& messages) {
+bool compileSources(const std::vector<std::string>& sources, const std::set<std::string>& quiet, const COptions& options,
+                    const TargetOptions& target, std::vector<std::string>& objects, std::string& messages) {
     if (sources.empty()) {
         return true;
     }
@@ -253,7 +253,7 @@ bool compileSources(const std::vector<std::string>& sources, const COptions& opt
     std::atomic<bool> isGood = true;
     const auto work = [&] {
         for (size_t i = next++; i < sources.size() && isGood; i = next++) {
-            if (!keeper.compile(sources[i], objects[i], said[i])) {
+            if (!keeper.compile(sources[i], quiet.contains(sources[i]), objects[i], said[i])) {
                 said[i] += "crucio: '" + sources[i] + "' could not be compiled\n";
                 isGood = false;
             }

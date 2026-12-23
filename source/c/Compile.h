@@ -14,10 +14,10 @@ bool isObjectiveC(const std::string& path); ///< Also together with C++.
 bool isAssembly(const std::string& path);
 
 /// Compiles a C, C++ or Objective-C file to an object file inside this process.
-/// Returns false if that fails. `messages` gets errors and warnings, and `readFiles`
-/// the paths of the file and all headers. A shared library shows only the names that
+/// Returns false if that fails. `messages` gets errors, and warnings unless `isQuiet`.
+/// `readFiles` gets the paths of the file and all headers. A shared library shows only the names that
 /// the file itself marks for that.
-bool compileC(const std::string& source, const COptions& options, const TargetOptions& target,
+bool compileC(const std::string& source, bool isQuiet, const COptions& options, const TargetOptions& target,
               const std::string& output, std::string& messages, std::vector<std::string>& readFiles);
 
 /// What `compileC` tells Clang about every file. The same command and the same files

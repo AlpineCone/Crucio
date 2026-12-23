@@ -242,7 +242,7 @@ def packages(root):
         "project.cru": manifest.format("base", version, 'files = ["part.c"]'),
         "source/base.cru": f"extern \"C\" int32 partOfBase();\npub int32 number() {{ return {number} + unsafe partOfBase(); }}\n"
                            "test \"not ours\" { expect(false); }\n",
-        "part.c": "int partOfBase(void) { return 1000; }\n",
+        "part.c": "#warning not ours\nint partOfBase(void) { return 1000; }\n",
     }
     address = package(repositories, "base", "1.0.0", base("1.0.0", 100))
     package(repositories, "base", "v1.2.0", base("1.2.0", 120))
@@ -286,6 +286,8 @@ test "ours" { expect(base.number() == 1120); }
     expect("again", result, 0, "1120 2 1121 own")
     if "getting" in result[1]:
         problems.append("packages are fetched again")
+    if "not ours" in result[1]:
+        problems.append("warnings about C files of packages are shown")
     expect("tests of packages do not run", crucio(app, "test"), 0, "1 test, 0 failed")
 
     fetched = next((app / "build" / "packages").glob("base-1.2.0-*"))

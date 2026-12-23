@@ -300,6 +300,9 @@ private:
             const auto append = [](std::vector<std::string>& all, const std::vector<std::string>& more) {
                 std::ranges::copy_if(more, std::back_inserter(all), [&](const std::string& one) { return !std::ranges::contains(all, one); });
             };
+            if (graph.packages.size() > 1) {
+                graph.packageFiles.insert(project.files.begin(), project.files.end());
+            }
             append(graph.files, project.files);
             append(graph.includeFolders, project.includeFolders);
             append(graph.definitions, project.definitions);

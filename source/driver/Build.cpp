@@ -314,7 +314,7 @@ bool compile(Options& options, Analysis& analysis) {
     LinkOptions linking;
     std::vector<std::string> fromC;
     std::string messages;
-    const bool isGood = compileSources(options.cSources, cOptions(options), options.target, fromC, messages);
+    const bool isGood = compileSources(options.cSources, options.packageSources, cOptions(options), options.target, fromC, messages);
     std::cerr << messages;
     if (!isGood) {
         return false;
@@ -404,6 +404,7 @@ Options optionsFor(const Options& options, const ProjectGraph& graph, const Proj
     const auto append = [](std::vector<std::string>& all, const std::vector<std::string>& more) { all.insert(all.end(), more.begin(), more.end()); };
     append(made.includePaths, graph.includeFolders);
     append(made.defines, graph.definitions);
+    made.packageSources = graph.packageFiles;
     if (output.kind == OutputKind::Object && !options.target.runsTests) {
         chooseLibrary(made);
         return made; // It has only the Crucio code.
