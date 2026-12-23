@@ -1,5 +1,6 @@
 #include "backend/CodeGenerator.h"
 
+#include "backend/DebugMap.h"
 #include "c/Calls.h"
 #include "semantic/Module.h"
 
@@ -67,7 +68,7 @@ bool hasValue(const Type* type) { return !type->is(TypeKind::Void) && !type->is(
 class Generator {
 public:
     Generator(const Program& program, llvm::LLVMContext& context, llvm::TargetMachine& target, const TargetOptions& options)
-        : program(program), context(context), mode(options.mode), kind(options.kind), hasDebugInfo(options.hasDebugInfo || options.mode == BuildMode::Debug), runsTests(options.runsTests),
+        : program(program), context(context), mode(options.mode), kind(options.kind), hasDebugInfo(options.hasDebugInfo || options.mode == BuildMode::Debug), runsTests(options.runsTests), debugMap(options.debugMap),
           module(std::make_unique<llvm::Module>(program.file->path(), context)), builder(context),
           layout(target.createDataLayout()), debug(*module), calls([this](const Type* type) { return sizeOf(type); }) {
         module->setDataLayout(layout);
@@ -110,6 +111,14 @@ public:
     uint64_t fieldOffset(const Type* type, unsigned index) {
         return type->structure->hasOwnLayout ? type->structure->fields[index].offset
                                              : layout.getStructLayout(llvm::cast<llvm::StructType>(lower(type)))->getElementOffset(index).getFixedValue();
+    }
+
+    uint64_t partOffset(const Type* type, unsigned index) {
+        return layout.getStructLayout(llvm::cast<llvm::StructType>(lower(type)))->getElementOffset(index).getFixedValue();
+    }
+
+    uint64_t payloadOffset(const Type* type, const Variant& variant, unsigned item) {
+        return partOffset(type, 1) + layout.getStructLayout(payloadType(variant))->getElementOffset(item).getFixedValue();
     }
 
     std::unique_ptr<llvm::Module> run() {
@@ -168,6 +177,7 @@ private:
     OutputKind kind;
     bool hasDebugInfo;
     bool runsTests;
+    DebugMap* debugMap; ///< Set if the program is made for a debugger.
     std::unique_ptr<llvm::Module> module;
     llvm::IRBuilder<> builder;
     llvm::DataLayout layout;
@@ -195,6 +205,10 @@ private:
     std::map<const Type*, std::unique_ptr<Type>> capturingTypes;
     std::map<const Type*, llvm::Function*> forwarders;
     llvm::Function* trapFunction = nullptr;
+    llvm::GlobalVariable* siteFlags = nullptr; ///< A byte for each place where a debugger can stop.
+    llvm::AllocaInst* frame = nullptr;         ///< What a debugger knows about the call of this function.
+    uint32_t frameSlots = 0;
+    uint32_t lastVariable = DebugMap::none; ///< The latest one that can be seen at this place.
     std::map<const SourceFile*, llvm::DIFile*> debugFiles;
     std::unordered_map<const Type*, llvm::DIType*> debugTypes;
     llvm::DICompileUnit* debugUnit = nullptr;
@@ -745,6 +759,7 @@ private:
         current = &function;
         startDebugScope(function);
         setLocation(function.body->range);
+        startFrame(function);
         if (function.isNaked) {
             statement(function.body);
             builder.CreateUnreachable();
@@ -779,6 +794,8 @@ private:
         }
         statement(function.body);
         if (function.success->is(TypeKind::Void)) {
+            // The brace at the end, where people see what became of everything.
+            visit({function.body->range.end - 1, function.body->range.end});
             succeed(nullptr);
         } else {
             builder.CreateUnreachable();
@@ -871,6 +888,8 @@ private:
         current = nullptr;
         resultSlot = nullptr;
         debugScope = nullptr;
+        frame = nullptr;
+        lastVariable = DebugMap::none;
         locals.clear();
         lessAligned.clear();
         loops.clear();
@@ -882,6 +901,7 @@ private:
     }
 
     void finish() {
+        finishFrame();
         allocations->eraseFromParent();
         llvm::EliminateUnreachableBlocks(*code);
     }
@@ -903,6 +923,7 @@ private:
                 builder.CreateStore(start->getArg(1), place);
             }
         }
+        startDebugger();
         if (runsTests) {
             runTests();
             finish();
@@ -1205,10 +1226,128 @@ private:
         return debugTypes[type] = whole;
     }
 
+    // ------------------------------------------------------------ the debugger of the IDE
+
+    llvm::FunctionCallee debuggerFunction(const char* name, llvm::ArrayRef<llvm::Type*> parameters) {
+        return module->getOrInsertFunction(name, llvm::FunctionType::get(builder.getVoidTy(), parameters, false));
+    }
+
+    static constexpr uint64_t frameHead = 24; ///< The size of `Frame` in `runtime/debugger.c`.
+
+    /// Only the code of the program itself is watched, and not the standard library.
+    void startFrame(const Function& function) {
+        if (debugMap == nullptr || function.isNaked || function.module == nullptr || function.module->isLibrary) {
+            return;
+        }
+        llvm::IRBuilder<> entry(allocations);
+        frame = entry.CreateAlloca(builder.getInt8Ty());
+        frame->setAlignment(llvm::Align(8));
+        frameSlots = 0;
+        builder.CreateStore(builder.getInt32(static_cast<uint32_t>(debugMap->functions.size())), inFrame(8));
+        builder.CreateStore(builder.getInt32(static_cast<uint32_t>(debugMap->sites.size())), inFrame(12));
+        builder.CreateCall(debuggerFunction("__crucio_debug_enter", {pointerType}), {frame});
+        std::string name(function.name);
+        if (function.owner != nullptr) {
+            name = std::format("{}.{}", function.owner->name, function.name);
+        }
+        debugMap->functions.push_back({name, function.file, function.module});
+        visit(function.body->range, false);
+    }
+
+    void finishFrame() {
+        if (frame == nullptr) {
+            return;
+        }
+        frame->setAllocatedType(llvm::ArrayType::get(builder.getInt8Ty(), frameHead + uint64_t{8} * frameSlots));
+        for (BasicBlock& block : *code) {
+            if (auto* result = llvm::dyn_cast_or_null<llvm::ReturnInst>(block.getTerminator())) {
+                llvm::CallInst::Create(debuggerFunction("__crucio_debug_leave", {pointerType}), {frame}, "", result->getIterator());
+            }
+        }
+        frame = nullptr;
+    }
+
+    Value* inFrame(uint64_t offset) { return builder.CreateConstInBoundsGEP1_64(builder.getInt8Ty(), frame, offset); }
+
+    /// A place where the program can stop. Without a debugger, this makes no code.
+    void visit(SourceRange range, bool canStop = true) {
+        if (frame == nullptr) {
+            return;
+        }
+        const auto number = static_cast<uint32_t>(debugMap->sites.size());
+        debugMap->sites.push_back({current->file->lineColumn(range.begin), static_cast<uint32_t>(debugMap->functions.size() - 1), lastVariable, canStop});
+        if (!canStop) {
+            return;
+        }
+        if (siteFlags == nullptr) {
+            // How many there are is known at the end.
+            siteFlags = new llvm::GlobalVariable(*module, builder.getInt8Ty(), false, llvm::GlobalValue::ExternalLinkage, nullptr, "crucio.siteFlags");
+        }
+        setLocation(range);
+        builder.CreateStore(builder.getInt32(number), inFrame(12));
+        llvm::LoadInst* flags = builder.CreateLoad(builder.getInt8Ty(), builder.CreateConstInBoundsGEP1_64(builder.getInt8Ty(), siteFlags, number));
+        flags->setAtomic(llvm::AtomicOrdering::Monotonic);
+        BasicBlock* reached = block("reached");
+        BasicBlock* next = block("next");
+        builder.CreateCondBr(builder.CreateIsNotNull(flags), reached, next, llvm::MDBuilder(context).createUnlikelyBranchWeights());
+        builder.SetInsertPoint(reached);
+        builder.CreateCall(debuggerFunction("__crucio_debug_reached", {builder.getInt32Ty()}), {builder.getInt32(number)});
+        builder.CreateBr(next);
+        builder.SetInsertPoint(next);
+    }
+
+    /// Lets the debugger find a variable from here on.
+    void rememberVariable(const Local* local, Value* place) {
+        if (frame == nullptr || local->name.empty() || local->name == "_") {
+            return;
+        }
+        builder.CreateStore(place, inFrame(frameHead + uint64_t{8} * frameSlots));
+        debugMap->variables.push_back({std::string(local->name), local->type, frameSlots, lastVariable});
+        lastVariable = static_cast<uint32_t>(debugMap->variables.size() - 1);
+        ++frameSlots;
+    }
+
+    /// Connects the program with the debugger before it does anything else.
+    void startDebugger() {
+        if (debugMap == nullptr) {
+            return;
+        }
+        std::vector<llvm::Constant*> lines;
+        for (const DebugMap::Site& site : debugMap->sites) {
+            lines.push_back(builder.getInt32(site.place.line));
+        }
+        std::vector<llvm::Constant*> places;
+        for (const Global& global : program.globals) {
+            const auto known = globals.find(&global);
+            if (known != globals.end() && global.module != nullptr && !global.module->isLibrary && !global.isExtern && !global.isThreadLocal) {
+                debugMap->globals.push_back(&global);
+                places.push_back(known->second);
+            }
+        }
+        const auto table = [&](llvm::ArrayType* type, llvm::Constant* value, bool isConstant, const char* name) {
+            return new llvm::GlobalVariable(*module, type, isConstant, llvm::GlobalValue::InternalLinkage, value, name);
+        };
+        llvm::ArrayType* flagsType = llvm::ArrayType::get(builder.getInt8Ty(), lines.size());
+        llvm::GlobalVariable* flags = table(flagsType, llvm::ConstantAggregateZero::get(flagsType), false, "crucio.flags");
+        if (siteFlags != nullptr) {
+            siteFlags->replaceAllUsesWith(flags);
+            siteFlags->eraseFromParent();
+            siteFlags = nullptr;
+        }
+        llvm::ArrayType* linesType = llvm::ArrayType::get(builder.getInt32Ty(), lines.size());
+        llvm::ArrayType* placesType = llvm::ArrayType::get(pointerType, places.size());
+        builder.CreateCall(debuggerFunction("__crucio_debug_start", {pointerType, pointerType, builder.getInt32Ty(), pointerType, builder.getInt32Ty()}),
+                           {flags, table(linesType, llvm::ConstantArray::get(linesType, lines), true, "crucio.lines"),
+                            builder.getInt32(static_cast<uint32_t>(lines.size())),
+                            table(placesType, llvm::ConstantArray::get(placesType, places), true, "crucio.places"),
+                            builder.getInt32(static_cast<uint32_t>(places.size()))});
+    }
+
     /// Tells the debugger where a variable is. `number` counts the parameters
     /// from 1.
     void showVariable(const Local* local, Value* place, unsigned number = 0) {
         locals[local] = place;
+        rememberVariable(local, place);
         if (debugScope == nullptr || local->name.empty() || local->name == "_") {
             return;
         }
@@ -1502,6 +1641,9 @@ private:
     }
 
     void trap(SourceRange range, std::string_view message) {
+        if (debugMap != nullptr) {
+            builder.CreateCall(debuggerFunction("__crucio_debug_trap", {pointerType, sizeType}), {text(message), size(message.size())});
+        }
         const LineColumn place = current->file->lineColumn(range.begin);
         if (const Function* handler = program.trapHandler) {
             const auto slice = [&](std::string_view value) {
@@ -2172,6 +2314,7 @@ private:
         }
         for (size_t i = 0; i < expr->branches.size(); ++i) {
             const SwitchBranch& branch = expr->branches[i];
+            const uint32_t outerVariable = lastVariable;
             BasicBlock* match = block("case");
             BasicBlock* next = nullptr;
             // The checker has made sure that every value has a branch, so the
@@ -2190,7 +2333,11 @@ private:
             for (const SwitchBinding& binding : branch.bindings) {
                 bind(binding, type, subject);
             }
+            if (branch.value != nullptr) {
+                visit(branch.value->range);
+            }
             run(branch);
+            lastVariable = outerVariable;
             if (next != nullptr) {
                 builder.SetInsertPoint(next);
             }
@@ -2830,7 +2977,19 @@ private:
     // ------------------------------------------------------------ statements
 
     void statement(const Stmt* stmt) {
+        const uint32_t outerVariable = lastVariable;
+        makeStatement(stmt);
+        if (stmt->kind != StmtKind::Local) {
+            lastVariable = outerVariable;
+        }
+    }
+
+    void makeStatement(const Stmt* stmt) {
         setLocation(stmt->range);
+        // A loop stops at its condition each time, and what is deferred only when it runs.
+        if (stmt->kind != StmtKind::Block && stmt->kind != StmtKind::While && stmt->kind != StmtKind::Defer) {
+            visit(stmt->range);
+        }
         switch (stmt->kind) {
         case StmtKind::Block:
         {
@@ -2874,6 +3033,7 @@ private:
             BasicBlock* end = block("while.end");
             builder.CreateBr(test);
             builder.SetInsertPoint(test);
+            visit(stmt->range);
             Value* condition = value(stmt->value);
             builder.CreateCondBr(condition, body, end);
             builder.SetInsertPoint(body);
@@ -3394,6 +3554,14 @@ TypeLayouts::~TypeLayouts() = default;
 
 std::optional<TypeLayouts::Layout> TypeLayouts::of(const Type* type) {
     return parts->generator != nullptr && parts->hasLayout(type) ? std::optional(parts->generator->layoutOf(type)) : std::nullopt;
+}
+
+uint64_t TypeLayouts::flagOffset(const Type* type) { return parts->generator->partOffset(type, type->is(TypeKind::Result) ? 2 : 1); }
+
+uint64_t TypeLayouts::errorOffset(const Type* type) { return parts->generator->partOffset(type, 1); }
+
+uint64_t TypeLayouts::payloadOffset(const Type* type, const Variant& variant, size_t item) {
+    return parts->generator->payloadOffset(type, variant, static_cast<unsigned>(item));
 }
 
 uint64_t TypeLayouts::offsetOf(const Type* type, size_t field) { return parts->generator->fieldOffset(type, static_cast<unsigned>(field)); }

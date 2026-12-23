@@ -21,5 +21,7 @@ extern const char* const bareRuntime;
 extern const char* const macosRuntime;
 /// The text of `runtime/linux.c`.
 extern const char* const linuxRuntime;
+/// The text of `runtime/debugger.c`.
+extern const char* const debuggerRuntime;
 
 } // namespace crucio

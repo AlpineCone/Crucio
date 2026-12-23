@@ -19,6 +19,8 @@ enum class BuildMode : uint8_t {
     ReleaseFast, ///< Optimized, no checks.
 };
 
+struct DebugMap;
+
 /// What is made of a program.
 enum class OutputKind : uint8_t { Executable, StaticLibrary, SharedLibrary, Object };
 
@@ -29,6 +31,8 @@ struct TargetOptions {
     bool hasDebugInfo = false; ///< Also in the release modes. Debug builds always have it.
     bool findsRaces = false; ///< Every access to memory is watched while the program runs.
     bool runsTests = false; ///< The program runs its tests instead of `main`.
+    /// Is filled in if a debugger wants to control the program, which then has code for that.
+    DebugMap* debugMap = nullptr;
 };
 
 /// Whether programs for this target run without an operating system.
@@ -67,6 +71,12 @@ public:
     std::optional<Layout> of(const Type* type);
     /// Where a field of a struct begins. Only for a type with a layout.
     uint64_t offsetOf(const Type* type, size_t field);
+    /// Where the flag of an optional or of a result is, for one that has one.
+    uint64_t flagOffset(const Type* type);
+    /// Where the error of a result is.
+    uint64_t errorOffset(const Type* type);
+    /// Where data of a variant is in an enum.
+    uint64_t payloadOffset(const Type* type, const Variant& variant, size_t item);
 
 private:
     struct Parts;

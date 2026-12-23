@@ -1,0 +1,18 @@
+import std.atomics;
+import std.threads;
+
+var atomics.Atomic<int32> visitors = atomics.Atomic<int32>.fromValue(0);
+
+void main()
+{
+    threads.runForEachIndex(4, void(usize i)
+    {
+        _ = atomics.addAtomically(&var visitors, cast<int32>(i));
+    });
+    var rounds = 0;
+    var isRunning = true;
+    while (isRunning)
+    {
+        rounds = 1;
+    }
+}

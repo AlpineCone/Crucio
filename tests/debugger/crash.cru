@@ -1,0 +1,10 @@
+void main()
+{
+    var number = 1;
+    unsafe
+    {
+        val nowhere = bitCast<*var int32>(cast<usize>(16));
+        *nowhere = 5;
+    }
+    number += 1;
+}

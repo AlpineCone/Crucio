@@ -1,0 +1,13 @@
+import std.console;
+
+int32 pick([]int32 items, usize position)
+{
+    return items[position];
+}
+
+void main()
+{
+    val items = [1, 2, 3];
+    console.printLine("first");
+    console.printLine("{pick(items[..], 7)}");
+}

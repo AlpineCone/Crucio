@@ -1,5 +1,6 @@
 #include "driver/Build.h"
 
+#include "backend/DebugMap.h"
 #include "backend/Linker.h"
 #include "c/ExportHeader.h"
 #include "driver/Analysis.h"
@@ -234,8 +235,7 @@ std::string defaultHeader(const std::string& output, const llvm::Triple& triple)
 std::string testedName(const Function* test) { return test->file->path() + " " + test->module->name; }
 
 /// Builds one program. `options.output` must be set.
-bool compile(Options& options) {
-    Analysis analysis;
+bool compile(Options& options, Analysis& analysis) {
     if (!analyze(options, analysis)) {
         return false;
     }
@@ -314,7 +314,8 @@ bool compile(Options& options) {
     // One for the Crucio code, one for each C file, and one for the runtime.
     const bool needsRuntime = target->getTargetTriple().isWindowsMSVCEnvironment() || !program.target.hasSystem() ||
                               (target->getTargetTriple().isMacOSX() && !(options.cSources.empty() && options.objects.empty()));
-    const size_t made = 1 + options.cSources.size() + (needsRuntime ? 1 : 0);
+    const bool hasDebugger = options.target.debugMap != nullptr;
+    const size_t made = 1 + options.cSources.size() + (needsRuntime ? 1 : 0) + (hasDebugger ? 1 : 0);
     const llvm::scope_exit cleanup([&] {
         for (size_t i = 0; i < made && i < linking.objects.size(); ++i) {
             llvm::sys::fs::remove(linking.objects[i]);
@@ -342,8 +343,14 @@ bool compile(Options& options) {
     }
     if (needsRuntime) {
         std::string messages;
-        if (!compileRuntime(cOptions(options), linking.objects.back(), messages)) {
+        if (!compileRuntime(cOptions(options), linking.objects[1 + options.cSources.size()], messages)) {
             return fail("the runtime could not be compiled\n" + messages);
+        }
+    }
+    if (hasDebugger) {
+        std::string messages;
+        if (!compileDebugger(cOptions(options), linking.objects.back(), messages)) {
+            return fail("the debugger could not be compiled\n" + messages);
         }
     }
     linking.objects.insert(linking.objects.end(), options.objects.begin(), options.objects.end());
@@ -377,6 +384,11 @@ bool compile(Options& options) {
 }
 
 /// Prints how to get a project if there is none.
+bool compile(Options& options) {
+    Analysis analysis;
+    return compile(options, analysis);
+}
+
 bool openProject(const Options& options, const TargetOptions& target, ProjectGraph& graph) {
     const std::filesystem::path start = options.projectFolder.empty() ? "." : options.projectFolder;
     const std::optional<std::filesystem::path> folder = findProject(start);
@@ -424,13 +436,14 @@ Options optionsFor(const Options& options, const ProjectGraph& graph, const Proj
 }
 
 /// Builds one output, below the folder `build` of the project.
-bool buildOutput(Options& made, const ProjectGraph& graph, const ProjectOutput& output) {
+bool buildOutput(Options& made, const ProjectGraph& graph, const ProjectOutput& output, Analysis& analysis) {
     const llvm::Triple triple(tripleOf(made));
     std::filesystem::path folder = graph.project.folder / "build";
     if (!made.targetName.empty()) {
         folder /= made.targetName;
     }
-    folder /= made.target.mode == BuildMode::Debug ? "debug" : made.target.mode == BuildMode::ReleaseSafe ? "release-safe" : "release-fast";
+    folder /= made.target.debugMap != nullptr           ? "debugger"
+              : made.target.mode == BuildMode::Debug ? "debug" : made.target.mode == BuildMode::ReleaseSafe ? "release-safe" : "release-fast";
     std::error_code failure;
     std::filesystem::create_directories(folder, failure);
     if (failure) {
@@ -440,7 +453,12 @@ bool buildOutput(Options& made, const ProjectGraph& graph, const ProjectOutput& 
     if (made.makesLibrary()) {
         made.header = defaultHeader(made.output, triple);
     }
-    return compile(made);
+    return compile(made, analysis);
+}
+
+bool buildOutput(Options& made, const ProjectGraph& graph, const ProjectOutput& output) {
+    Analysis analysis;
+    return buildOutput(made, graph, output, analysis);
 }
 
 int buildProject(const Options& options) {
@@ -681,10 +699,10 @@ int runProgram(const Options& options) {
     return result;
 }
 
-int runProject(Options& options) {
-    ProjectGraph graph;
+/// Builds the program of a project that the arguments name, or the only one. Afterwards `options` has what was built.
+bool buildProgram(Options& options, ProjectGraph& graph, Analysis& analysis) {
     if (!openProject(options, options.target, graph)) {
-        return 1;
+        return false;
     }
     std::vector<const ProjectOutput*> programs;
     for (const ProjectOutput& output : graph.project.outputs) {
@@ -699,11 +717,26 @@ int runProject(Options& options) {
         arguments.erase(arguments.begin());
     }
     if (programs.size() != 1) {
-        fail(programs.empty() ? "the project builds no program" : "the project builds several programs, so give the name of one");
-        return 1;
+        return fail(programs.empty() ? "the project builds no program" : "the project builds several programs, so give the name of one");
     }
-    Options made = optionsFor(options, graph, *programs[0]);
-    return buildOutput(made, graph, *programs[0]) ? runProgram(made) : 1;
+    options = optionsFor(options, graph, *programs[0]);
+    return buildOutput(options, graph, *programs[0], analysis);
+}
+
+int runProject(Options& options) {
+    ProjectGraph graph;
+    Analysis analysis;
+    return buildProgram(options, graph, analysis) ? runProgram(options) : 1;
+}
+
+/// A new file for a program that is built only to run it.
+bool makeTemporaryProgram(const llvm::Triple& triple, std::string& path) {
+    llvm::SmallString<128> made;
+    if (llvm::sys::fs::createTemporaryFile("crucio-run", triple.isOSWindows() ? "exe" : "", made)) {
+        return fail("cannot make a temporary file");
+    }
+    path = std::string(made);
+    return true;
 }
 
 int build(const std::vector<std::string>& arguments, bool runs) {
@@ -729,14 +762,50 @@ int build(const std::vector<std::string>& arguments, bool runs) {
         return compile(options) ? 0 : 1;
     }
 
-    llvm::SmallString<128> path;
-    if (llvm::sys::fs::createTemporaryFile("crucio-run", triple.isOSWindows() ? "exe" : "", path)) {
-        fail("cannot make a temporary file");
+    if (!makeTemporaryProgram(triple, options.output)) {
         return 1;
     }
-    const llvm::scope_exit cleanup([&] { llvm::sys::fs::remove(path); });
-    options.output = std::string(path);
+    const llvm::scope_exit cleanup([&] { llvm::sys::fs::remove(options.output); });
     return compile(options) ? runProgram(options) : 1;
 }
+
+struct DebuggedProgram::Parts {
+    Options options;
+    ProjectGraph graph;
+    Analysis analysis;
+    DebugMap map;
+    bool isTemporary = false;
+};
+
+DebuggedProgram::DebuggedProgram() : parts(std::make_unique<Parts>()) {}
+
+DebuggedProgram::~DebuggedProgram() {
+    if (parts->isTemporary) {
+        llvm::sys::fs::remove(parts->options.output);
+    }
+}
+
+bool DebuggedProgram::build(const std::vector<std::string>& arguments) {
+    Options& options = parts->options;
+    if (!parseOptions(arguments, true, options)) {
+        return false;
+    }
+    const llvm::Triple triple(tripleOf(options));
+    if (options.target.mode != BuildMode::Debug || !options.targetName.empty()) {
+        return fail("the debugger needs a program in debug mode, and for this system");
+    }
+    options.target.debugMap = &parts->map;
+    if (options.source.empty()) {
+        return buildProgram(options, parts->graph, parts->analysis);
+    }
+    parts->isTemporary = makeTemporaryProgram(triple, options.output);
+    return parts->isTemporary && compile(options, parts->analysis);
+}
+
+const std::string& DebuggedProgram::path() const { return parts->options.output; }
+const std::vector<std::string>& DebuggedProgram::arguments() const { return parts->options.programArguments; }
+const Program& DebuggedProgram::program() const { return parts->analysis.program; }
+const DebugMap& DebuggedProgram::map() const { return parts->map; }
+const TargetOptions& DebuggedProgram::target() const { return parts->options.target; }
 
 } // namespace crucio

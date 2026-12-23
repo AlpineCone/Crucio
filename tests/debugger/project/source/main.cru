@@ -1,0 +1,18 @@
+import settings;
+import std.console;
+import std.processes;
+
+extern "C"
+{
+    int32 addInC(int32 a, int32 b);
+}
+
+int32 main()
+{
+    var arguments = processes.programArguments();
+    defer arguments.release();
+    settings.width += 10;
+    val sum = unsafe addInC(settings.half(), 1);
+    console.printLine("{sum} {arguments.count()}");
+    return 3;
+}

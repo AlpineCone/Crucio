@@ -114,6 +114,9 @@ jobs:
       - name: Language server
         if: "!cancelled() && steps.build.outcome == 'success'"
         run: $PYTHON tests/languageServer.py $CRUCIO ${{ matrix.name == 'Linux with sanitizers' && '15' || '60' }}
+      - name: Debugger
+        if: "!cancelled() && steps.build.outcome == 'success'"
+        run: $PYTHON tests/debugger.py $CRUCIO
       - name: Style of files
         if: "!cancelled() && steps.build.outcome == 'success'"
         run: $PYTHON tests/formats.py $CRUCIO

@@ -26,4 +26,7 @@ bool compileInternal(const std::string& source, const COptions& options, const s
 /// lacks, or that programs for macOS or without an operating system need.
 bool compileRuntime(const COptions& options, const std::string& output, std::string& messages);
 
+/// Compiles the part of the debugger that becomes a part of the program.
+bool compileDebugger(const COptions& options, const std::string& output, std::string& messages);
+
 } // namespace crucio

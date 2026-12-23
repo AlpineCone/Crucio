@@ -167,4 +167,9 @@ bool compileRuntime(const COptions& options, const std::string& output, std::str
     return compileFile(std::string(virtualFolder) + "/runtime.c", options, {"-O2"}, output, messages, {{"runtime.c", text}});
 }
 
+bool compileDebugger(const COptions& options, const std::string& output, std::string& messages) {
+    return compileFile(std::string(virtualFolder) + "/debugger.c", options, {"-O2", "-fno-stack-protector"}, output, messages,
+                       {{"debugger.c", debuggerRuntime}});
+}
+
 } // namespace crucio

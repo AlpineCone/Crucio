@@ -65,9 +65,9 @@ bool moveToRecycleBin(string path)
         text.appendReplaced(path, "/", "\\");
         // The list of files ends with two zeros, and the space behind the text has only zeros.
         val wide = operatingSystem.WideText.fromText(text.text()) catch (_) return false;
-        val delete = 3;
+        uint32 delete = 3;
         // Without questions and progress: silent, no confirmation, allow undo, no messages about errors.
-        val options = 0x0004 | 0x0010 | 0x0040 | 0x0400;
+        uint16 options = 0x0004 | 0x0010 | 0x0040 | 0x0400;
         var work = ShellWork { kind = delete, from = wide.pointer(), options = options };
         return unsafe SHFileOperationW(&var work) == 0 && work.wasStopped == 0;
     }

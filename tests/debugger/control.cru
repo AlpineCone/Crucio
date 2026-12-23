@@ -1,0 +1,64 @@
+import std.console;
+
+struct Pair<T>
+{
+    T first;
+    T second;
+}
+
+T larger<T : Ordered>(T a, T b)
+{
+    if (b.isLessThan(&a))
+    {
+        return a;
+    }
+    return b;
+}
+
+usize countWhere([]int32 items, capturing bool(int32) isWanted)
+{
+    var count = cast<usize>(0);
+    for (item in items)
+    {
+        if (isWanted(item))
+        {
+            count += 1;
+        }
+    }
+    return count;
+}
+
+int32 depthOf(int32 n)
+{
+    if (n == 0)
+    {
+        return 0;
+    }
+    return 1 + depthOf(n - 1);
+}
+
+void main()
+{
+    val numbers = [5, 2, 9, 4];
+    val limit = 4;
+    val large = countWhere(numbers[..], bool(int32 item)
+    {
+        return item > limit;
+    });
+    val whole = larger(3, 8);
+    val real = larger(2.5, 1.5);
+    var i = 0;
+    while (i < 100)
+    {
+        i += 1;
+    }
+    val pair = Pair<bool> { first = true, second = false };
+    val depth = depthOf(3);
+    console.printLine("{large} {whole} {real} {i} {pair.first} {depth}");
+    while (true)
+    {
+        val line = console.readLine() ?? break;
+        defer line.release();
+        console.printLine("you wrote {line.text()}");
+    }
+}

@@ -1,0 +1,6 @@
+pub var int32 width = 640;
+
+pub int32 half()
+{
+    return width / 2;
+}

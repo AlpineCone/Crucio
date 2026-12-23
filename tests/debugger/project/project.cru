@@ -1,0 +1,5 @@
+Project project = Project
+{
+    name = "debugged",
+    outputs = [Output { name = "debugged", files = ["helper.c"] }],
+};

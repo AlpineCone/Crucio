@@ -1,0 +1,82 @@
+import std.collections;
+import std.console;
+
+enum Color
+{
+    Red,
+    Green,
+}
+
+enum Shape
+{
+    Circle(float64 radius),
+    Box(int32 width, int32 height),
+    Empty,
+}
+
+struct Point
+{
+    int32 x;
+    int32 y;
+
+    int32 sum(*self)
+    {
+        return self.x + self.y;
+    }
+}
+
+var int32 counter = 5;
+
+int32 twice(int32 number)
+{
+    val result = number * 2;
+    return result;
+}
+
+int32 factorial(int32 n)
+{
+    if (n < 2)
+    {
+        return 1;
+    }
+    return n * factorial(n - 1);
+}
+
+void main()
+{
+    val whole = -42;
+    val real = 2.5;
+    val letter = 'é';
+    val isGood = true;
+    val text = "say \"hi\"\n";
+    val color = Color.Green;
+    val shape = Shape.Box(3, 4);
+    val point = Point { x = 1, y = 2 };
+    val pointer = &point;
+    ?int32 nothing = null;
+    ?int32 something = 7;
+    [3]int32 row = [10, 20, 30];
+    var list = collections.List<int32>.create();
+    defer list.release();
+    list.append(1);
+    list.append(2);
+    var ages = collections.Map<string, int32>.create();
+    defer ages.release();
+    ages.set("Ada", 36);
+    var total = 0;
+    for (i in 0..5)
+    {
+        total += twice(i); // in the loop
+    }
+    total += point.sum();
+    switch (shape)
+    {
+        .Circle(radius) => console.printLine("{radius}"),
+        .Box(width, height) =>
+        {
+            console.printLine("{width * height}");
+        }
+        .Empty => {},
+    }
+    console.printLine("{total} {factorial(4)} {counter} {whole}");
+}

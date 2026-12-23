@@ -83,6 +83,9 @@ if(LLVMClangStatic_FOUND)
     source/c/Calls.cpp
     source/c/ExportHeader.cpp
     source/comptime/Interpreter.cpp
+    source/debugger/Adapter.cpp
+    source/debugger/Control.cpp
+    source/debugger/Values.cpp
     source/driver/Analysis.cpp
     source/driver/Build.cpp
     source/driver/Documentation.cpp
@@ -100,6 +103,7 @@ if(LLVMClangStatic_FOUND)
     source/server/Explanations.cpp
     source/server/LanguageServer.cpp
     source/server/Keywords.cpp
+    source/server/Messages.cpp
     source/server/Suggestions.cpp
     source/server/Workspace.cpp)
   foreach(library IN ITEMS crucioClang crucioBackend)

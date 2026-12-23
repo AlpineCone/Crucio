@@ -4,6 +4,7 @@
 #include "text/Diagnostics.h"
 
 #ifdef CRUCIO_HAS_BACKEND
+#include "debugger/Adapter.h"
 #include "driver/Build.h"
 #include "driver/Documentation.h"
 #include "server/LanguageServer.h"
@@ -45,6 +46,7 @@ constexpr std::string_view usage =
     "                   With --same-line-braces, no opening brace gets a line of its own\n"
 #ifdef CRUCIO_HAS_BACKEND
     "  language-server  help an editor to understand Crucio, with the Language Server Protocol\n"
+    "  debug-adapter    help an editor to run programs step by step, with the Debug Adapter Protocol\n"
 #endif
     "  tree <files>     print the syntax tree, for debugging the compiler\n"
     "  help             show this text\n"
@@ -95,6 +97,9 @@ int run(const std::vector<std::string>& arguments) {
     }
     if (command == "language-server") { // Editors may add options such as `--stdio`.
         return serveEditor();
+    }
+    if (command == "debug-adapter") {
+        return serveDebugger();
     }
     if (command == "create") {
         return createProject({arguments.begin() + 1, arguments.end()});
