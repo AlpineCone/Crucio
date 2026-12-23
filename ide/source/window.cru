@@ -1,0 +1,1755 @@
+// The whole window: menus, buttons, panels and what lies above them.
+
+import std.collections;
+import std.files;
+import std.mathematics;
+import std.textBuffers;
+import std.texts;
+import areas;
+import assistant;
+import commands;
+import documents;
+import editor;
+import highlighting;
+import icons;
+import problems;
+import theme;
+import widgets;
+import workbench;
+import c "SDL3/SDL.h" as sdl;
+
+/// What the window remembers from one frame to the next.
+pub resource struct Window
+{
+    float32 filesWidth = 230;
+    float32 bottomHeight = 190;
+    float32 filesScroll = 0;
+    float32 bottomScroll = 0;
+    float32 browseScroll = 0;
+    usize seenOutput = 0;
+    ?commands.MenuKind menu = null;
+    float32 menuX = 0;
+    float32 menuY = 0;
+    bool showsModes = false;
+    // What the mouse rests on in the code.
+    ?documents.Range restingOn = null;
+    uint64 restingSince = 0;
+    bool wasAsked = false;
+    areas.Area card = areas.Area { x = 0, y = 0, width = 0, height = 0 };
+    areas.Area codeArea = areas.Area { x = 0, y = 0, width = 0, height = 0 };
+    float32 suggestionScroll = 0;
+    documents.Document input; // For the program that runs.
+
+    pub Self create()
+    {
+        return Self { input = documents.Document.create("", "") };
+    }
+
+    pub void release(self)
+    {
+        self.input.release();
+    }
+}
+
+string name = "Crucio";
+
+/// Draws everything, and does what people want.
+pub void showWindow(*var Window window, *var widgets.Interface ui, *var workbench.Workbench bench, float32 width, float32 height)
+{
+    useShortcuts(window, ui, bench);
+    var rest = areas.Area { x = 0, y = 0, width = width, height = height };
+    ui.canvas.clear(theme.panel);
+
+    // While a dialog is open, nothing behind it gets the mouse or the keys.
+    if (bench.dialog != .None)
+    {
+        ui.cover(rest);
+        ui.focused = widgets.widgetNumber("dialog");
+    }
+    showTopBar(window, ui, bench, rest.cutTop(42));
+    ui.canvas.fill(rest.cutTop(1), theme.border);
+    showStatus(ui, bench, rest.cutBottom(25));
+    if (bench.folder().length == 0)
+    {
+        showStart(ui, bench, rest);
+    }
+    else
+    {
+        if (bench.showsFiles)
+        {
+            val area = rest.cutLeft(window.filesWidth);
+            showFiles(window, ui, bench, area);
+            window.filesWidth = mathematics.limitToRange(window.filesWidth + ui.divider(widgets.widgetNumber("filesWidth"), rest.cutLeft(1), true), 120, mathematics.maximumOf<float32>(width - 300, 120));
+        }
+        if (bench.showsBottom)
+        {
+            val area = rest.cutBottom(window.bottomHeight);
+            window.bottomHeight = mathematics.limitToRange(window.bottomHeight - ui.divider(widgets.widgetNumber("bottomHeight"), rest.cutBottom(1), false), 80, mathematics.maximumOf<float32>(height - 200, 80));
+            showBottom(window, ui, bench, area);
+        }
+        showCode(window, ui, bench, rest);
+    }
+
+    ui.isOnTop = true;
+    showSuggestions(window, ui, bench);
+    showFixes(window, ui, bench);
+    showCard(window, ui, bench);
+    showMenu(window, ui, bench);
+    showDialog(window, ui, bench, width, height);
+    ui.isOnTop = false;
+}
+
+void useShortcuts(*var Window window, *var widgets.Interface ui, *var workbench.Workbench bench)
+{
+    if (bench.dialog != .None)
+    {
+        return;
+    }
+    if (ui.takeKey(sdl.SDLK_ESCAPE))
+    {
+        if (window.menu != null || window.showsModes || bench.showsSuggestions || bench.showsFixes)
+        {
+            window.menu = null;
+            window.showsModes = false;
+            bench.showsSuggestions = false;
+            bench.showsFixes = false;
+        }
+        else
+        {
+            bench.showsFind = false;
+        }
+        ui.focused = 0;
+    }
+    var index = 0;
+    while (index < cast<int32>(ui.keys.count()))
+    {
+        val key = ui.keys.items()[index];
+        var isUsed = false;
+        for (command in commands.allCommands)
+        {
+            val shortcut = command.shortcut() ?? continue;
+            if (shortcut.code != key.code || shortcut.hasControl != key.control || shortcut.hasShift != key.shift || key.alt)
+            {
+                continue;
+            }
+            // Fields have their own text to copy and to change.
+            if (ui.focused != 0 && useInField(ui, bench, window, command))
+            {
+                isUsed = true;
+                break;
+            }
+            bench.execute(command);
+            isUsed = true;
+            break;
+        }
+        if (isUsed)
+        {
+            _ = ui.keys.removeAt(cast<usize>(index));
+        }
+        else
+        {
+            index += 1;
+        }
+    }
+}
+
+/// The text of the field that is typed into, if there is one.
+?*var documents.Document focusedField(*var widgets.Interface ui, *var workbench.Workbench bench, *var Window window)
+{
+    if (ui.focused == widgets.widgetNumber("find"))
+    {
+        return &var bench.findText;
+    }
+    if (ui.focused == widgets.widgetNumber("replace"))
+    {
+        return &var bench.replaceText;
+    }
+    if (ui.focused == widgets.widgetNumber("dialog"))
+    {
+        return &var bench.dialogText;
+    }
+    return if (ui.focused == widgets.widgetNumber("input")) &var window.input else null;
+}
+
+bool useInField(*var widgets.Interface ui, *var workbench.Workbench bench, *var Window window, commands.Command command)
+{
+    val field = focusedField(ui, bench, window) ?? return false;
+    switch (command)
+    {
+        .Copy => workbench.copyToClipboard(field.selectedText()),
+        .Cut =>
+        {
+            workbench.copyToClipboard(field.selectedText());
+            field.insert("");
+        }
+        .Paste =>
+        {
+            val text = workbench.textOfClipboard();
+            defer text.release();
+            field.insert((texts.splitAtFirst(text.text(), "\n") ?? texts.SplitText { before = text.text(), after = "" }).before);
+        }
+        .SelectAll => field.selectAll(),
+        .Undo => field.undo(),
+        .Redo => field.redo(),
+        else => return false,
+    }
+    return true;
+}
+
+// ------------------------------------------------------------ top
+
+void showTopBar(*var Window window, *var widgets.Interface ui, *var workbench.Workbench bench, areas.Area area)
+{
+    ui.canvas.fill(area, theme.bar);
+    var bar = area;
+    _ = bar.cutLeft(6);
+    for (kind in [commands.MenuKind.File, .Edit, .Code, .View, .Run, .Help])
+    {
+        val title = commands.titleOf(kind);
+        val place = inMiddle(bar.cutLeft(ui.canvas.widthOf(title, .Text, theme.textSize) + 20), 28);
+        val number = widgets.widgetNumber(title);
+        val isOpen = window.menu == kind;
+        var look = widgets.ButtonLook {};
+        if (isOpen)
+        {
+            look.fill = theme.hovered;
+        }
+        val isClicked = ui.button(number, place, null, title, look);
+        // With one menu open, the mouse only has to move to the next one.
+        val isBar = window.menu != null && window.menu != .InCode && window.menu != .InFiles;
+        if (isClicked && !isOpen || isBar && !isOpen && place.contains(ui.mouseX, ui.mouseY))
+        {
+            window.menu = kind;
+            window.menuX = place.x;
+            window.menuY = area.bottom();
+            window.showsModes = false;
+        }
+        else if (isClicked)
+        {
+            window.menu = null;
+        }
+    }
+
+    _ = bar.cutRight(8);
+    if (bench.isRunning())
+    {
+        var look = widgets.ButtonLook.solid();
+        look.iconColor = theme.bad;
+        look.hint = "Stop the program";
+        if (ui.button(widgets.widgetNumber("stop"), inMiddle(bar.cutRight(ui.buttonWidth("Stop", true)), 28), .Stop, "Stop", look))
+        {
+            bench.execute(.Stop);
+        }
+    }
+    else
+    {
+        var look = widgets.ButtonLook.strong();
+        look.isEnabled = bench.canDo(.Run);
+        look.hint = "Save everything, build the program and start it";
+        if (ui.button(widgets.widgetNumber("run"), inMiddle(bar.cutRight(ui.buttonWidth("Run", true)), 28), .Run, "Run", look))
+        {
+            bench.execute(.Run);
+        }
+    }
+    _ = bar.cutRight(6);
+    var look = widgets.ButtonLook.solid();
+    look.isEnabled = bench.canDo(.Test);
+    look.hint = "Run all tests";
+    if (ui.button(widgets.widgetNumber("test"), inMiddle(bar.cutRight(ui.buttonWidth("Test", true)), 28), .Test, "Test", look))
+    {
+        bench.execute(.Test);
+    }
+    _ = bar.cutRight(6);
+    var modeArea = inMiddle(bar.cutRight(134), 28);
+    look.isEnabled = true;
+    look.hint = "Debug finds mistakes, and release is fast";
+    if (ui.button(widgets.widgetNumber("mode"), modeArea, .ChevronDown, bench.mode.title(), look))
+    {
+        window.showsModes = !window.showsModes;
+        window.menu = null;
+        window.menuX = modeArea.x;
+        window.menuY = area.bottom();
+    }
+    _ = bar.cutRight(14);
+    for (command in [commands.Command.Redo, .Undo, .Save, .NewFile, .OpenFolder])
+    {
+        val place = inMiddle(bar.cutRight(32), 28);
+        if (place.width < 32)
+        {
+            return;
+        }
+        val isEnabled = bench.canDo(command);
+        if (ui.button(widgets.widgetNumber("tool", cast<usize>(command)), place, command.icon(), "", widgets.ButtonLook { hint = command.title(), isEnabled = isEnabled }))
+        {
+            bench.execute(command);
+        }
+    }
+}
+
+/// An area of this height in the middle of another one.
+areas.Area inMiddle(areas.Area area, float32 height)
+{
+    return areas.Area { x = area.x, y = area.y + (area.height - height) / 2, width = area.width, height = height };
+}
+
+void showStatus(*var widgets.Interface ui, *var workbench.Workbench bench, areas.Area area)
+{
+    ui.canvas.fill(area, theme.bar);
+    var bar = area;
+    ui.canvas.fill(bar.cutTop(1), theme.border);
+    _ = bar.cutLeft(10);
+    _ = bar.cutRight(12);
+    var errorCount = 0;
+    var warningCount = 0;
+    for (*problem in bench.problems())
+    {
+        switch (problem.severity)
+        {
+            .Error =>
+            {
+                errorCount += 1;
+            }
+            else =>
+            {
+                warningCount += 1;
+            }
+        }
+    }
+    val counts = bar.cutLeft(96);
+    val touch = ui.touch(widgets.widgetNumber("counts"), counts);
+    if (touch.isOver)
+    {
+        ui.mouseShape = .Hand;
+    }
+    if (touch.isClicked)
+    {
+        bench.bottomPage = .Problems;
+        bench.showsBottom = true;
+    }
+    var place = counts;
+    var buffer = ['\0'; 64];
+    ui.canvas.drawIcon(place.cutLeft(16), .Error, 13, if (errorCount > 0) theme.bad else theme.weakText);
+    _ = ui.canvas.write(textAfter(place.cutLeft(28), 5), textBuffers.formatIntoBuffer(&var buffer[..], "{errorCount}") ?? "", .Text, theme.smallSize, theme.weakText);
+    ui.canvas.drawIcon(place.cutLeft(16), .Warning, 13, if (warningCount > 0) theme.warning else theme.weakText);
+    _ = ui.canvas.write(textAfter(place, 5), textBuffers.formatIntoBuffer(&var buffer[..], "{warningCount}") ?? "", .Text, theme.smallSize, theme.weakText);
+
+    val file = bench.currentFile();
+    if (file != null)
+    {
+        val cursor = file.document.placeOf(file.document.cursor);
+        val text = textBuffers.formatIntoBuffer(&var buffer[..], "Line {cursor.line + 1}, column {cursor.column + 1}") ?? "";
+        _ = ui.canvas.write(bar.cutRight(ui.canvas.widthOf(text, .Text, theme.smallSize) + 1), text, .Text, theme.smallSize, theme.weakText);
+        _ = bar.cutRight(20);
+    }
+    if (file != null && file.document.isReadOnly)
+    {
+        val text = "Only for reading";
+        _ = ui.canvas.write(bar.cutRight(ui.canvas.widthOf(text, .Text, theme.smallSize) + 1), text, .Text, theme.smallSize, theme.warning);
+        _ = bar.cutRight(20);
+    }
+    if (bench.status.length() > 0)
+    {
+        if (bench.statusEnd == 0)
+        {
+            bench.statusEnd = ui.now + 6000;
+        }
+        else if (ui.now >= bench.statusEnd)
+        {
+            bench.status.clear();
+        }
+        ui.drawAgainAt(bench.statusEnd);
+    }
+    _ = ui.canvas.write(bar, bench.status.text(), .Text, theme.smallSize, theme.text);
+}
+
+areas.Area textAfter(areas.Area area, float32 distance)
+{
+    return areas.Area { x = area.x + distance, y = area.y, width = areas.positive(area.width - distance), height = area.height };
+}
+
+// ------------------------------------------------------------ start
+
+void showStart(*var widgets.Interface ui, *var workbench.Workbench bench, areas.Area area)
+{
+    ui.canvas.fill(area, theme.background);
+    val middle = area.x + area.width / 2;
+    val top = area.y + area.height / 2 - 130;
+    val title = "Welcome to Crucio";
+    val titleWidth = ui.canvas.widthOf(title, .Bold, 28);
+    _ = ui.canvas.write(areas.Area { x = middle - titleWidth / 2, y = top, width = titleWidth + 4, height = 40 }, title, .Bold, 28, theme.text);
+    val about = "Make a new project, or open a folder with your code.";
+    val aboutWidth = ui.canvas.widthOf(about, .Text, 14);
+    _ = ui.canvas.write(areas.Area { x = middle - aboutWidth / 2, y = top + 48, width = aboutWidth + 4, height = 24 }, about, .Text, 14, theme.weakText);
+    if (showCardButton(ui, areas.Area { x = middle - 226, y = top + 104, width = 218, height = 112 }, .Module, "New project", "Starts with a small program", true))
+    {
+        bench.execute(.NewProject);
+    }
+    if (showCardButton(ui, areas.Area { x = middle + 8, y = top + 104, width = 218, height = 112 }, .Open, "Open folder", "With code that you have", false))
+    {
+        bench.execute(.OpenFolder);
+    }
+}
+
+bool showCardButton(*var widgets.Interface ui, areas.Area area, icons.Icon icon, string title, string about, bool isStrong)
+{
+    val touch = ui.touch(widgets.widgetNumber(title), area);
+    if (touch.isOver)
+    {
+        ui.mouseShape = .Hand;
+    }
+    ui.canvas.outline(area, 8, if (touch.isOver || isStrong) theme.accent else theme.border, if (touch.isOver) theme.raised else theme.panel);
+    ui.canvas.drawIcon(areas.Area { x = area.x + 16, y = area.y + 16, width = 28, height = 28 }, icon, 26, theme.accent);
+    _ = ui.canvas.write(areas.Area { x = area.x + 16, y = area.y + 52, width = area.width - 32, height = 22 }, title, .Bold, 15, theme.text);
+    _ = ui.canvas.write(areas.Area { x = area.x + 16, y = area.y + 76, width = area.width - 32, height = 20 }, about, .Text, theme.smallSize, theme.weakText);
+    return touch.isClicked;
+}
+
+// ------------------------------------------------------------ files
+
+void showFiles(*var Window window, *var widgets.Interface ui, *var workbench.Workbench bench, areas.Area area)
+{
+    ui.canvas.fill(area, theme.panel);
+    var rest = area;
+    var head = rest.cutTop(34);
+    _ = head.cutLeft(12);
+    _ = head.cutRight(4);
+    for (command in [commands.Command.NewFolder, .NewFile])
+    {
+        if (ui.button(widgets.widgetNumber("files", cast<usize>(command)), inMiddle(head.cutRight(28), 26), command.icon(), "", widgets.ButtonLook { iconSize = 15, color = theme.weakText, hint = command.title() }))
+        {
+            bench.dialogPath.clear();
+            bench.execute(command);
+        }
+    }
+    if (ui.button(widgets.widgetNumber("filesRefresh"), inMiddle(head.cutRight(28), 26), .Refresh, "", widgets.ButtonLook { iconSize = 14, color = theme.weakText, hint = "Look for new files" }))
+    {
+        bench.tree.refresh();
+    }
+    _ = ui.canvas.write(head, files.fileNameOf(bench.folder()), .Bold, theme.textSize, theme.text);
+
+    val count = bench.tree.rows.count();
+    val whole = cast<float32>(count) * theme.rowHeight + 8;
+    if (ui.isOver(rest))
+    {
+        window.filesScroll -= ui.wheel * 3 * theme.rowHeight;
+    }
+    window.filesScroll = mathematics.limitToRange(window.filesScroll, 0, areas.positive(whole - rest.height));
+    val scrollArea = areas.Area { x = rest.right() - 12, y = rest.y, width = 12, height = rest.height };
+    var clicked = texts.TextBuilder.create();
+    defer clicked.release();
+    var clickedFolder = false;
+    ui.canvas.limitTo(rest);
+    for (i, *row in bench.tree.rows.items())
+    {
+        val y = rest.y + cast<float32>(i) * theme.rowHeight - window.filesScroll;
+        if (y + theme.rowHeight < rest.y || y > rest.bottom())
+        {
+            continue;
+        }
+        var place = areas.Area { x = rest.x, y = y, width = rest.width, height = theme.rowHeight };
+        val visible = place.sharedWith(rest);
+        val touch = ui.touch(widgets.widgetNumber("file", i), areas.Area { x = visible.x, y = visible.y, width = visible.width - 12, height = visible.height });
+        val file = bench.currentFile();
+        val isCurrent = file != null && file.document.path() == row.path();
+        if (isCurrent || touch.isOver)
+        {
+            ui.canvas.fillRound(areas.Area { x = place.x + 4, y = y + 1, width = place.width - 8, height = place.height - 2 }, 4, if (isCurrent) theme.selected else theme.bar);
+        }
+        if (touch.isOver)
+        {
+            ui.mouseShape = .Hand;
+        }
+        _ = place.cutLeft(8 + 14 * cast<float32>(row.depth));
+        val arrow = place.cutLeft(16);
+        if (row.isFolder)
+        {
+            ui.canvas.drawIcon(arrow, if (row.isOpen) .ChevronDown else .ChevronRight, 12, theme.weakText);
+        }
+        val icon = if (row.isFolder) (if (row.isOpen) icons.Icon.OpenFolder else icons.Icon.Folder) else if (workbench.isCrucio(row.path())) icons.Icon.Type else icons.Icon.File;
+        ui.canvas.drawIcon(place.cutLeft(20), icon, 14, if (row.isFolder) theme.accent else if (workbench.isCrucio(row.path())) theme.ofWord(.Type) else theme.weakText);
+        _ = place.cutLeft(4);
+        val problem = worstProblemOf(bench.problems(), row.path());
+        _ = ui.canvas.write(place, row.name(), .Text, theme.textSize, if (problem != null) editor.colorOf(problem) else theme.text);
+        if (touch.isClicked)
+        {
+            clicked.writeText(row.path());
+            clickedFolder = row.isFolder;
+        }
+        if (touch.isRightClicked)
+        {
+            bench.dialogPath.clear();
+            bench.dialogPath.writeText(row.path());
+            openMenuAtMouse(window, ui, .InFiles);
+        }
+    }
+    ui.canvas.limitTo(null);
+    window.filesScroll = ui.scrollBar(widgets.widgetNumber("filesScroll"), scrollArea, window.filesScroll, rest.height, whole);
+    if (clicked.length() > 0)
+    {
+        ui.focused = 0;
+        if (clickedFolder)
+        {
+            bench.tree.toggle(clicked.text());
+        }
+        else
+        {
+            bench.openFile(clicked.text());
+        }
+    }
+}
+
+?problems.Severity worstProblemOf([]problems.Problem found, string path)
+{
+    var ?problems.Severity worst = null;
+    for (*problem in found)
+    {
+        if (problem.path() == path)
+        {
+            if (problem.severity == .Error)
+            {
+                return .Error;
+            }
+            worst = problem.severity;
+        }
+    }
+    return worst;
+}
+
+// ------------------------------------------------------------ code
+
+void showCode(*var Window window, *var widgets.Interface ui, *var workbench.Workbench bench, areas.Area area)
+{
+    var rest = area;
+    if (bench.openFiles.isEmpty())
+    {
+        ui.canvas.fill(area, theme.background);
+        val hint = "Choose a file on the left";
+        val width = ui.canvas.widthOf(hint, .Text, 15);
+        _ = ui.canvas.write(areas.Area { x = area.x + (area.width - width) / 2, y = area.y, width = width + 4, height = area.height }, hint, .Text, 15, theme.faintText);
+        return;
+    }
+    showTabs(ui, bench, rest.cutTop(34));
+    if (bench.showsFind)
+    {
+        showFind(ui, bench, rest.cutTop(if (bench.showsReplace) 74 else 40));
+    }
+    val file = bench.currentFile() ?? return;
+    window.codeArea = rest;
+
+    // Keys that belong to the list of suggestions.
+    if (bench.showsSuggestions && ui.focused == 0)
+    {
+        useSuggestionKeys(ui, bench);
+    }
+    var typed = '\0';
+    if (ui.typedText.length() > 0)
+    {
+        typed = ui.typedText.text()[ui.typedText.length() - 1];
+    }
+    if (typed != '\0' && file.document.isReadOnly && ui.focused == 0)
+    {
+        bench.say("This file is not part of your project, so it cannot be changed here.");
+        typed = '\0';
+    }
+    val version = file.document.version;
+    val request = editor.showEditor(ui, file, rest, bench.problems(), if (bench.showsFind) bench.findText.text() else "");
+    if (file.document.version != version)
+    {
+        window.restingOn = null;
+        bench.showsFixes = false;
+    }
+    if (typed == '.' || !bench.showsSuggestions && typed != '\0' && documents.isWordLetter(typed) && !texts.isAsciiDigit(typed) && file.document.wordAt(file.document.cursor).start + 1 == file.document.cursor)
+    {
+        if (ui.focused == 0 && !isInTextOrComment(file))
+        {
+            bench.suggest();
+        }
+    }
+    val cursor = file.document.cursor;
+    if (bench.showsSuggestions && (cursor < bench.suggestionStart || file.document.wordAt(cursor).start != bench.suggestionStart && cursor != bench.suggestionStart))
+    {
+        bench.showsSuggestions = false;
+    }
+    switch (request)
+    {
+        .None => {}
+        .Menu => openMenuAtMouse(window, ui, .InCode),
+        .RunProgram => bench.execute(.Run),
+        .GoToDefinition => bench.execute(.GoToDefinition),
+        .RunTest(line) =>
+        {
+            val quoted = texts.splitAtFirst(file.document.lineText(line), "\"") ?? return;
+            val title = assistant.copyOf((texts.splitAtFirst(quoted.after, "\"") ?? return).before);
+            defer title.release();
+            bench.runCompiler("test", title.text());
+        }
+    }
+    watchMouse(window, ui, bench, rest);
+}
+
+bool isInTextOrComment(*editor.OpenFile file)
+{
+    val kind = file.wordKindAt(file.document.cursor);
+    return kind == .Text || kind == .Comment || kind == .Documentation || kind == .Number;
+}
+
+void showTabs(*var widgets.Interface ui, *var workbench.Workbench bench, areas.Area area)
+{
+    ui.canvas.fill(area, theme.panel);
+    var bar = area;
+    var ?usize closing = null;
+    for (i, *file in bench.openFiles.items())
+    {
+        val title = files.fileNameOf(file.document.path());
+        val width = mathematics.minimumOf(ui.canvas.widthOf(title, .Text, theme.textSize) + 58, 240);
+        var place = bar.cutLeft(width);
+        if (place.width < width)
+        {
+            break;
+        }
+        val isCurrent = i == bench.current;
+        val closeArea = inMiddle(areas.Area { x = place.right() - 28, y = place.y, width = 20, height = place.height }, 20);
+        val touch = ui.touch(widgets.widgetNumber("tab", i), areas.Area { x = place.x, y = place.y, width = place.width - 30, height = place.height });
+        val isOver = ui.isOver(place);
+        ui.canvas.fill(place, if (isCurrent) theme.background else if (isOver) theme.bar else theme.panel);
+        if (isCurrent)
+        {
+            ui.canvas.fill(areas.Area { x = place.x, y = place.y, width = place.width, height = 2 }, theme.accent);
+        }
+        ui.canvas.fill(areas.Area { x = place.right() - 1, y = place.y, width = 1, height = place.height }, theme.border);
+        if (touch.isOver)
+        {
+            ui.mouseShape = .Hand;
+            ui.explain(widgets.widgetNumber("tab", i), place, file.document.path());
+        }
+        if (touch.isClicked)
+        {
+            bench.current = i;
+            bench.showsSuggestions = false;
+            ui.focused = 0;
+        }
+        _ = place.cutLeft(10);
+        ui.canvas.drawIcon(place.cutLeft(16), if (workbench.isCrucio(file.document.path())) .Type else .File, 13, if (workbench.isCrucio(file.document.path())) theme.ofWord(.Type) else theme.weakText);
+        _ = place.cutLeft(4);
+        _ = place.cutRight(26);
+        val problem = worstProblemOf(bench.problems(), file.document.path());
+        _ = ui.canvas.write(place, title, .Text, theme.textSize, if (problem != null) editor.colorOf(problem) else if (isCurrent) theme.text else theme.weakText);
+        val isChanged = file.document.isChanged() && !ui.isOver(closeArea);
+        if (ui.button(widgets.widgetNumber("tabClose", i), closeArea, if (isChanged) .Dot else .Close, "", widgets.ButtonLook { iconSize = 12, color = theme.weakText, hint = "Close" }))
+        {
+            closing = i;
+        }
+    }
+    val index = closing;
+    if (index != null)
+    {
+        bench.current = index;
+        bench.execute(.CloseFile);
+    }
+}
+
+void showFind(*var widgets.Interface ui, *var workbench.Workbench bench, areas.Area area)
+{
+    ui.canvas.fill(area, theme.bar);
+    var rest = area;
+    ui.canvas.fill(rest.cutBottom(1), theme.border);
+    var row = rest.cutTop(39);
+    _ = row.cutLeft(10);
+    val findNumber = widgets.widgetNumber("find");
+    if (bench.wantsFindFocus)
+    {
+        ui.focused = findNumber;
+        bench.wantsFindFocus = false;
+    }
+    val versionBefore = bench.findText.version;
+    if (ui.textField(findNumber, inMiddle(row.cutLeft(260), 27), &var bench.findText, "Find"))
+    {
+        bench.findNext(false);
+    }
+    if (bench.findText.version != versionBefore)
+    {
+        bench.findWhileTyping();
+    }
+    _ = row.cutLeft(6);
+    val look = widgets.ButtonLook.solid();
+    if (ui.button(widgets.widgetNumber("findNext"), inMiddle(row.cutLeft(ui.buttonWidth("Next", false)), 27), null, "Next", look))
+    {
+        bench.findNext(false);
+    }
+    _ = row.cutLeft(6);
+    if (ui.button(widgets.widgetNumber("findBefore"), inMiddle(row.cutLeft(ui.buttonWidth("Previous", false)), 27), null, "Previous", look))
+    {
+        bench.findNext(true);
+    }
+    val file = bench.currentFile();
+    if (file != null && bench.findText.text().length > 0)
+    {
+        val found = bench.countFound(file.document.text(), file.document.selection());
+        var label = texts.TextBuilder.create();
+        defer label.release();
+        if (found.count == 0)
+        {
+            label.append("Not in this file");
+        }
+        else if (found.current == 0)
+        {
+            label.append("{found.count} found");
+        }
+        else
+        {
+            label.append("{found.current} of {found.count}");
+        }
+        _ = row.cutLeft(12);
+        _ = ui.canvas.write(row, label.text(), .Text, theme.smallSize, if (found.count == 0) theme.warning else theme.weakText);
+    }
+    _ = row.cutRight(8);
+    if (ui.button(widgets.widgetNumber("findClose"), inMiddle(row.cutRight(26), 26), .Close, "", widgets.ButtonLook { iconSize = 13, hint = "Close" }))
+    {
+        bench.showsFind = false;
+        ui.focused = 0;
+    }
+    if (!bench.showsReplace)
+    {
+        return;
+    }
+    _ = rest.cutLeft(10);
+    val place = rest.cutLeft(260);
+    if (ui.textField(widgets.widgetNumber("replace"), areas.Area { x = place.x, y = place.y, width = place.width, height = 27 }, &var bench.replaceText, "Replace with"))
+    {
+        bench.replaceNext();
+    }
+    _ = rest.cutLeft(6);
+    val first = rest.cutLeft(ui.buttonWidth("Replace", false));
+    if (ui.button(widgets.widgetNumber("replaceOne"), areas.Area { x = first.x, y = first.y, width = first.width, height = 27 }, null, "Replace", look))
+    {
+        bench.replaceNext();
+    }
+    _ = rest.cutLeft(6);
+    val second = rest.cutLeft(ui.buttonWidth("Replace all", false));
+    if (ui.button(widgets.widgetNumber("replaceAll"), areas.Area { x = second.x, y = second.y, width = second.width, height = 27 }, null, "Replace all", look))
+    {
+        bench.replaceEverywhere();
+    }
+}
+
+// ------------------------------------------------------------ bottom
+
+void showBottom(*var Window window, *var widgets.Interface ui, *var workbench.Workbench bench, areas.Area area)
+{
+    ui.canvas.fill(area, theme.panel);
+    var rest = area;
+    var head = rest.cutTop(32);
+    _ = head.cutLeft(6);
+    _ = head.cutRight(6);
+    if (ui.button(widgets.widgetNumber("bottomClose"), inMiddle(head.cutRight(26), 24), .Close, "", widgets.ButtonLook { iconSize = 12, color = theme.weakText, hint = "Hide this" }))
+    {
+        bench.showsBottom = false;
+    }
+    for (page in [workbench.BottomPage.Problems, .Output, .Uses])
+    {
+        val title = switch (page) { .Problems => "Problems", .Output => "Output", .Uses => "Uses" };
+        val place = head.cutLeft(ui.canvas.widthOf(title, .Text, theme.textSize) + 24);
+        val isCurrent = bench.bottomPage == page;
+        if (ui.button(widgets.widgetNumber("page", cast<usize>(page)), inMiddle(place, 24), null, title, widgets.ButtonLook { color = if (isCurrent) theme.text else theme.weakText }))
+        {
+            bench.bottomPage = page;
+            window.bottomScroll = 0;
+        }
+        if (isCurrent)
+        {
+            ui.canvas.fill(areas.Area { x = place.x + 12, y = head.bottom() - 2, width = place.width - 24, height = 2 }, theme.accent);
+        }
+    }
+    ui.canvas.fill(rest.cutTop(1), theme.border);
+    switch (bench.bottomPage)
+    {
+        .Problems => showProblems(window, ui, bench, rest),
+        .Output => showOutput(window, ui, bench, rest),
+        .Uses => showUses(window, ui, bench, rest),
+    }
+}
+
+/// Scrolls a list with rows, and returns the area without the bar.
+areas.Area scrollRows(*var Window window, *var widgets.Interface ui, areas.Area area, usize count, float32 rowHeight)
+{
+    val whole = cast<float32>(count) * rowHeight + 8;
+    if (ui.isOver(area))
+    {
+        window.bottomScroll -= ui.wheel * 3 * rowHeight;
+    }
+    window.bottomScroll = mathematics.limitToRange(window.bottomScroll, 0, areas.positive(whole - area.height));
+    var rest = area;
+    val bar = rest.cutRight(12);
+    window.bottomScroll = ui.scrollBar(widgets.widgetNumber("bottomScroll"), bar, window.bottomScroll, area.height, whole);
+    return rest;
+}
+
+void showNothing(*var widgets.Interface ui, areas.Area area, string text)
+{
+    _ = ui.canvas.write(areas.Area { x = area.x + 14, y = area.y + 6, width = area.width - 28, height = 26 }, text, .Text, theme.textSize, theme.weakText);
+}
+
+void showProblems(*var Window window, *var widgets.Interface ui, *var workbench.Workbench bench, areas.Area area)
+{
+    val found = bench.problems();
+    if (found.length == 0)
+    {
+        showNothing(ui, area, "No problems. Everything here can be compiled.");
+        return;
+    }
+    val rest = scrollRows(window, ui, area, found.length, theme.rowHeight);
+    var ?usize chosen = null;
+    ui.canvas.limitTo(rest);
+    for (i, *problem in found)
+    {
+        var row = areas.Area { x = rest.x, y = rest.y + 4 + cast<float32>(i) * theme.rowHeight - window.bottomScroll, width = rest.width, height = theme.rowHeight };
+        if (row.bottom() < rest.y || row.y > rest.bottom())
+        {
+            continue;
+        }
+        if (listRow(ui, widgets.widgetNumber("problem", i), row, rest))
+        {
+            chosen = i;
+        }
+        _ = row.cutLeft(10);
+        ui.canvas.drawIcon(row.cutLeft(20), editor.iconOf(problem.severity), 14, editor.colorOf(problem.severity));
+        _ = row.cutLeft(4);
+        var buffer = ['\0'; 300];
+        val place = textBuffers.formatIntoBuffer(&var buffer[..], "{files.fileNameOf(problem.path())}, line {problem.start.line + 1}") ?? "";
+        _ = ui.canvas.write(row.cutRight(ui.canvas.widthOf(place, .Text, theme.smallSize) + 12), place, .Text, theme.smallSize, theme.faintText);
+        // What follows on more lines is shown when the mouse is on it.
+        _ = ui.canvas.write(row, (texts.splitAtFirst(problem.message(), "\n") ?? texts.SplitText { before = problem.message(), after = "" }).before, .Text, theme.textSize, theme.text);
+    }
+    ui.canvas.limitTo(null);
+    val index = chosen;
+    if (index != null)
+    {
+        val problem = &bench.problems()[index];
+        val path = assistant.copyOf(problem.path());
+        defer path.release();
+        ui.focused = 0;
+        bench.goTo(path.text(), problem.start, problem.end);
+    }
+}
+
+bool listRow(*var widgets.Interface ui, uint64 number, areas.Area row, areas.Area limit)
+{
+    val touch = ui.touch(number, row.sharedWith(limit));
+    if (touch.isOver)
+    {
+        ui.mouseShape = .Hand;
+        ui.canvas.fill(row, theme.bar);
+    }
+    return touch.isClicked;
+}
+
+void showUses(*var Window window, *var widgets.Interface ui, *var workbench.Workbench bench, areas.Area area)
+{
+    val helper = bench.helper() ?? return;
+    val uses = helper.uses.items();
+    if (uses.length == 0)
+    {
+        showNothing(ui, area, "Click a name in the code with the right mouse button, and choose \"Find all uses\".");
+        return;
+    }
+    val rest = scrollRows(window, ui, area, uses.length, theme.rowHeight);
+    var ?usize chosen = null;
+    ui.canvas.limitTo(rest);
+    for (i, *use in uses)
+    {
+        var row = areas.Area { x = rest.x, y = rest.y + 4 + cast<float32>(i) * theme.rowHeight - window.bottomScroll, width = rest.width, height = theme.rowHeight };
+        if (row.bottom() < rest.y || row.y > rest.bottom())
+        {
+            continue;
+        }
+        if (listRow(ui, widgets.widgetNumber("use", i), row, rest))
+        {
+            chosen = i;
+        }
+        _ = row.cutLeft(14);
+        var buffer = ['\0'; 300];
+        val place = textBuffers.formatIntoBuffer(&var buffer[..], "{files.fileNameOf(use.path())}, line {use.start.line + 1}") ?? "";
+        _ = ui.canvas.write(row.cutLeft(220), place, .Text, theme.textSize, theme.weakText);
+        for (*file in bench.openFiles.items())
+        {
+            if (file.document.path() == use.path() && use.start.line < file.document.lineCount())
+            {
+                _ = ui.canvas.write(row, texts.trimSpaces(file.document.lineText(use.start.line)), .Code, theme.textSize, theme.text);
+            }
+        }
+    }
+    ui.canvas.limitTo(null);
+    val index = chosen;
+    if (index != null)
+    {
+        val path = assistant.copyOf(uses[index].path());
+        defer path.release();
+        ui.focused = 0;
+        bench.goTo(path.text(), uses[index].start, uses[index].end);
+    }
+}
+
+/// A place in a line of output, such as "source/main.cru:3:5: error: ...".
+struct OutputLink
+{
+    string path;
+    usize line;
+    usize column;
+}
+
+?OutputLink linkIn(string line)
+{
+    val end = texts.positionOf(line, ".cru:") ?? return null;
+    var parts = texts.split(line[end + 5..], ":");
+    val number = texts.readInteger<usize>(parts.next() ?? "") catch (_) return null;
+    val column = texts.readInteger<usize>(parts.next() ?? "") catch (_) 1;
+    val start = if (texts.lastPositionOf(line[..end], " ") != null && !texts.contains(line[..end], "/")) (texts.lastPositionOf(line[..end], " ") ?? 0) + 1 else 0;
+    return if (number == 0 || column == 0) null else OutputLink { path = line[start..end + 4], line = number - 1, column = column - 1 };
+}
+
+void showOutput(*var Window window, *var widgets.Interface ui, *var workbench.Workbench bench, areas.Area area)
+{
+    var inner = area;
+    if (bench.isRunning())
+    {
+        var row = inner.cutBottom(34);
+        _ = row.cutLeft(10);
+        _ = row.cutRight(10);
+        if (ui.textField(widgets.widgetNumber("input"), inMiddle(row, 26), &var window.input, "Type something for the program, and press Enter"))
+        {
+            var line = assistant.copyOf(window.input.text());
+            defer line.release();
+            line.writeText("\n");
+            bench.writeToProgram(line.text());
+            replaceValue(&var window.input, documents.Document.create("", "")).release();
+        }
+    }
+    if (bench.output.length() == 0)
+    {
+        showNothing(ui, inner, "Press Run, and what the program writes appears here.");
+        return;
+    }
+    float32 rowHeight = 18;
+    var usize count = 0;
+    for (_ in texts.splitLines(bench.output.text()))
+    {
+        count += 1;
+    }
+    if (window.seenOutput != bench.output.length())
+    {
+        // Follows what is new.
+        window.seenOutput = bench.output.length();
+        window.bottomScroll = cast<float32>(count) * rowHeight;
+    }
+    val rest = scrollRows(window, ui, inner, count, rowHeight);
+    val first = cast<usize>(window.bottomScroll / rowHeight);
+    var usize index = 0;
+    var ?OutputLink chosen = null;
+    ui.canvas.limitTo(rest);
+    for (line in texts.splitLines(bench.output.text()))
+    {
+        val row = areas.Area { x = rest.x, y = rest.y + 4 + cast<float32>(index) * rowHeight - window.bottomScroll, width = rest.width, height = rowHeight };
+        index += 1;
+        if (index <= first)
+        {
+            continue;
+        }
+        if (row.y > rest.bottom())
+        {
+            break;
+        }
+        val link = linkIn(line);
+        if (link != null && listRow(ui, widgets.widgetNumber("output", index), row, rest))
+        {
+            chosen = link;
+        }
+        val color = if (texts.contains(line, "error: ")) theme.bad else if (texts.contains(line, "warning: ")) theme.warning else if (texts.startsWith(line, "> ")) theme.weakText else theme.text;
+        _ = ui.canvas.write(textAfter(row, 14), line, .Code, theme.smallSize, color);
+    }
+    ui.canvas.limitTo(null);
+    val target = chosen;
+    if (target != null)
+    {
+        var path = texts.TextBuilder.create();
+        defer path.release();
+        if (!files.exists(target.path))
+        {
+            path.writeText(bench.folder());
+            path.writeText("/");
+        }
+        path.writeText(target.path);
+        val place = documents.Place { line = target.line, column = target.column };
+        ui.focused = 0;
+        bench.goTo(path.text(), place, place);
+    }
+}
+
+// ------------------------------------------------------------ menus
+
+void openMenuAtMouse(*var Window window, *var widgets.Interface ui, commands.MenuKind menu)
+{
+    window.menu = menu;
+    window.menuX = ui.mouseX;
+    window.menuY = ui.mouseY;
+    window.showsModes = false;
+}
+
+void showMenu(*var Window window, *var widgets.Interface ui, *var workbench.Workbench bench)
+{
+    if (window.showsModes)
+    {
+        showModes(window, ui, bench);
+        return;
+    }
+    val menu = window.menu ?? return;
+    val entries = commands.commandsOf(menu);
+    var float32 height = 10;
+    var float32 width = 170;
+    for (entry in entries)
+    {
+        height += if (entry == null) 9 else 26;
+        if (entry != null)
+        {
+            val shortcut = entry.shortcut();
+            val space = if (shortcut != null) ui.canvas.widthOf(shortcut.name, .Text, theme.smallSize) + 30 else 0;
+            width = mathematics.maximumOf(width, ui.canvas.widthOf(entry.title(), .Text, theme.textSize) + 54 + space);
+        }
+    }
+    val screen = areas.Area { x = 0, y = 0, width = window.codeArea.right(), height = window.codeArea.bottom() };
+    val isAtMouse = menu == .InCode || menu == .InFiles;
+    val area = areas.Area
+    {
+        x = window.menuX,
+        y = if (isAtMouse && window.menuY + height > screen.height + 180) areas.positive(window.menuY - height) else window.menuY,
+        width = width,
+        height = height,
+    };
+    ui.cover(area);
+    ui.drawShadow(area, 7);
+    ui.canvas.outline(area, 7, theme.border, theme.bar);
+    var rest = area.inside(5);
+    var ?commands.Command chosen = null;
+    for (entry in entries)
+    {
+        if (entry == null)
+        {
+            val line = rest.cutTop(9);
+            ui.canvas.fill(areas.Area { x = line.x + 4, y = line.y + 4, width = line.width - 8, height = 1 }, theme.border);
+            continue;
+        }
+        var row = rest.cutTop(26);
+        val isEnabled = bench.canDo(entry);
+        val touch = ui.touch(widgets.widgetNumber("menu", cast<usize>(entry)), row);
+        if (touch.isOver && isEnabled)
+        {
+            ui.canvas.fillRound(row, 4, theme.hovered);
+            ui.mouseShape = .Hand;
+        }
+        val color = if (isEnabled) theme.text else theme.faintText;
+        val iconArea = row.cutLeft(30);
+        val icon = entry.icon();
+        if (icon != null)
+        {
+            ui.canvas.drawIcon(iconArea, icon, 14, if (isEnabled) theme.weakText else theme.faintText);
+        }
+        _ = row.cutRight(10);
+        val shortcut = entry.shortcut();
+        if (shortcut != null)
+        {
+            _ = ui.canvas.write(row.cutRight(ui.canvas.widthOf(shortcut.name, .Text, theme.smallSize) + 1), shortcut.name, .Text, theme.smallSize, theme.faintText);
+        }
+        _ = ui.canvas.write(row, entry.title(), .Text, theme.textSize, color);
+        if (touch.isClicked && isEnabled)
+        {
+            chosen = entry;
+        }
+    }
+    closeMenuOutside(window, ui, area);
+    val command = chosen;
+    if (command != null)
+    {
+        window.menu = null;
+        bench.execute(command);
+    }
+}
+
+/// A click anywhere else closes a menu, but not the one that opened it.
+void closeMenuOutside(*var Window window, *var widgets.Interface ui, areas.Area area)
+{
+    val isOutside = !area.contains(ui.mouseX, ui.mouseY) && ui.mouseY > 42;
+    if (isOutside && ui.wasPressed)
+    {
+        window.menu = null;
+        window.showsModes = false;
+    }
+}
+
+void showModes(*var Window window, *var widgets.Interface ui, *var workbench.Workbench bench)
+{
+    val area = areas.Area { x = window.menuX, y = window.menuY, width = 250, height = 3 * 46 + 10 };
+    ui.cover(area);
+    ui.drawShadow(area, 7);
+    ui.canvas.outline(area, 7, theme.border, theme.bar);
+    var rest = area.inside(5);
+    for (mode in [workbench.BuildMode.Debug, .ReleaseSafe, .ReleaseFast])
+    {
+        var row = rest.cutTop(46);
+        val touch = ui.touch(widgets.widgetNumber("mode", cast<usize>(mode) + 1), row);
+        if (touch.isOver)
+        {
+            ui.canvas.fillRound(row, 4, theme.hovered);
+            ui.mouseShape = .Hand;
+        }
+        val mark = row.cutLeft(30);
+        if (bench.mode == mode)
+        {
+            ui.canvas.drawIcon(mark, .Check, 14, theme.accent);
+        }
+        _ = ui.canvas.write(areas.Area { x = row.x, y = row.y + 4, width = row.width, height = 20 }, mode.title(), .Text, theme.textSize, theme.text);
+        val about = switch (mode) { .Debug => "Builds fast, finds the most mistakes", .ReleaseSafe => "Fast, and stops at mistakes", .ReleaseFast => "Fastest, without checks" };
+        _ = ui.canvas.write(areas.Area { x = row.x, y = row.y + 23, width = row.width, height = 18 }, about, .Text, theme.smallSize, theme.weakText);
+        if (touch.isClicked)
+        {
+            bench.mode = mode;
+            window.showsModes = false;
+        }
+    }
+    closeMenuOutside(window, ui, area);
+}
+
+// ------------------------------------------------------------ suggestions
+
+/// Which suggestions fit what was typed. Those that start like it come first.
+void findFitting(*var workbench.Workbench bench, *var collections.List<usize> fitting)
+{
+    val file = bench.currentFile() ?? return;
+    val helper = bench.helper() ?? return;
+    val cursor = file.document.cursor;
+    if (cursor < bench.suggestionStart)
+    {
+        return;
+    }
+    val typed = file.document.text()[bench.suggestionStart..cursor];
+    for (wantsStart in [true, false])
+    {
+        for (i, *suggestion in helper.suggestions.items())
+        {
+            val label = suggestion.label();
+            val isStart = label.length >= typed.length && texts.isEqualIgnoringAsciiCase(label[..typed.length], typed);
+            if (isStart == wantsStart && (isStart || containsIgnoringCase(label, typed)))
+            {
+                fitting.append(i);
+            }
+        }
+    }
+}
+
+bool containsIgnoringCase(string text, string wanted)
+{
+    if (wanted.length > text.length)
+    {
+        return false;
+    }
+    for (i in 0..text.length - wanted.length + 1)
+    {
+        if (texts.isEqualIgnoringAsciiCase(text[i..i + wanted.length], wanted))
+        {
+            return true;
+        }
+    }
+    return false;
+}
+
+void useSuggestionKeys(*var widgets.Interface ui, *var workbench.Workbench bench)
+{
+    var fitting = collections.List<usize>.create();
+    defer fitting.release();
+    findFitting(bench, &var fitting);
+    if (fitting.isEmpty())
+    {
+        return;
+    }
+    if (ui.takeKey(sdl.SDLK_DOWN))
+    {
+        bench.chosenSuggestion = (bench.chosenSuggestion + 1) % fitting.count();
+    }
+    if (ui.takeKey(sdl.SDLK_UP))
+    {
+        bench.chosenSuggestion = (bench.chosenSuggestion + fitting.count() - 1) % fitting.count();
+    }
+    if (ui.takeKey(sdl.SDLK_RETURN) || ui.takeKey(sdl.SDLK_TAB))
+    {
+        acceptSuggestion(bench, fitting.items()[mathematics.minimumOf(bench.chosenSuggestion, fitting.count() - 1)]);
+    }
+}
+
+void acceptSuggestion(*var workbench.Workbench bench, usize index)
+{
+    val helper = bench.helper() ?? return;
+    // The list changes when the compiler answers, so this one leaves it first.
+    val suggestion = unsafe helper.suggestions.removeAt(index);
+    defer suggestion.release();
+    bench.acceptSuggestion(&suggestion);
+}
+
+void showSuggestions(*var Window window, *var widgets.Interface ui, *var workbench.Workbench bench)
+{
+    if (!bench.showsSuggestions)
+    {
+        window.suggestionScroll = 0;
+        return;
+    }
+    val file = bench.currentFile() ?? return;
+    val helper = bench.helper() ?? return;
+    var fitting = collections.List<usize>.create();
+    defer fitting.release();
+    findFitting(bench, &var fitting);
+    if (fitting.isEmpty())
+    {
+        return;
+    }
+    bench.chosenSuggestion = mathematics.minimumOf(bench.chosenSuggestion, fitting.count() - 1);
+    val shownCount = mathematics.minimumOf<usize>(fitting.count(), 10);
+    val place = editor.placeOfPosition(file, window.codeArea, ui.canvas.codeWidth(theme.codeSize), bench.suggestionStart);
+    val height = cast<float32>(shownCount) * 24 + 8;
+    val isAbove = place.y + theme.lineHeight + height > window.codeArea.bottom() && place.y - height > window.codeArea.y;
+    val area = areas.Area { x = place.x - 34, y = if (isAbove) place.y - height - 2 else place.y + theme.lineHeight + 2, width = 460, height = height };
+    ui.cover(area);
+    ui.drawShadow(area, 6);
+    ui.canvas.outline(area, 6, theme.border, theme.bar);
+    var rest = area.inside(4);
+    val whole = cast<float32>(fitting.count()) * 24;
+    if (ui.isOver(area))
+    {
+        window.suggestionScroll -= ui.wheel * 72;
+    }
+    else
+    {
+        // The chosen one stays in view.
+        val top = cast<float32>(bench.chosenSuggestion) * 24;
+        window.suggestionScroll = mathematics.limitToRange(window.suggestionScroll, top + 24 - rest.height, top);
+    }
+    window.suggestionScroll = mathematics.limitToRange(window.suggestionScroll, 0, areas.positive(whole - rest.height));
+    val bar = rest.cutRight(12);
+    window.suggestionScroll = ui.scrollBar(widgets.widgetNumber("suggestionScroll"), bar, window.suggestionScroll, rest.height, whole);
+    var ?usize chosen = null;
+    ui.canvas.limitTo(rest);
+    for (i, index in fitting.items())
+    {
+        var row = areas.Area { x = rest.x, y = rest.y + cast<float32>(i) * 24 - window.suggestionScroll, width = rest.width, height = 24 };
+        if (row.bottom() < rest.y || row.y > rest.bottom())
+        {
+            continue;
+        }
+        val suggestion = &helper.suggestions.items()[index];
+        val touch = ui.touch(widgets.widgetNumber("suggestion", i), row.sharedWith(rest));
+        if (i == bench.chosenSuggestion || touch.isOver)
+        {
+            ui.canvas.fillRound(row, 4, if (i == bench.chosenSuggestion) theme.selected else theme.raised);
+        }
+        if (touch.isOver)
+        {
+            ui.mouseShape = .Hand;
+        }
+        if (touch.isClicked)
+        {
+            chosen = index;
+        }
+        ui.canvas.drawIcon(row.cutLeft(28), suggestion.icon, 14, colorOfIcon(suggestion.icon));
+        _ = row.cutRight(8);
+        val labelWidth = ui.canvas.widthOf(suggestion.label(), .Code, theme.textSize);
+        val detailWidth = mathematics.minimumOf(ui.canvas.widthOf(suggestion.detail(), .Code, theme.smallSize), areas.positive(row.width - labelWidth - 20));
+        if (detailWidth > 30)
+        {
+            _ = ui.canvas.write(row.cutRight(detailWidth), suggestion.detail(), .Code, theme.smallSize, theme.faintText);
+        }
+        _ = ui.canvas.write(row, suggestion.label(), .Code, theme.textSize, theme.text);
+    }
+    ui.canvas.limitTo(null);
+    val accepted = chosen;
+    if (accepted != null)
+    {
+        acceptSuggestion(bench, accepted);
+    }
+}
+
+areas.Color colorOfIcon(icons.Icon icon)
+{
+    return switch (icon)
+    {
+        .Function => theme.ofWord(.Function),
+        .Type => theme.ofWord(.Type),
+        .Field, .Variable => theme.ofWord(.Number),
+        .Module => theme.accent,
+        else => theme.weakText,
+    };
+}
+
+// ------------------------------------------------------------ explanations and fixes
+
+void showFixes(*var Window window, *var widgets.Interface ui, *var workbench.Workbench bench)
+{
+    if (!bench.showsFixes)
+    {
+        return;
+    }
+    val file = bench.currentFile() ?? return;
+    val helper = bench.helper() ?? return;
+    if (helper.fixes.isEmpty())
+    {
+        if (helper.hasAllFixes())
+        {
+            bench.say("There is nothing to fix here that the compiler knows.");
+            bench.showsFixes = false;
+        }
+        return;
+    }
+    var float32 width = 200;
+    for (*fix in helper.fixes.items())
+    {
+        width = mathematics.maximumOf(width, ui.canvas.widthOf(fix.title(), .Text, theme.textSize) + 50);
+    }
+    val place = editor.placeOfPosition(file, window.codeArea, ui.canvas.codeWidth(theme.codeSize), file.document.cursor);
+    val area = areas.Area { x = place.x, y = place.y + theme.lineHeight + 2, width = width, height = cast<float32>(helper.fixes.count()) * 28 + 10 };
+    ui.cover(area);
+    ui.drawShadow(area, 6);
+    ui.canvas.outline(area, 6, theme.border, theme.bar);
+    showFixRows(ui, bench, area.inside(5));
+    if (ui.wasPressed && !area.contains(ui.mouseX, ui.mouseY))
+    {
+        bench.showsFixes = false;
+    }
+}
+
+void showFixRows(*var widgets.Interface ui, *var workbench.Workbench bench, areas.Area area)
+{
+    val helper = bench.helper() ?? return;
+    var rest = area;
+    var ?usize chosen = null;
+    for (i, *fix in helper.fixes.items())
+    {
+        if (ui.button(widgets.widgetNumber("fix", i), rest.cutTop(28), .Bulb, fix.title(), widgets.ButtonLook { iconColor = theme.warning, iconSize = 14 }))
+        {
+            chosen = i;
+        }
+    }
+    val index = chosen;
+    if (index != null)
+    {
+        val fix = unsafe helper.fixes.removeAt(index);
+        defer fix.release();
+        bench.applyChanges(fix.changes.items());
+        bench.showsFixes = false;
+    }
+}
+
+/// Notices when the mouse rests on something in the code, and asks what it is.
+void watchMouse(*var Window window, *var widgets.Interface ui, *var workbench.Workbench bench, areas.Area area)
+{
+    val file = bench.currentFile() ?? return;
+    if (window.menu != null || bench.showsSuggestions || bench.showsFixes || bench.dialog != .None)
+    {
+        window.restingOn = null;
+        return;
+    }
+    val resting = window.restingOn;
+    // The way from the code to the card must not close it.
+    val nearCard = areas.Area { x = window.card.x - 6, y = window.card.y - 8, width = window.card.width + 12, height = window.card.height + 16 };
+    if (resting != null && nearCard.contains(ui.mouseX, ui.mouseY))
+    {
+        return;
+    }
+    if (ui.isDown)
+    {
+        window.restingOn = null;
+        return;
+    }
+    val position = if (ui.isOver(area)) editor.positionBelowMouse(file, area, ui.canvas.codeWidth(theme.codeSize), ui.mouseX, ui.mouseY) else null;
+    if (position == null)
+    {
+        window.restingOn = null;
+        return;
+    }
+    var range = file.document.wordAt(position);
+    if (range.isEmpty())
+    {
+        range = documents.Range { start = position, end = position + 1 };
+    }
+    if (resting == null || resting != range)
+    {
+        window.restingOn = range;
+        window.restingSince = ui.now;
+        window.wasAsked = false;
+        window.card = areas.Area { x = 0, y = 0, width = 0, height = 0 };
+        ui.drawAgainAt(ui.now + 400);
+        return;
+    }
+    if (!window.wasAsked)
+    {
+        if (ui.now < window.restingSince + 400)
+        {
+            ui.drawAgainAt(window.restingSince + 400);
+            return;
+        }
+        window.wasAsked = true;
+        val helper = bench.helper() ?? return;
+        if (workbench.isCrucio(file.document.path()))
+        {
+            val place = file.document.placeOf(position);
+            helper.askForExplanation(file.document.path(), place);
+            helper.askForFixes(file.document.path(), place, place);
+        }
+    }
+}
+
+bool isInside(documents.Place place, documents.Place start, documents.Place end)
+{
+    val isAfterStart = place.line > start.line || place.line == start.line && place.column >= start.column;
+    val isBeforeEnd = place.line < end.line || place.line == end.line && place.column <= end.column;
+    return isAfterStart && isBeforeEnd;
+}
+
+/// Shows what the thing below the mouse is, and what is wrong with it.
+void showCard(*var Window window, *var widgets.Interface ui, *var workbench.Workbench bench)
+{
+    val resting = window.restingOn ?? return;
+    val file = bench.currentFile() ?? return;
+    val helper = bench.helper() ?? return;
+    if (!window.wasAsked || resting.end > file.document.text().length)
+    {
+        return;
+    }
+    val place = file.document.placeOf(resting.start);
+    var text = texts.TextBuilder.create();
+    defer text.release();
+    var isProblem = false;
+    for (*problem in bench.problems())
+    {
+        if (problem.path() == file.document.path() && isInside(place, problem.start, problem.end))
+        {
+            text.writeText(problem.message());
+            text.writeText("\n");
+            isProblem = true;
+        }
+    }
+    if (helper.explanation.length() > 0)
+    {
+        if (isProblem)
+        {
+            text.writeText("\n");
+        }
+        text.writeText(helper.explanation.text());
+    }
+    if (text.length() == 0)
+    {
+        return;
+    }
+    val fixesHeight = if (isProblem) cast<float32>(helper.fixes.count()) * 28 else 0;
+    val screenWidth = ui.canvas.width();
+    val size = layOut(ui, text.text(), areas.Area { x = 0, y = 0, width = mathematics.minimumOf<float32>(560, screenWidth - 40), height = 0 }, false);
+    val shownHeight = mathematics.minimumOf<float32>(size.height, 260);
+    val at = editor.placeOfPosition(file, window.codeArea, ui.canvas.codeWidth(theme.codeSize), resting.start);
+    val height = shownHeight + fixesHeight + 20;
+    val isAbove = at.y - height - 4 > window.codeArea.y;
+    val area = areas.Area
+    {
+        x = areas.positive(mathematics.minimumOf(at.x, screenWidth - size.width - 40)),
+        y = if (isAbove) at.y - height - 4 else at.y + theme.lineHeight + 4,
+        width = mathematics.maximumOf<float32>(size.width + 26, if (fixesHeight > 0) 260 else 0),
+        height = height,
+    };
+    window.card = area;
+    ui.cover(area);
+    ui.drawShadow(area, 6);
+    ui.canvas.outline(area, 6, if (isProblem) theme.faintText else theme.border, theme.bar);
+    var inner = areas.Area { x = area.x + 13, y = area.y + 10, width = area.width - 26, height = shownHeight };
+    ui.canvas.limitTo(inner);
+    _ = layOut(ui, text.text(), inner, true);
+    ui.canvas.limitTo(null);
+    if (fixesHeight > 0)
+    {
+        showFixRows(ui, bench, areas.Area { x = area.x + 6, y = inner.bottom() + 5, width = area.width - 12, height = fixesHeight });
+    }
+}
+
+/// Draws text with code in it, or only finds out how much space it takes.
+areas.Area layOut(*var widgets.Interface ui, string text, areas.Area area, bool draws)
+{
+    var y = area.y;
+    var float32 width = 0;
+    var isCode = false;
+    float32 lineHeight = 19;
+    for (line in texts.splitLines(text))
+    {
+        if (texts.startsWith(line, "```"))
+        {
+            isCode = !isCode;
+            continue;
+        }
+        if (line.length == 0)
+        {
+            y += 7;
+            continue;
+        }
+        if (isCode)
+        {
+            width = mathematics.maximumOf(width, ui.canvas.widthOf(line, .Code, theme.textSize) + 1);
+            if (draws)
+            {
+                writeColored(ui, areas.Area { x = area.x, y = y, width = area.width, height = lineHeight }, line);
+            }
+            y += lineHeight;
+            continue;
+        }
+        // Words go to the next line where there is no more room.
+        var float32 x = 0;
+        val space = ui.canvas.widthOf(" ", .Text, theme.textSize);
+        for (word in texts.splitWords(line))
+        {
+            val wordWidth = ui.canvas.widthOf(word, .Text, theme.textSize);
+            if (x > 0 && x + wordWidth > area.width)
+            {
+                x = 0;
+                y += lineHeight;
+            }
+            if (draws)
+            {
+                _ = ui.canvas.write(areas.Area { x = area.x + x, y = y, width = wordWidth + 2, height = lineHeight }, word, .Text, theme.textSize, theme.text);
+            }
+            x += wordWidth + space;
+            width = mathematics.maximumOf(width, x);
+        }
+        y += lineHeight;
+    }
+    return areas.Area { x = area.x, y = area.y, width = mathematics.minimumOf(width, area.width), height = y - area.y };
+}
+
+void writeColored(*var widgets.Interface ui, areas.Area area, string line)
+{
+    var found = collections.List<highlighting.Highlight>.create();
+    defer found.release();
+    highlighting.findHighlights(line, &var found);
+    val cell = ui.canvas.codeWidth(theme.textSize);
+    var usize column = 0;
+    var usize next = 0;
+    var x = area.x;
+    for (character in texts.charactersOf(line))
+    {
+        while (next < found.count() && found.items()[next].end <= column)
+        {
+            next += 1;
+        }
+        val isColored = next < found.count() && found.items()[next].start <= column;
+        ui.canvas.writeCharacter(character, x, area.y, area.height, theme.textSize, if (isColored) theme.ofWord(found.items()[next].kind) else theme.text);
+        column += editor.lengthOf(character);
+        x += cell;
+    }
+}
+
+// ------------------------------------------------------------ dialogs
+
+void showDialog(*var Window window, *var widgets.Interface ui, *var workbench.Workbench bench, float32 width, float32 height)
+{
+    val dialog = bench.dialog;
+    if (dialog == .None)
+    {
+        return;
+    }
+    window.menu = null;
+    ui.canvas.fill(areas.Area { x = 0, y = 0, width = width, height = height }, areas.Color { red = 0, green = 0, blue = 0, alpha = 110 });
+    val isBrowser = dialog == .OpenFolder || dialog == .NewProject;
+    val hasField = switch (dialog) { .NewFile, .NewFolder, .RenameFile, .RenameSymbol, .NewProject => true, else => false };
+    val title = switch (dialog)
+    {
+        .NewFile => "New file",
+        .NewFolder => "New folder",
+        .RenameFile => "Rename",
+        .DeleteFile => "Delete this for good?",
+        .RenameSymbol => "Rename everywhere",
+        .OpenFolder => "Open a folder",
+        .NewProject => "New project",
+        .CloseChanged, .QuitChanged => "Save your changes?",
+        .About, .None => name,
+    };
+    val action = switch (dialog)
+    {
+        .NewFile, .NewFolder, .NewProject => "Create",
+        .RenameFile, .RenameSymbol => "Rename",
+        .DeleteFile => "Delete",
+        .OpenFolder => "Open this folder",
+        .CloseChanged, .QuitChanged => "Save",
+        .About, .None => "Close",
+    };
+    var string about = switch (dialog)
+    {
+        .NewFile => "Without an ending, it becomes a Crucio file.",
+        .RenameFile, .DeleteFile => files.fileNameOf(bench.dialogPath.text()),
+        .RenameSymbol => "Changes the name in all files of the project.",
+        .NewProject => "It gets a folder of its own in the one below.",
+        .CloseChanged => "This file has changes that are not on the disk.",
+        .QuitChanged => "Some files have changes that are not on the disk.",
+        .About => "A small, modern systems language, and a place to write it.",
+        else => "",
+    };
+    float32 dialogWidth = if (isBrowser) 560 else 430;
+    var float32 dialogHeight = 60 + 56;
+    dialogHeight += if (about.length > 0) 26 else 0;
+    dialogHeight += if (hasField) 42 else 0;
+    dialogHeight += if (isBrowser) 300 else 0;
+    val area = areas.Area { x = mathematics.roundDown((width - dialogWidth) / 2), y = mathematics.roundDown(areas.positive(height - dialogHeight) / 2.5), width = dialogWidth, height = dialogHeight };
+    ui.drawShadow(area, 10);
+    ui.canvas.outline(area, 10, theme.border, theme.panel);
+    var rest = area.inside(20);
+    _ = ui.canvas.write(rest.cutTop(24), title, .Bold, 16, theme.text);
+    _ = rest.cutTop(6);
+    if (about.length > 0)
+    {
+        _ = ui.canvas.write(rest.cutTop(22), about, .Text, theme.textSize, theme.weakText);
+        _ = rest.cutTop(4);
+    }
+    var isDone = false;
+    if (hasField)
+    {
+        val number = widgets.widgetNumber("dialog");
+        if (bench.wantsDialogFocus)
+        {
+            ui.focused = number;
+            bench.wantsDialogFocus = false;
+        }
+        isDone = ui.textField(number, rest.cutTop(30), &var bench.dialogText, "Name");
+        _ = rest.cutTop(12);
+    }
+    var buttons = rest.cutBottom(30);
+    if (isBrowser)
+    {
+        _ = rest.cutBottom(14);
+        showFolders(window, ui, bench, rest);
+    }
+    var strong = widgets.ButtonLook.strong();
+    if (dialog == .DeleteFile)
+    {
+        strong.fill = theme.bad;
+    }
+    if (ui.button(widgets.widgetNumber("dialogDo"), buttons.cutRight(ui.buttonWidth(action, false) + 16), null, action, strong) || isDone || !hasField && dialog != .DeleteFile && ui.takeKey(sdl.SDLK_RETURN))
+    {
+        ui.focused = 0;
+        bench.answer();
+        return;
+    }
+    _ = buttons.cutRight(8);
+    var isClosed = ui.takeKey(sdl.SDLK_ESCAPE);
+    if (dialog != .About && ui.button(widgets.widgetNumber("dialogCancel"), buttons.cutRight(ui.buttonWidth("Cancel", false)), null, "Cancel", widgets.ButtonLook.solid()))
+    {
+        isClosed = true;
+    }
+    if (dialog == .CloseChanged || dialog == .QuitChanged)
+    {
+        if (ui.button(widgets.widgetNumber("dialogForget"), buttons.cutLeft(ui.buttonWidth("Do not save", false)), null, "Do not save", widgets.ButtonLook { color = theme.bad }))
+        {
+            if (dialog == .CloseChanged)
+            {
+                bench.closeFile(bench.current);
+            }
+            else
+            {
+                bench.wantsQuit = true;
+            }
+            isClosed = true;
+        }
+    }
+    if (isClosed)
+    {
+        bench.dialog = .None;
+        bench.dialogPath.clear();
+        ui.focused = 0;
+    }
+    // Nothing of this reaches the code.
+    ui.keys.clear();
+    ui.typedText.clear();
+}
+
+/// Lets people walk through folders by clicking them.
+void showFolders(*var Window window, *var widgets.Interface ui, *var workbench.Workbench bench, areas.Area area)
+{
+    var rest = area;
+    var head = rest.cutTop(32);
+    var ?string next = null;
+    val parent = files.folderOf(bench.browsedFolder.text());
+    var chosen = texts.TextBuilder.create();
+    defer chosen.release();
+    if (ui.button(widgets.widgetNumber("folderUp"), inMiddle(head.cutLeft(64), 26), .Undo, "Up", widgets.ButtonLook.solid()))
+    {
+        chosen.writeText(parent);
+    }
+    _ = head.cutLeft(10);
+    _ = ui.canvas.write(head, bench.browsedFolder.text(), .Text, theme.textSize, theme.text);
+    _ = rest.cutTop(4);
+    ui.canvas.outline(rest, 6, theme.border, theme.background);
+    rest = rest.inside(4);
+    val contents = files.readFolder(bench.browsedFolder.text()) catch (_)
+    {
+        showNothing(ui, rest, "This folder cannot be read.");
+        return;
+    };
+    defer contents.release();
+    var usize count = 0;
+    for (*entry in contents.entries())
+    {
+        if (entry.kind == .Folder && !texts.startsWith(entry.name, "."))
+        {
+            count += 1;
+        }
+    }
+    val whole = cast<float32>(count) * 26;
+    if (ui.isOver(rest))
+    {
+        window.browseScroll -= ui.wheel * 78;
+    }
+    window.browseScroll = mathematics.limitToRange(window.browseScroll, 0, areas.positive(whole - rest.height));
+    val bar = rest.cutRight(12);
+    window.browseScroll = ui.scrollBar(widgets.widgetNumber("browseScroll"), bar, window.browseScroll, rest.height, whole);
+    if (count == 0)
+    {
+        showNothing(ui, rest, "There are no other folders in here.");
+    }
+    ui.canvas.limitTo(rest);
+    var usize index = 0;
+    for (*entry in contents.entries())
+    {
+        if (entry.kind != .Folder || texts.startsWith(entry.name, "."))
+        {
+            continue;
+        }
+        var row = areas.Area { x = rest.x, y = rest.y + cast<float32>(index) * 26 - window.browseScroll, width = rest.width, height = 26 };
+        index += 1;
+        if (row.bottom() < rest.y || row.y > rest.bottom())
+        {
+            continue;
+        }
+        if (listRow(ui, widgets.widgetNumber("folder", index), row, rest))
+        {
+            chosen.writeText(bench.browsedFolder.text());
+            if (!texts.endsWith(chosen.text(), "/"))
+            {
+                chosen.writeText("/");
+            }
+            chosen.writeText(entry.name);
+        }
+        ui.canvas.drawIcon(row.cutLeft(30), .Folder, 15, theme.accent);
+        _ = ui.canvas.write(row, entry.name, .Text, theme.textSize, theme.text);
+    }
+    ui.canvas.limitTo(null);
+    if (chosen.length() > 0)
+    {
+        bench.browsedFolder.clear();
+        bench.browsedFolder.writeText(chosen.text());
+        window.browseScroll = 0;
+    }
+}
+
+test "places in what the compiler writes"
+{
+    val link = linkIn("source/main.cru:3:15: error: no") ?? OutputLink { path = "", line = 0, column = 0 };
+    expect(link.path == "source/main.cru" && link.line == 2 && link.column == 14);
+    expect(linkIn("nothing here") == null);
+}

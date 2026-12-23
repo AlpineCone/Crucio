@@ -1,0 +1,562 @@
+// Shows a file, and lets people change it with the mouse and the keyboard.
+
+import std.collections;
+import std.mathematics;
+import std.textBuffers;
+import std.texts;
+import areas;
+import documents;
+import highlighting;
+import icons;
+import problems;
+import theme;
+import widgets;
+
+/// A file that is open, and how it is shown.
+pub resource struct OpenFile
+{
+    pub documents.Document document;
+    pub float32 scrollX = 0;
+    pub float32 scrollY = 0;
+    collections.List<highlighting.Highlight> highlights;
+    int64 highlightedVersion = 0;
+    /// The version that the compiler knows.
+    pub int64 sentVersion = 0;
+    usize shownCursor = 0;
+    uint64 cursorSince = 0;
+    /// Whether the cursor has to be brought into view.
+    pub bool showsCursor = true;
+    /// Lines from here to there stay selected as a whole while the mouse moves.
+    documents.Range pressedRange = documents.Range { start = 0, end = 0 };
+
+    pub Self create(documents.Document document)
+    {
+        return Self { document = document, highlights = collections.List<highlighting.Highlight>.create() };
+    }
+
+    /// What the letter in front of a position belongs to.
+    pub highlighting.WordKind wordKindAt(*self, usize position)
+    {
+        for (highlight in self.highlights.items()[firstHighlight(self.highlights.items(), areas.positiveDifference(position, 1))..])
+        {
+            return if (highlight.start < position) highlight.kind else .Plain;
+        }
+        return .Plain;
+    }
+
+    pub void release(self)
+    {
+        self.document.release();
+        self.highlights.release();
+    }
+}
+
+/// What people want from the rest of the program.
+pub enum EditorRequest
+{
+    None,
+    Menu, // At the mouse.
+    RunProgram,
+    RunTest(usize line),
+    GoToDefinition,
+}
+
+float32 markWidth = 22;
+usize tabCells = 4;
+
+/// The number of cells in front of a column. A tab goes to the next multiple of four.
+usize cellOf(string line, usize column)
+{
+    var usize cell = 0;
+    for (letter in line[..mathematics.minimumOf(column, line.length)])
+    {
+        if (letter == '\t')
+        {
+            cell += tabCells - cell % tabCells;
+        }
+        else if (!documents.isInsideCharacter(letter))
+        {
+            cell += 1;
+        }
+    }
+    return cell;
+}
+
+/// The column of the character that is closest to a place, counted in cells.
+usize columnAt(string line, float32 wanted)
+{
+    var usize cell = 0;
+    for (column, letter in line)
+    {
+        if (documents.isInsideCharacter(letter))
+        {
+            continue;
+        }
+        usize width = if (letter == '\t') tabCells - cell % tabCells else 1;
+        if (wanted < cast<float32>(cell) + cast<float32>(width) / 2)
+        {
+            return column;
+        }
+        cell += width;
+    }
+    return line.length;
+}
+
+bool startsProgram(string line)
+{
+    return texts.startsWith(line, "void main(") || texts.startsWith(line, "!void main(") || texts.startsWith(line, "int32 main(");
+}
+
+/// Where the cursor is on the screen, for menus next to it.
+pub struct CursorPlace
+{
+    pub float32 x = 0;
+    pub float32 y = 0;
+}
+
+struct View
+{
+    areas.Area code;
+    float32 cellWidth;
+    float32 left; // Where the first cell is.
+    float32 top; // Where the first line is.
+
+    float32 lineTop(*self, usize line)
+    {
+        return self.top + cast<float32>(line) * theme.lineHeight;
+    }
+
+    float32 cellLeft(*self, usize cell)
+    {
+        return self.left + cast<float32>(cell) * self.cellWidth;
+    }
+}
+
+usize positionAtMouse(*documents.Document document, *View view, float32 x, float32 y)
+{
+    val line = (y - view.top) / theme.lineHeight;
+    if (line < 0)
+    {
+        return 0;
+    }
+    val index = cast<usize>(line);
+    if (index >= document.lineCount())
+    {
+        return document.text().length;
+    }
+    return document.lineRange(index).start + columnAt(document.lineText(index), (x - view.left) / view.cellWidth);
+}
+
+/// The position in the text below the mouse, or null if there is no letter.
+pub ?usize positionBelowMouse(*OpenFile file, areas.Area area, float32 cellWidth, float32 x, float32 y)
+{
+    val view = viewOf(file, area, cellWidth);
+    if (!view.code.contains(x, y))
+    {
+        return null;
+    }
+    val line = cast<usize>((y - view.top) / theme.lineHeight);
+    if (line >= file.document.lineCount())
+    {
+        return null;
+    }
+    val text = file.document.lineText(line);
+    val cell = (x - view.left) / view.cellWidth;
+    if (cell < 0 || cell >= cast<float32>(cellOf(text, text.length)))
+    {
+        return null;
+    }
+    return file.document.lineRange(line).start + columnAt(text, cell - 0.5);
+}
+
+float32 gutterWidth(*OpenFile file, float32 cellWidth)
+{
+    var count = file.document.lineCount();
+    var float32 digits = 3;
+    while (count >= 1000)
+    {
+        count /= 10;
+        digits += 1;
+    }
+    return markWidth + digits * cellWidth + 16;
+}
+
+View viewOf(*OpenFile file, areas.Area area, float32 cellWidth)
+{
+    var code = area;
+    _ = code.cutLeft(gutterWidth(file, cellWidth));
+    return View { code = code, cellWidth = cellWidth, left = code.x + 4 - file.scrollX, top = code.y + 6 - file.scrollY };
+}
+
+/// Where the cursor is now.
+pub CursorPlace placeOfPosition(*OpenFile file, areas.Area area, float32 cellWidth, usize position)
+{
+    val view = viewOf(file, area, cellWidth);
+    val place = file.document.placeOf(position);
+    return CursorPlace { x = view.cellLeft(cellOf(file.document.lineText(place.line), place.column)), y = view.lineTop(place.line) };
+}
+
+void scrollToCursor(*var OpenFile file, *View view)
+{
+    val place = file.document.placeOf(file.document.cursor);
+    val top = cast<float32>(place.line) * theme.lineHeight;
+    val left = cast<float32>(cellOf(file.document.lineText(place.line), place.column)) * view.cellWidth;
+    if (top < file.scrollY + theme.lineHeight)
+    {
+        file.scrollY = areas.positive(top - 2 * theme.lineHeight);
+    }
+    if (top + 3 * theme.lineHeight > file.scrollY + view.code.height)
+    {
+        file.scrollY = top + 3 * theme.lineHeight - view.code.height;
+    }
+    if (left < file.scrollX)
+    {
+        file.scrollX = areas.positive(left - 40);
+    }
+    if (left + 60 > file.scrollX + view.code.width)
+    {
+        file.scrollX = left + 60 - view.code.width;
+    }
+}
+
+/// Shows a file in this area, and changes it with everything that was typed.
+pub EditorRequest showEditor(*var widgets.Interface ui, *var OpenFile file, areas.Area area, []problems.Problem found, string wanted)
+{
+    val document = &var file.document;
+    val cellWidth = ui.canvas.codeWidth(theme.codeSize);
+    var request = EditorRequest.None;
+    ui.canvas.fill(area, theme.background);
+
+    val typedVersion = document.version;
+    val typedCursor = document.cursor;
+    if (ui.focused == 0)
+    {
+        _ = ui.typeInto(document, false);
+    }
+    if (document.version != typedVersion || document.cursor != typedCursor)
+    {
+        file.showsCursor = true;
+    }
+
+    // Scrolling.
+    if (ui.isOver(area))
+    {
+        file.scrollY -= ui.wheel * 3 * theme.lineHeight;
+        file.scrollX = areas.positive(file.scrollX + ui.sideWheel * 6 * cellWidth);
+    }
+    var view = viewOf(file, area, cellWidth);
+    if (file.showsCursor)
+    {
+        scrollToCursor(file, &view);
+        file.showsCursor = false;
+    }
+    // Lines at the end can be brought to the middle, if there are many.
+    val textHeight = cast<float32>(document.lineCount() + 1) * theme.lineHeight;
+    val whole = if (textHeight > area.height) textHeight + area.height * 0.5 else textHeight;
+    file.scrollY = mathematics.limitToRange(file.scrollY, 0, areas.positive(whole - area.height));
+    view = viewOf(file, area, cellWidth);
+
+    // The mouse in the text.
+    var textArea = view.code;
+    val scrollArea = textArea.cutRight(14);
+    val touch = ui.touch(widgets.widgetNumber("code"), textArea);
+    if (touch.isOver)
+    {
+        ui.mouseShape = .Text;
+    }
+    if (touch.isRightClicked)
+    {
+        ui.focused = 0;
+        val position = positionAtMouse(document, &view, ui.mouseX, ui.mouseY);
+        val range = document.selection();
+        if (position < range.start || position > range.end || range.isEmpty())
+        {
+            document.moveTo(position, false);
+        }
+        request = .Menu;
+    }
+    if (touch.isHeld)
+    {
+        ui.focused = 0;
+        val position = positionAtMouse(document, &view, ui.mouseX, ui.mouseY);
+        if (ui.wasPressed)
+        {
+            document.moveTo(position, ui.isShiftDown);
+            file.pressedRange = documents.Range { start = document.anchor, end = document.anchor };
+            if (ui.clickCount == 2)
+            {
+                file.pressedRange = document.wordAt(position);
+            }
+            else if (ui.clickCount >= 3)
+            {
+                val line = document.lineRange(document.lineOf(position));
+                file.pressedRange = documents.Range { start = line.start, end = mathematics.minimumOf(line.end + 1, document.text().length) };
+            }
+            if (ui.isControlDown)
+            {
+                request = .GoToDefinition;
+            }
+        }
+        val pressed = file.pressedRange;
+        if (position < pressed.start)
+        {
+            document.moveTo(pressed.end, false);
+            document.moveTo(if (pressed.isEmpty()) position else document.wordAt(position).start, true);
+        }
+        else
+        {
+            document.moveTo(pressed.start, false);
+            val end = if (pressed.isEmpty() || position <= pressed.end) position else document.wordAt(position).end;
+            document.moveTo(mathematics.maximumOf(end, pressed.end), true);
+        }
+        // Goes on while the mouse is above or below.
+        if (ui.mouseY < area.y || ui.mouseY > area.bottom())
+        {
+            file.scrollY += if (ui.mouseY < area.y) -theme.lineHeight else theme.lineHeight;
+            ui.drawAgainAt(ui.now + 40);
+        }
+    }
+
+    if (file.highlightedVersion != document.version)
+    {
+        highlighting.findHighlights(document.text(), &var file.highlights);
+        file.highlightedVersion = document.version;
+    }
+
+    val firstLine = cast<usize>(areas.positive(area.y - view.top) / theme.lineHeight);
+    val lastLine = mathematics.minimumOf(firstLine + cast<usize>(area.height / theme.lineHeight) + 2, document.lineCount());
+    val cursorLine = document.lineOf(document.cursor);
+    val selection = document.selection();
+    val word = document.wordAt(document.cursor);
+    val sameWord = if (selection.isEmpty() || selection.start == word.start && selection.end == word.end) document.text()[word.start..word.end] else "";
+
+    // Behind the text.
+    ui.canvas.limitTo(area);
+    if (selection.isEmpty() && ui.focused == 0)
+    {
+        ui.canvas.fill(areas.Area { x = area.x, y = view.lineTop(cursorLine), width = area.width, height = theme.lineHeight }, theme.currentLine);
+    }
+    ui.canvas.limitTo(view.code);
+    for (line in firstLine..lastLine)
+    {
+        val text = document.lineText(line);
+        val range = document.lineRange(line);
+        val top = view.lineTop(line);
+        if (wanted.length > 0)
+        {
+            showSameWords(ui, &view, text, wanted, top, theme.foundText, false);
+        }
+        else if (sameWord.length > 1 && !highlighting.isKeyword(sameWord))
+        {
+            showSameWords(ui, &view, text, sameWord, top, theme.sameWord, true);
+        }
+        if (!selection.isEmpty() && selection.start <= range.end && selection.end > range.start)
+        {
+            val start = cellOf(text, if (selection.start > range.start) selection.start - range.start else 0);
+            val end = cellOf(text, mathematics.minimumOf(selection.end, range.end) - range.start) + (if (selection.end > range.end) cast<usize>(1) else 0);
+            ui.canvas.fill(areas.Area { x = view.cellLeft(start), y = top, width = view.cellWidth * cast<float32>(end - start), height = theme.lineHeight }, theme.selection);
+        }
+    }
+    showText(ui, file, &view, firstLine, lastLine);
+    for (*problem in found)
+    {
+        if (problem.path() == document.path())
+        {
+            underline(ui, document, &view, problem, firstLine, lastLine);
+        }
+    }
+
+    // The cursor.
+    if (ui.focused == 0)
+    {
+        if (file.shownCursor != document.cursor || file.cursorSince == 0)
+        {
+            file.shownCursor = document.cursor;
+            file.cursorSince = ui.now;
+        }
+        val phase = (ui.now - file.cursorSince) / 530;
+        ui.drawAgainAt(file.cursorSince + (phase + 1) * 530);
+        val place = document.placeOf(document.cursor);
+        val x = view.cellLeft(cellOf(document.lineText(place.line), place.column));
+        val cursorArea = areas.Area { x = x, y = view.lineTop(place.line) + 2, width = 2, height = theme.lineHeight - 4 };
+        ui.typingArea = cursorArea;
+        if (phase % 2 == 0)
+        {
+            ui.canvas.fill(cursorArea, theme.accent);
+        }
+    }
+
+    // Numbers of lines, and what stands next to them.
+    var gutter = area;
+    gutter = gutter.cutLeft(gutterWidth(file, cellWidth));
+    ui.canvas.limitTo(gutter);
+    for (line in firstLine..lastLine)
+    {
+        val top = view.lineTop(line);
+        var row = areas.Area { x = gutter.x, y = top, width = gutter.width, height = theme.lineHeight };
+        val mark = row.cutLeft(markWidth);
+        var digits = ['\0'; 20];
+        val number = textBuffers.formatIntoBuffer(&var digits[..], "{line + 1}") ?? "";
+        _ = row.cutRight(16);
+        _ = row.cutLeft(row.width - cellWidth * cast<float32>(number.length));
+        _ = ui.canvas.write(row, number, .Code, theme.codeSize, if (line == cursorLine) theme.text else theme.faintText);
+
+        val text = document.lineText(line);
+        val isTest = texts.startsWith(text, "test \"");
+        if (startsProgram(text) || isTest)
+        {
+            val button = widgets.ButtonLook { iconColor = theme.good, iconSize = 13, hint = if (isTest) "Run this test" else "Run the program" };
+            if (ui.button(widgets.widgetNumber("line", line), mark, .Run, "", button))
+            {
+                request = if (isTest) .RunTest(line) else .RunProgram;
+            }
+        }
+    }
+    for (*problem in found)
+    {
+        if (problem.path() == document.path() && problem.start.line >= firstLine && problem.start.line < lastLine)
+        {
+            val mark = areas.Area { x = gutter.x, y = view.lineTop(problem.start.line), width = markWidth, height = theme.lineHeight };
+            ui.canvas.fill(mark, if (problem.start.line == cursorLine) theme.currentLine else theme.background);
+            ui.canvas.drawIcon(mark, iconOf(problem.severity), 14, colorOf(problem.severity));
+        }
+    }
+    ui.canvas.limitTo(area);
+
+    file.scrollY = ui.scrollBar(widgets.widgetNumber("codeScroll"), scrollArea, file.scrollY, area.height, whole);
+    for (*problem in found)
+    {
+        if (problem.path() == document.path())
+        {
+            val y = scrollArea.y + scrollArea.height * cast<float32>(problem.start.line) * theme.lineHeight / whole;
+            ui.canvas.fill(areas.Area { x = scrollArea.right() - 4, y = y, width = 4, height = 3 }, colorOf(problem.severity));
+        }
+    }
+    ui.canvas.limitTo(null);
+    return request;
+}
+
+pub icons.Icon iconOf(problems.Severity severity)
+{
+    return switch (severity) { .Error => .Error, .Warning => .Warning, .Information => .Information };
+}
+
+pub areas.Color colorOf(problems.Severity severity)
+{
+    return switch (severity) { .Error => theme.bad, .Warning => theme.warning, .Information => theme.accent };
+}
+
+void showSameWords(*var widgets.Interface ui, *View view, string line, string word, float32 top, areas.Color color, bool isWholeWord)
+{
+    var usize start = 0;
+    while (start < line.length)
+    {
+        val found = texts.positionOf(line[start..], word) ?? return;
+        val here = start + found;
+        val end = here + word.length;
+        if (!isWholeWord || (here == 0 || !documents.isWordLetter(line[here - 1])) && (end == line.length || !documents.isWordLetter(line[end])))
+        {
+            val cell = cellOf(line, here);
+            val width = cellOf(line, end) - cell;
+            ui.canvas.fillRound(areas.Area { x = view.cellLeft(cell) - 1, y = top + 2, width = cast<float32>(width) * view.cellWidth + 2, height = theme.lineHeight - 4 }, 3, color);
+        }
+        start = end;
+    }
+}
+
+/// The first highlight that ends after a position.
+usize firstHighlight([]highlighting.Highlight highlights, usize position)
+{
+    var usize low = 0;
+    var high = highlights.length;
+    while (low < high)
+    {
+        val middle = (low + high) / 2;
+        if (highlights[middle].end <= position)
+        {
+            low = middle + 1;
+        }
+        else
+        {
+            high = middle;
+        }
+    }
+    return low;
+}
+
+void showText(*var widgets.Interface ui, *OpenFile file, *View view, usize firstLine, usize lastLine)
+{
+    val highlights = file.highlights.items();
+    if (firstLine >= lastLine)
+    {
+        return;
+    }
+    var next = firstHighlight(highlights, file.document.lineRange(firstLine).start);
+    val right = view.code.right();
+    for (line in firstLine..lastLine)
+    {
+        val range = file.document.lineRange(line);
+        val text = file.document.text()[range.start..range.end];
+        val top = view.lineTop(line);
+        var usize cell = 0;
+        var usize column = 0;
+        for (character in texts.charactersOf(text))
+        {
+            val position = range.start + column;
+            val x = view.cellLeft(cell);
+            column += lengthOf(character);
+            if (character == '\t')
+            {
+                cell += tabCells - cell % tabCells;
+                continue;
+            }
+            cell += 1;
+            if (character == ' ' || x > right || x + view.cellWidth < view.code.x)
+            {
+                continue;
+            }
+            while (next < highlights.length && highlights[next].end <= position)
+            {
+                next += 1;
+            }
+            val isColored = next < highlights.length && highlights[next].start <= position;
+            val color = if (isColored) theme.ofWord(highlights[next].kind) else theme.text;
+            ui.canvas.writeCharacter(character, x, top, theme.lineHeight, theme.codeSize, color);
+        }
+    }
+}
+
+/// How many bytes a character has in UTF-8.
+pub usize lengthOf(char32 character)
+{
+    val code = cast<uint32>(character);
+    return if (code < 0x80) 1 else if (code < 0x800) 2 else if (code < 0x10000) 3 else 4;
+}
+
+/// Draws a wave below what a problem is about.
+void underline(*var widgets.Interface ui, *documents.Document document, *View view, *problems.Problem problem, usize firstLine, usize lastLine)
+{
+    for (line in mathematics.maximumOf(problem.start.line, firstLine)..mathematics.maximumOf(mathematics.minimumOf(problem.end.line + 1, lastLine), mathematics.maximumOf(problem.start.line, firstLine)))
+    {
+        val text = document.lineText(line);
+        val start = cellOf(text, if (line == problem.start.line) problem.start.column else 0);
+        val end = mathematics.maximumOf(cellOf(text, if (line == problem.end.line) problem.end.column else text.length), start + 1);
+        val y = view.lineTop(line) + theme.lineHeight - 4;
+        var x = view.cellLeft(start);
+        var isHigh = false;
+        while (x < view.cellLeft(end))
+        {
+            ui.canvas.fill(areas.Area { x = x, y = if (isHigh) y else y + 1.5, width = 2, height = 1.5 }, colorOf(problem.severity));
+            x += 2;
+            isHigh = !isHigh;
+        }
+    }
+}
+
+test "columns and cells"
+{
+    expect(cellOf("\ta\tb", 3) == 8);
+    expect(cellOf("äb", 2) == 1);
+    expect(columnAt("äb", 1.2) == 2);
+    expect(columnAt("\ta", 1) == 0 && columnAt("\ta", 3) == 1 && columnAt("ab", 9) == 2);
+}

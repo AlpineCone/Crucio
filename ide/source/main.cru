@@ -1,0 +1,267 @@
+// Opens the window, and waits for what people do.
+
+import std.console;
+import std.files;
+import std.processes;
+import std.texts;
+import assistant;
+import canvas;
+import widgets;
+import window;
+import workbench;
+import c "SDL3/SDL.h" as sdl;
+
+/// Other threads call this when the compiler or a program has written something.
+void wakeUp()
+{
+    var event = sdl.SDL_Event { type = sdl.SDL_EVENT_USER };
+    _ = unsafe sdl.SDL_PushEvent(&var event);
+}
+
+/// The compiler next to this program, or the one that the system knows.
+@escapes texts.TextBuilder findCompiler()
+{
+    val chosen = processes.environmentVariable("CRUCIO");
+    if (chosen != null)
+    {
+        return chosen;
+    }
+    var path = texts.TextBuilder.create();
+    val folder = unsafe sdl.SDL_GetBasePath();
+    if (folder != null)
+    {
+        path.writeText(unsafe texts.textFromZeroEnded(folder));
+        path.writeText(if (target.operatingSystem == .Windows) "crucio.exe" else "crucio");
+        if (files.isFile(path.text()))
+        {
+            return path;
+        }
+    }
+    path.clear();
+    path.writeText("crucio");
+    return path;
+}
+
+void main()
+{
+    if (!sdl.SDL_Init(sdl.SDL_INIT_VIDEO))
+    {
+        console.printErrorLine("There is no screen to draw on.");
+        processes.exitProgram(1);
+    }
+    val handle = unsafe sdl.SDL_CreateWindow("Crucio".pointer, 1280, 820, sdl.SDL_WINDOW_RESIZABLE | sdl.SDL_WINDOW_HIGH_PIXEL_DENSITY) ?? fatal();
+    val renderer = unsafe sdl.SDL_CreateRenderer(handle, null) ?? fatal();
+    _ = unsafe sdl.SDL_SetRenderVSync(renderer, 1);
+    _ = unsafe sdl.SDL_SetWindowMinimumSize(handle, 720, 460);
+    _ = unsafe sdl.SDL_StartTextInput(handle);
+    runWindow(handle, renderer);
+    unsafe
+    {
+        sdl.SDL_DestroyRenderer(renderer);
+        sdl.SDL_DestroyWindow(handle);
+    }
+    sdl.SDL_Quit();
+}
+
+never fatal()
+{
+    val reason = unsafe sdl.SDL_GetError();
+    if (reason != null)
+    {
+        console.printErrorLine("The window cannot be opened: {unsafe texts.textFromZeroEnded(reason)}");
+    }
+    processes.exitProgram(1);
+}
+
+void runWindow(@escapes *var sdl.SDL_Window handle, @escapes *var sdl.SDL_Renderer renderer)
+{
+    val drawing = canvas.Canvas.create(renderer, unsafe sdl.SDL_GetWindowDisplayScale(handle)) ?? fatal();
+    var ui = widgets.Interface.create(drawing);
+    defer ui.release();
+    val compiler = findCompiler();
+    defer compiler.release();
+    var bench = workbench.Workbench.create(compiler.text(), wakeUp);
+    defer bench.release();
+    var view = window.Window.create();
+    defer view.release();
+
+    val arguments = processes.programArguments();
+    defer arguments.release();
+    if (arguments.count() > 0)
+    {
+        openArgument(&var bench, arguments.items()[0]);
+    }
+
+    var shape = widgets.MouseShape.Arrow;
+    while (!bench.wantsQuit)
+    {
+        bench.talkToCompiler();
+        bench.readProgram();
+        var width = 0;
+        var height = 0;
+        unsafe
+        {
+            val scale = sdl.SDL_GetWindowDisplayScale(handle);
+            if (scale > 0)
+            {
+                ui.canvas.scale = scale;
+            }
+            _ = sdl.SDL_GetRenderOutputSize(renderer, &var width, &var height);
+        }
+        ui.startFrame(sdl.SDL_GetTicks());
+        val scale = ui.canvas.scale;
+        window.showWindow(&var view, &var ui, &var bench, cast<float32>(width) / scale, cast<float32>(height) / scale);
+        ui.endFrame();
+        ui.canvas.show();
+        if (ui.mouseShape != shape)
+        {
+            shape = ui.mouseShape;
+            showMouse(shape);
+        }
+
+        // Sleeps until something happens, or until the cursor blinks.
+        var event = sdl.SDL_Event { type = 0 };
+        val now = sdl.SDL_GetTicks();
+        val pause = if (ui.nextFrame == 0) 60_000 else if (ui.nextFrame <= now) 1 else cast<int32>(ui.nextFrame - now);
+        if (unsafe sdl.SDL_WaitEventTimeout(&var event, pause))
+        {
+            var isMore = true;
+            while (isMore)
+            {
+                // A click is one frame, so that none is lost when they come fast.
+                if (handleEvent(&var ui, &var bench, &event, handle))
+                {
+                    break;
+                }
+                isMore = unsafe sdl.SDL_PollEvent(&var event);
+            }
+        }
+    }
+}
+
+void openArgument(*var workbench.Workbench bench, string argument)
+{
+    var path = texts.TextBuilder.create();
+    defer path.release();
+    val isWhole = texts.startsWith(argument, "/") || argument.length > 1 && argument[1] == ':';
+    if (!isWhole)
+    {
+        val here = files.currentFolder() catch (_) return;
+        defer here.release();
+        path.writeText(here.text());
+        if (argument != ".")
+        {
+            path.writeText("/");
+        }
+    }
+    if (argument != ".")
+    {
+        path.writeText(texts.trimSpaces(argument));
+    }
+    while (path.length() > 1 && texts.endsWith(path.text(), "/"))
+    {
+        val shorter = assistant.copyOf(path.text()[..path.length() - 1]);
+        replaceValue(&var path, shorter).release();
+    }
+    if (files.isFolder(path.text()))
+    {
+        bench.openFolder(path.text());
+    }
+    else
+    {
+        bench.openFolder(files.folderOf(path.text()));
+        bench.openFile(path.text());
+    }
+}
+
+void showMouse(widgets.MouseShape shape)
+{
+    val kind = switch (shape)
+    {
+        .Arrow => sdl.SDL_SYSTEM_CURSOR_DEFAULT,
+        .Hand => sdl.SDL_SYSTEM_CURSOR_POINTER,
+        .Text => sdl.SDL_SYSTEM_CURSOR_TEXT,
+        .ResizeSideways => sdl.SDL_SYSTEM_CURSOR_EW_RESIZE,
+        .ResizeUpDown => sdl.SDL_SYSTEM_CURSOR_NS_RESIZE,
+    };
+    _ = unsafe sdl.SDL_SetCursor(mouseCursor(cast<usize>(kind)));
+}
+
+var [32]?*var sdl.SDL_Cursor cursors = [null; 32];
+
+/// Every shape is made only once.
+?*var sdl.SDL_Cursor mouseCursor(usize kind)
+{
+    if (cursors[kind] == null)
+    {
+        cursors[kind] = unsafe sdl.SDL_CreateSystemCursor(cast<uint32>(kind));
+    }
+    return cursors[kind];
+}
+
+/// Notes what happened. Returns true if it has to be drawn before anything else.
+bool handleEvent(*var widgets.Interface ui, *var workbench.Workbench bench, *sdl.SDL_Event event, *var sdl.SDL_Window handle)
+{
+    // The mouse is counted in units of the window, which can be larger than pixels.
+    val density = unsafe sdl.SDL_GetWindowPixelDensity(handle) / ui.canvas.scale;
+    switch (unsafe event.type)
+    {
+        sdl.SDL_EVENT_QUIT => bench.execute(.Quit),
+        sdl.SDL_EVENT_MOUSE_MOTION =>
+        {
+            ui.mouseX = unsafe event.motion.x * density;
+            ui.mouseY = unsafe event.motion.y * density;
+        }
+        sdl.SDL_EVENT_WINDOW_MOUSE_LEAVE =>
+        {
+            if (!ui.isDown)
+            {
+                ui.mouseX = -1;
+                ui.mouseY = -1;
+            }
+        }
+        sdl.SDL_EVENT_MOUSE_BUTTON_DOWN, sdl.SDL_EVENT_MOUSE_BUTTON_UP =>
+        {
+            val button = unsafe event.button;
+            ui.mouseX = button.x * density;
+            ui.mouseY = button.y * density;
+            if (button.button == sdl.SDL_BUTTON_LEFT)
+            {
+                ui.isDown = button.down;
+                ui.wasPressed = button.down;
+                ui.wasReleased = !button.down;
+                ui.clickCount = button.clicks;
+                _ = sdl.SDL_CaptureMouse(button.down);
+            }
+            else if (button.button == sdl.SDL_BUTTON_RIGHT)
+            {
+                ui.wasRightPressed = button.down;
+            }
+            return true;
+        }
+        sdl.SDL_EVENT_MOUSE_WHEEL =>
+        {
+            ui.wheel += unsafe event.wheel.y;
+            ui.sideWheel += unsafe event.wheel.x;
+        }
+        sdl.SDL_EVENT_KEY_DOWN, sdl.SDL_EVENT_KEY_UP =>
+        {
+            val key = unsafe event.key;
+            val control = key.mod & (if (target.operatingSystem == .MacOs) sdl.SDL_KMOD_GUI else sdl.SDL_KMOD_CTRL) != 0;
+            ui.isShiftDown = key.mod & sdl.SDL_KMOD_SHIFT != 0;
+            ui.isControlDown = control;
+            if (key.down)
+            {
+                ui.keys.append(widgets.Key { code = key.key, control = control, shift = ui.isShiftDown, alt = key.mod & sdl.SDL_KMOD_ALT != 0 });
+                return true;
+            }
+        }
+        sdl.SDL_EVENT_TEXT_INPUT =>
+        {
+            ui.typedText.writeText(unsafe texts.textFromZeroEnded(event.text.text ?? return false));
+            return true;
+        }
+        else => {}
+    }
+    return false;
+}

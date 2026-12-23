@@ -1,0 +1,131 @@
+// The files and folders at the side.
+
+import std.collections;
+import std.files;
+import std.texts;
+
+pub resource struct TreeRow
+{
+    texts.TextBuilder pathText;
+    pub usize depth;
+    pub bool isFolder;
+    pub bool isOpen;
+
+    pub string path(*self)
+    {
+        return self.pathText.text();
+    }
+
+    pub string name(*self)
+    {
+        return files.fileNameOf(self.path());
+    }
+
+    pub void release(self)
+    {
+        self.pathText.release();
+    }
+}
+
+pub resource struct FileTree
+{
+    texts.TextBuilder folder;
+    pub collections.List<TreeRow> rows;
+    /// The folders that are shown with what is in them.
+    texts.TextList openFolders;
+
+    @escapes pub Self create(string folder)
+    {
+        var result = Self { folder = texts.TextBuilder.create(), rows = collections.List<TreeRow>.create(), openFolders = texts.TextList.create() };
+        result.folder.writeText(folder);
+        result.refresh();
+        return result;
+    }
+
+    pub void release(self)
+    {
+        self.folder.release();
+        self.rows.releaseEach(void(TreeRow row) { row.release(); });
+        self.openFolders.release();
+    }
+
+    /// Reads all folders that are shown again.
+    pub void refresh(*var self)
+    {
+        self.rows.clearEach(void(TreeRow row) { row.release(); });
+        if (self.folder.length() == 0)
+        {
+            return;
+        }
+        var folder = texts.TextBuilder.create();
+        defer folder.release();
+        folder.writeText(self.folder.text());
+        self.addFolder(folder.text(), 0);
+    }
+
+    bool isOpenFolder(*self, string path)
+    {
+        for (open in self.openFolders.items())
+        {
+            if (open == path)
+            {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    void addFolder(*var self, string folder, usize depth)
+    {
+        val contents = files.readFolder(folder) catch (_) return;
+        defer contents.release();
+        // Folders come first.
+        for (wantsFolders in [true, false])
+        {
+            for (*entry in contents.entries())
+            {
+                val isFolder = entry.kind == .Folder;
+                if (isFolder != wantsFolders || texts.startsWith(entry.name, ".") || isFolder && depth == 0 && entry.name == "build")
+                {
+                    continue;
+                }
+                var path = texts.TextBuilder.create();
+                path.writeText(folder);
+                path.writeText("/");
+                path.writeText(entry.name);
+                var copy = texts.TextBuilder.create();
+                defer copy.release();
+                copy.writeText(path.text());
+                val isOpen = isFolder && self.isOpenFolder(path.text());
+                self.rows.append(TreeRow { pathText = path, depth = depth, isFolder = isFolder, isOpen = isOpen });
+                if (isOpen && depth < 40)
+                {
+                    self.addFolder(copy.text(), depth + 1);
+                }
+            }
+        }
+    }
+
+    pub void toggle(*var self, string path)
+    {
+        var remaining = texts.TextList.create();
+        var wasOpen = false;
+        for (open in self.openFolders.items())
+        {
+            if (open == path)
+            {
+                wasOpen = true;
+            }
+            else
+            {
+                remaining.append(open);
+            }
+        }
+        if (!wasOpen)
+        {
+            remaining.append(path);
+        }
+        replaceValue(&var self.openFolders, remaining).release();
+        self.refresh();
+    }
+}

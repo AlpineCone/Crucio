@@ -1,0 +1,199 @@
+// Everything that menus, buttons and keys can do.
+
+import icons;
+import c "SDL3/SDL.h" as sdl;
+
+pub enum Command
+{
+    NewProject,
+    OpenFolder,
+    NewFile,
+    NewFolder,
+    Save,
+    SaveAll,
+    CloseFile,
+    Quit,
+    Undo,
+    Redo,
+    Cut,
+    Copy,
+    Paste,
+    SelectAll,
+    Find,
+    Replace,
+    ToggleComment,
+    FormatFile,
+    GoToDefinition,
+    FindUses,
+    RenameSymbol,
+    ShowFixes,
+    Suggest,
+    ToggleFiles,
+    ToggleBottom,
+    LargerText,
+    SmallerText,
+    Run,
+    Stop,
+    Test,
+    Build,
+    RenameFile,
+    DeleteFile,
+    About,
+
+    pub string title(*self)
+    {
+        return switch (*self)
+        {
+            .NewProject => "New project…",
+            .OpenFolder => "Open folder…",
+            .NewFile => "New file…",
+            .NewFolder => "New folder…",
+            .Save => "Save",
+            .SaveAll => "Save all",
+            .CloseFile => "Close file",
+            .Quit => "Quit",
+            .Undo => "Undo",
+            .Redo => "Redo",
+            .Cut => "Cut",
+            .Copy => "Copy",
+            .Paste => "Paste",
+            .SelectAll => "Select all",
+            .Find => "Find…",
+            .Replace => "Replace…",
+            .ToggleComment => "Turn into comment",
+            .FormatFile => "Clean up style",
+            .GoToDefinition => "Go to declaration",
+            .FindUses => "Find all uses",
+            .RenameSymbol => "Rename everywhere…",
+            .ShowFixes => "Show fixes",
+            .Suggest => "Suggest names",
+            .ToggleFiles => "Files",
+            .ToggleBottom => "Problems and output",
+            .LargerText => "Larger text",
+            .SmallerText => "Smaller text",
+            .Run => "Run",
+            .Stop => "Stop",
+            .Test => "Run all tests",
+            .Build => "Build",
+            .RenameFile => "Rename…",
+            .DeleteFile => "Delete…",
+            .About => "About this program",
+        };
+    }
+
+    pub ?icons.Icon icon(*self)
+    {
+        return switch (*self)
+        {
+            .NewProject => .Module,
+            .OpenFolder => .Open,
+            .NewFile => .NewFile,
+            .NewFolder => .Folder,
+            .Save, .SaveAll => .Save,
+            .CloseFile => .Close,
+            .Undo => .Undo,
+            .Redo => .Redo,
+            .Cut => .Cut,
+            .Copy => .Copy,
+            .Paste => .Paste,
+            .Find, .Replace, .FindUses => .Search,
+            .FormatFile => .Clean,
+            .ShowFixes => .Bulb,
+            .Run => .Run,
+            .Stop => .Stop,
+            .Test => .Test,
+            .Build => .Check,
+            .DeleteFile => .Close,
+            .About => .Information,
+            else => null,
+        };
+    }
+
+    /// The keys that do the same, for those who like them.
+    pub ?Shortcut shortcut(*self)
+    {
+        return switch (*self)
+        {
+            .NewFile => Shortcut { code = sdl.SDLK_N, name = "Ctrl+N" },
+            .OpenFolder => Shortcut { code = sdl.SDLK_O, name = "Ctrl+O" },
+            .Save => Shortcut { code = sdl.SDLK_S, name = "Ctrl+S" },
+            .SaveAll => Shortcut { code = sdl.SDLK_S, hasShift = true, name = "Ctrl+Shift+S" },
+            .CloseFile => Shortcut { code = sdl.SDLK_W, name = "Ctrl+W" },
+            .Undo => Shortcut { code = sdl.SDLK_Z, name = "Ctrl+Z" },
+            .Redo => Shortcut { code = sdl.SDLK_Z, hasShift = true, name = "Ctrl+Shift+Z" },
+            .Cut => Shortcut { code = sdl.SDLK_X, name = "Ctrl+X" },
+            .Copy => Shortcut { code = sdl.SDLK_C, name = "Ctrl+C" },
+            .Paste => Shortcut { code = sdl.SDLK_V, name = "Ctrl+V" },
+            .SelectAll => Shortcut { code = sdl.SDLK_A, name = "Ctrl+A" },
+            .Find => Shortcut { code = sdl.SDLK_F, name = "Ctrl+F" },
+            .Replace => Shortcut { code = sdl.SDLK_H, name = "Ctrl+H" },
+            .ToggleComment => Shortcut { code = sdl.SDLK_SLASH, name = "Ctrl+/" },
+            .FormatFile => Shortcut { code = sdl.SDLK_F, hasShift = true, name = "Ctrl+Shift+F" },
+            .GoToDefinition => Shortcut { code = sdl.SDLK_F12, hasControl = false, name = "F12" },
+            .FindUses => Shortcut { code = sdl.SDLK_F12, hasControl = false, hasShift = true, name = "Shift+F12" },
+            .RenameSymbol => Shortcut { code = sdl.SDLK_F2, hasControl = false, name = "F2" },
+            .ShowFixes => Shortcut { code = sdl.SDLK_PERIOD, name = "Ctrl+." },
+            .Suggest => Shortcut { code = sdl.SDLK_SPACE, name = "Ctrl+Space" },
+            .LargerText => Shortcut { code = sdl.SDLK_EQUALS, name = "Ctrl+=" },
+            .SmallerText => Shortcut { code = sdl.SDLK_MINUS, name = "Ctrl+-" },
+            .Run => Shortcut { code = sdl.SDLK_F5, hasControl = false, name = "F5" },
+            .Stop => Shortcut { code = sdl.SDLK_F5, hasControl = false, hasShift = true, name = "Shift+F5" },
+            else => null,
+        };
+    }
+}
+
+pub struct Shortcut
+{
+    pub uint32 code;
+    pub bool hasControl = true;
+    pub bool hasShift = false;
+    pub string name;
+}
+
+pub enum MenuKind
+{
+    File,
+    Edit,
+    Code,
+    View,
+    Run,
+    Help,
+    InCode, // The ones at the mouse.
+    InFiles,
+}
+
+/// What a menu offers. A null is a line between two groups.
+pub []?Command commandsOf(MenuKind menu)
+{
+    return switch (menu)
+    {
+        .File => fileMenu,
+        .Edit => editMenu,
+        .Code => codeMenu,
+        .View => viewMenu,
+        .Run => runMenu,
+        .Help => helpMenu,
+        .InCode => inCodeMenu,
+        .InFiles => inFilesMenu,
+    };
+}
+
+[]?Command fileMenu = [.NewProject, .OpenFolder, null, .NewFile, .NewFolder, null, .Save, .SaveAll, .CloseFile, null, .Quit];
+[]?Command editMenu = [.Undo, .Redo, null, .Cut, .Copy, .Paste, .SelectAll, null, .Find, .Replace];
+[]?Command codeMenu = [.GoToDefinition, .FindUses, .RenameSymbol, null, .ShowFixes, .Suggest, .ToggleComment, .FormatFile];
+[]?Command viewMenu = [.ToggleFiles, .ToggleBottom, null, .LargerText, .SmallerText];
+[]?Command runMenu = [.Run, .Stop, null, .Test, .Build];
+[]?Command helpMenu = [.About];
+[]?Command inCodeMenu = [.Cut, .Copy, .Paste, null, .GoToDefinition, .FindUses, .RenameSymbol, .ShowFixes, null, .ToggleComment, .FormatFile];
+[]?Command inFilesMenu = [.NewFile, .NewFolder, null, .RenameFile, .DeleteFile];
+
+pub string titleOf(MenuKind menu)
+{
+    return switch (menu) { .File => "File", .Edit => "Edit", .Code => "Code", .View => "View", .Run => "Run", .Help => "Help", else => "" };
+}
+
+pub []Command allCommands = [
+    .NewFile, .OpenFolder, .Save, .SaveAll, .CloseFile, .Undo, .Redo, .Cut, .Copy, .Paste, .SelectAll, .Find, .Replace, .ToggleComment,
+    .FormatFile, .GoToDefinition, .FindUses, .RenameSymbol, .ShowFixes, .Suggest, .LargerText, .SmallerText, .Run, .Stop,
+];

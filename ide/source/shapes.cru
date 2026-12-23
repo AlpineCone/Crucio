@@ -1,0 +1,221 @@
+// Turns shapes with straight and curved edges into pixels.
+
+import std.collections;
+import std.mathematics;
+
+pub struct Point
+{
+    pub float32 x;
+    pub float32 y;
+}
+
+pub Point middleOf(Point first, Point second)
+{
+    return Point { x = (first.x + second.x) / 2, y = (first.y + second.y) / 2 };
+}
+
+pub struct Box
+{
+    pub float32 left;
+    pub float32 top;
+    pub float32 right;
+    pub float32 bottom;
+}
+
+/// Collects the edges of a shape, and how much of each pixel they cover.
+///
+/// Each edge adds to the pixels that it goes through how much of them is on its
+/// right side. The sum of a row up to a pixel is then how much of it is inside.
+pub resource struct Shape
+{
+    usize width;
+    usize height;
+    collections.List<float32> changes; // Each row has two more than its width.
+    Point start = Point { x = 0, y = 0 };
+    Point here = Point { x = 0, y = 0 };
+
+    pub Self create(usize width, usize height)
+    {
+        var changes = collections.List<float32>.create();
+        val count = (width + 2) * height;
+        changes.makeRoomFor(count);
+        for (_ in 0..count)
+        {
+            changes.append(0);
+        }
+        return Self { width = width, height = height, changes = changes };
+    }
+
+    pub void moveTo(*var self, Point point)
+    {
+        self.start = point;
+        self.here = point;
+    }
+
+    pub void lineTo(*var self, Point point)
+    {
+        self.addEdge(self.here, point);
+        self.here = point;
+    }
+
+    pub void curveTo(*var self, Point control, Point point)
+    {
+        // The more it bends, the more lines it takes.
+        val from = self.here;
+        val bendX = from.x - 2 * control.x + point.x;
+        val bendY = from.y - 2 * control.y + point.y;
+        val bend = mathematics.squareRootOf(mathematics.squareRootOf(bendX * bendX + bendY * bendY) * 3);
+        val steps = 1 + cast<uint32>(mathematics.minimumOf<float32>(bend, 30));
+        for (i in 1..steps)
+        {
+            val part = cast<float32>(i) / cast<float32>(steps);
+            val rest = 1 - part;
+            self.lineTo(Point
+            {
+                x = rest * rest * from.x + 2 * rest * part * control.x + part * part * point.x,
+                y = rest * rest * from.y + 2 * rest * part * control.y + part * part * point.y,
+            });
+        }
+        self.lineTo(point);
+    }
+
+    pub void close(*var self)
+    {
+        self.lineTo(self.start);
+    }
+
+    /// Adds a line that has a width.
+    pub void addLine(*var self, Point from, Point to, float32 width)
+    {
+        val length = mathematics.distanceOfPoint(to.x - from.x, to.y - from.y);
+        if (length > 0)
+        {
+            val sideX = (to.y - from.y) / length * width / 2;
+            val sideY = (from.x - to.x) / length * width / 2;
+            self.moveTo(Point { x = from.x + sideX, y = from.y + sideY });
+            self.lineTo(Point { x = to.x + sideX, y = to.y + sideY });
+            self.lineTo(Point { x = to.x - sideX, y = to.y - sideY });
+            self.lineTo(Point { x = from.x - sideX, y = from.y - sideY });
+            self.close();
+        }
+    }
+
+    pub void addCurvedLine(*var self, Point from, Point control, Point to, float32 width)
+    {
+        // One outline for all of it, so that no part is counted twice.
+        val steps = 10;
+        for (side in 0..2)
+        {
+            float32 half = if (side == 0) width / 2 else -width / 2;
+            for (i in 0..steps + 1)
+            {
+                val part = cast<float32>(if (side == 0) i else steps - i) / cast<float32>(steps);
+                val rest = 1 - part;
+                val x = rest * rest * from.x + 2 * rest * part * control.x + part * part * to.x;
+                val y = rest * rest * from.y + 2 * rest * part * control.y + part * part * to.y;
+                val directionX = rest * (control.x - from.x) + part * (to.x - control.x);
+                val directionY = rest * (control.y - from.y) + part * (to.y - control.y);
+                val length = mathematics.maximumOf<float32>(mathematics.distanceOfPoint(directionX, directionY), 0.0001);
+                val point = Point { x = x + directionY / length * half, y = y - directionX / length * half };
+                if (side == 0 && i == 0)
+                {
+                    self.moveTo(point);
+                }
+                else
+                {
+                    self.lineTo(point);
+                }
+            }
+        }
+        self.close();
+    }
+
+    void change(*var self, usize row, int32 column, float32 amount)
+    {
+        // What is left of the shape changes all of the row, and what is right of it nothing.
+        val place = mathematics.limitToRange<int32>(column, 0, cast<int32>(self.width) + 1);
+        self.changes.mutableItems()[row * (self.width + 2) + cast<usize>(place)] += amount;
+    }
+
+    void addEdge(*var self, Point from, Point to)
+    {
+        if (from.y == to.y)
+        {
+            return;
+        }
+        float32 direction = if (from.y < to.y) 1 else -1;
+        val top = if (from.y < to.y) from else to;
+        val bottom = if (from.y < to.y) to else from;
+        val slope = (bottom.x - top.x) / (bottom.y - top.y);
+        var x = if (top.y < 0) top.x - top.y * slope else top.x;
+        val firstRow = cast<usize>(mathematics.maximumOf<float32>(top.y, 0));
+        val lastRow = mathematics.minimumOf(cast<usize>(mathematics.maximumOf<float32>(mathematics.roundUp(bottom.y), 0)), self.height);
+        for (row in firstRow..mathematics.maximumOf(firstRow, lastRow))
+        {
+            val rowTop = cast<float32>(row);
+            val partOfRow = mathematics.minimumOf(rowTop + 1, bottom.y) - mathematics.maximumOf(rowTop, top.y);
+            val nextX = x + slope * partOfRow;
+            self.addToRow(row, x, nextX, partOfRow * direction);
+            x = nextX;
+        }
+    }
+
+    void addToRow(*var self, usize row, float32 x, float32 nextX, float32 amount)
+    {
+        val left = mathematics.minimumOf(x, nextX);
+        val right = mathematics.maximumOf(x, nextX);
+        val leftPixel = mathematics.roundDown(left);
+        val rightPixel = mathematics.roundUp(right);
+        val first = cast<int32>(leftPixel);
+        val last = cast<int32>(rightPixel);
+        if (last <= first + 1)
+        {
+            val middle = (x + nextX) / 2 - leftPixel;
+            self.change(row, first, amount * (1 - middle));
+            self.change(row, first + 1, amount * middle);
+            return;
+        }
+        // The edge goes through several pixels of this row.
+        val perPixel = 1 / (right - left);
+        val inFirst = 1 - (left - leftPixel);
+        val inLast = right - rightPixel + 1;
+        val coveredFirst = perPixel * inFirst * inFirst / 2;
+        val coveredLast = perPixel * inLast * inLast / 2;
+        self.change(row, first, amount * coveredFirst);
+        if (last == first + 2)
+        {
+            self.change(row, first + 1, amount * (1 - coveredFirst - coveredLast));
+        }
+        else
+        {
+            val coveredSecond = perPixel * (inFirst + 0.5);
+            self.change(row, first + 1, amount * (coveredSecond - coveredFirst));
+            for (column in first + 2..last - 1)
+            {
+                self.change(row, column, amount * perPixel);
+            }
+            val coveredBefore = coveredSecond + cast<float32>(last - first - 3) * perPixel;
+            self.change(row, last - 1, amount * (1 - coveredBefore - coveredLast));
+        }
+        self.change(row, last, amount * coveredLast);
+    }
+
+    /// Writes how much of each pixel is inside, from 0 to 255, row after row.
+    pub void coverage(*self, *var collections.List<uint8> pixels)
+    {
+        for (row in 0..self.height)
+        {
+            var float32 sum = 0;
+            for (change in self.changes.items()[row * (self.width + 2)..][..self.width])
+            {
+                sum += change;
+                pixels.append(cast<uint8>(mathematics.minimumOf<float32>(mathematics.absoluteValueOf(sum), 1) * 255 + 0.5));
+            }
+        }
+    }
+
+    pub void release(self)
+    {
+        self.changes.release();
+    }
+}

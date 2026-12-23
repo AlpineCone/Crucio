@@ -1,0 +1,105 @@
+// Places on the screen, and colors.
+
+/// All of this program counts in points. The canvas makes pixels of them.
+pub struct Area
+{
+    pub float32 x;
+    pub float32 y;
+    pub float32 width;
+    pub float32 height;
+
+    pub float32 right(*self)
+    {
+        return self.x + self.width;
+    }
+
+    pub float32 bottom(*self)
+    {
+        return self.y + self.height;
+    }
+
+    pub bool contains(*self, float32 x, float32 y)
+    {
+        return x >= self.x && y >= self.y && x < self.right() && y < self.bottom();
+    }
+
+    /// The same area with this much less on every side.
+    pub Area inside(*self, float32 distance)
+    {
+        return Area { x = self.x + distance, y = self.y + distance, width = positive(self.width - 2 * distance), height = positive(self.height - 2 * distance) };
+    }
+
+    /// The part that both have.
+    pub Area sharedWith(*self, Area other)
+    {
+        val left = if (self.x > other.x) self.x else other.x;
+        val top = if (self.y > other.y) self.y else other.y;
+        val right = if (self.right() < other.right()) self.right() else other.right();
+        val bottom = if (self.bottom() < other.bottom()) self.bottom() else other.bottom();
+        return Area { x = left, y = top, width = positive(right - left), height = positive(bottom - top) };
+    }
+
+    // These cut a part off, which they return, and leave the rest.
+
+    pub Area cutTop(*var self, float32 wanted)
+    {
+        val height = if (wanted < self.height) wanted else self.height;
+        val part = Area { x = self.x, y = self.y, width = self.width, height = height };
+        self.y += height;
+        self.height -= height;
+        return part;
+    }
+
+    pub Area cutBottom(*var self, float32 wanted)
+    {
+        val height = if (wanted < self.height) wanted else self.height;
+        self.height -= height;
+        return Area { x = self.x, y = self.bottom(), width = self.width, height = height };
+    }
+
+    pub Area cutLeft(*var self, float32 wanted)
+    {
+        val width = if (wanted < self.width) wanted else self.width;
+        val part = Area { x = self.x, y = self.y, width = width, height = self.height };
+        self.x += width;
+        self.width -= width;
+        return part;
+    }
+
+    pub Area cutRight(*var self, float32 wanted)
+    {
+        val width = if (wanted < self.width) wanted else self.width;
+        self.width -= width;
+        return Area { x = self.right(), y = self.y, width = width, height = self.height };
+    }
+}
+
+pub float32 positive(float32 value)
+{
+    return if (value > 0) value else 0;
+}
+
+pub struct Color
+{
+    pub uint8 red;
+    pub uint8 green;
+    pub uint8 blue;
+    pub uint8 alpha = 255;
+
+    /// From a number such as 0xFF8800.
+    pub Self fromNumber(uint32 number)
+    {
+        return Self { red = truncate<uint8>(number >> 16), green = truncate<uint8>(number >> 8), blue = truncate<uint8>(number) };
+    }
+
+    /// The same color, through which more can be seen.
+    pub Self withAlpha(*self, uint8 alpha)
+    {
+        return Self { red = self.red, green = self.green, blue = self.blue, alpha = alpha };
+    }
+}
+
+pub usize positiveDifference(usize first, usize second)
+{
+    return if (first > second) first - second else 0;
+}

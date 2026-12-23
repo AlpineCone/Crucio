@@ -1,0 +1,393 @@
+// Draws areas, text and icons into a window.
+
+import std.collections;
+import std.mathematics;
+import std.texts;
+import areas;
+import fonts;
+import icons;
+import shapes;
+import c "SDL3/SDL.h" as sdl;
+
+fonts.Font codeFont = fonts.Font.fromBytes(embed("assets/JetBrainsMono-Regular.ttf"));
+fonts.Font textFont = fonts.Font.fromBytes(embed("assets/Inter-Regular.ttf"));
+fonts.Font boldFont = fonts.Font.fromBytes(embed("assets/Inter-SemiBold.ttf"));
+
+pub enum FontKind
+{
+    Code,
+    Text,
+    Bold,
+}
+
+*fonts.Font fontOf(FontKind kind)
+{
+    return switch (kind)
+    {
+        .Code => &codeFont,
+        .Text => &textFont,
+        .Bold => &boldFont,
+    };
+}
+
+/// Every picture that was drawn once is kept in one large texture.
+struct PictureKey
+{
+    uint32 kind; // A font, or one of these.
+    uint32 number;
+    uint32 size; // In pixels.
+    uint32 shift; // How many quarters of a pixel it stands further to the right.
+}
+
+uint32 iconPictures = 100;
+uint32 cornerPictures = 101;
+
+struct Picture
+{
+    float32 x;
+    float32 y;
+    float32 width;
+    float32 height;
+    // Where it is drawn, from the start of the line.
+    float32 left;
+    float32 top;
+}
+
+int32 textureSize = 1024;
+
+pub resource struct Canvas
+{
+    *var sdl.SDL_Renderer renderer;
+    *var sdl.SDL_Texture texture;
+    /// How many pixels a point has.
+    pub float32 scale;
+    collections.Map<PictureKey, Picture> pictures;
+    int32 freeX = 1;
+    int32 freeY = 1;
+    int32 rowHeight = 0;
+
+    pub ?Self create(@escapes *var sdl.SDL_Renderer renderer, float32 scale)
+    {
+        val texture = unsafe sdl.SDL_CreateTexture(renderer, sdl.SDL_PIXELFORMAT_RGBA32, sdl.SDL_TEXTUREACCESS_STATIC, textureSize, textureSize) ?? return null;
+        unsafe
+        {
+            _ = sdl.SDL_SetTextureBlendMode(texture, sdl.SDL_BLENDMODE_BLEND);
+            _ = sdl.SDL_SetTextureScaleMode(texture, sdl.SDL_SCALEMODE_NEAREST);
+            _ = sdl.SDL_SetRenderDrawBlendMode(renderer, sdl.SDL_BLENDMODE_BLEND);
+        }
+        return Self
+        {
+            renderer = renderer,
+            texture = texture,
+            scale = scale,
+            pictures = collections.Map<PictureKey, Picture>.create(),
+        };
+    }
+
+    pub void release(self)
+    {
+        unsafe sdl.SDL_DestroyTexture(self.texture);
+        self.pictures.release();
+    }
+
+    float32 toPixel(*self, float32 value)
+    {
+        return mathematics.roundToNearest(value * self.scale);
+    }
+
+    /// The same area with edges that are exactly between pixels.
+    sdl.SDL_FRect pixelsOf(*self, areas.Area area)
+    {
+        val x = self.toPixel(area.x);
+        val y = self.toPixel(area.y);
+        return sdl.SDL_FRect { x = x, y = y, w = self.toPixel(area.right()) - x, h = self.toPixel(area.bottom()) - y };
+    }
+
+    /// The width of the window.
+    pub float32 width(*self)
+    {
+        var width = 0;
+        var height = 0;
+        _ = unsafe sdl.SDL_GetRenderOutputSize(self.renderer, &var width, &var height);
+        return cast<float32>(width) / self.scale;
+    }
+
+    pub void clear(*var self, areas.Color color)
+    {
+        self.useColor(color);
+        _ = unsafe sdl.SDL_RenderClear(self.renderer);
+    }
+
+    pub void show(*var self)
+    {
+        _ = unsafe sdl.SDL_RenderPresent(self.renderer);
+    }
+
+    /// Draws only inside of this area until the next call. Without one, everywhere.
+    pub void limitTo(*var self, ?areas.Area area)
+    {
+        if (area == null)
+        {
+            _ = unsafe sdl.SDL_SetRenderClipRect(self.renderer, null);
+            return;
+        }
+        val pixels = self.pixelsOf(area);
+        val whole = sdl.SDL_Rect { x = cast<int32>(pixels.x), y = cast<int32>(pixels.y), w = cast<int32>(pixels.w), h = cast<int32>(pixels.h) };
+        _ = unsafe sdl.SDL_SetRenderClipRect(self.renderer, &whole);
+    }
+
+    void useColor(*var self, areas.Color color)
+    {
+        _ = unsafe sdl.SDL_SetRenderDrawColor(self.renderer, color.red, color.green, color.blue, color.alpha);
+    }
+
+    pub void fill(*var self, areas.Area area, areas.Color color)
+    {
+        val pixels = self.pixelsOf(area);
+        self.useColor(color);
+        _ = unsafe sdl.SDL_RenderFillRect(self.renderer, &pixels);
+    }
+
+    /// Fills an area with round corners.
+    pub void fillRound(*var self, areas.Area area, float32 radius, areas.Color color)
+    {
+        val pixels = self.pixelsOf(area);
+        val corner = mathematics.minimumOf(self.toPixel(radius), mathematics.roundDown(mathematics.minimumOf(pixels.w, pixels.h) / 2));
+        if (corner < 1)
+        {
+            self.fill(area, color);
+            return;
+        }
+        self.useColor(color);
+        val middle = sdl.SDL_FRect { x = pixels.x + corner, y = pixels.y, w = pixels.w - 2 * corner, h = pixels.h };
+        val left = sdl.SDL_FRect { x = pixels.x, y = pixels.y + corner, w = corner, h = pixels.h - 2 * corner };
+        val right = sdl.SDL_FRect { x = pixels.x + pixels.w - corner, y = pixels.y + corner, w = corner, h = pixels.h - 2 * corner };
+        for (part in [middle, left, right])
+        {
+            _ = unsafe sdl.SDL_RenderFillRect(self.renderer, &part);
+        }
+        for (i in cast<uint32>(0)..4)
+        {
+            val x = if (i % 2 == 0) pixels.x else pixels.x + pixels.w - corner;
+            val y = if (i < 2) pixels.y else pixels.y + pixels.h - corner;
+            self.drawPicture(PictureKey { kind = cornerPictures, number = i, size = cast<uint32>(corner), shift = 0 }, x, y, color);
+        }
+    }
+
+    /// Draws a line of one pixel or more around an area, on its inside.
+    pub void outline(*var self, areas.Area area, float32 radius, areas.Color line, areas.Color inside)
+    {
+        self.fillRound(area, radius, line);
+        self.fillRound(area.inside(1), radius - 1, inside);
+    }
+
+    // -------------------------------------------------------- text
+
+    uint32 pixelSize(*self, float32 size)
+    {
+        return cast<uint32>(self.toPixel(size));
+    }
+
+    /// The width of one character of code. All have the same.
+    pub float32 codeWidth(*self, float32 size)
+    {
+        val pixels = cast<float32>(self.pixelSize(size));
+        return mathematics.roundToNearest(codeFont.widthOf(codeFont.glyphOf('0'), pixels)) / self.scale;
+    }
+
+    /// How much space a text takes.
+    pub float32 widthOf(*self, string text, FontKind kind, float32 size)
+    {
+        if (kind == .Code)
+        {
+            var float32 count = 0;
+            for (_ in texts.charactersOf(text))
+            {
+                count += 1;
+            }
+            return count * self.codeWidth(size);
+        }
+        val font = fontOf(kind);
+        val pixels = cast<float32>(self.pixelSize(size));
+        var float32 width = 0;
+        for (character in texts.charactersOf(text))
+        {
+            width += font.widthOf(font.glyphOf(character), pixels);
+        }
+        return width / self.scale;
+    }
+
+    /// Draws a text in the middle of the height of an area, from its left side, and
+    /// cuts it off where it does not fit. Returns where it ends.
+    pub float32 write(*var self, areas.Area area, string text, FontKind kind, float32 size, areas.Color color)
+    {
+        val isTooLong = self.widthOf(text, kind, size) > area.width + 0.5;
+        val dots = if (isTooLong) self.widthOf("…", kind, size) else 0;
+        val font = fontOf(kind);
+        val pixels = cast<float32>(self.pixelSize(size));
+        val height = (font.ascent + font.descent) * pixels;
+        val line = mathematics.roundToNearest((area.y + area.height / 2) * self.scale - height / 2 + font.ascent * pixels);
+        val end = (area.right() - dots) * self.scale;
+        val codeStep = self.codeWidth(size) * self.scale;
+        var x = area.x * self.scale;
+        for (character in texts.charactersOf(text))
+        {
+            val glyph = font.glyphOf(character);
+            val step = if (kind == .Code) codeStep else font.widthOf(glyph, pixels);
+            if (isTooLong && x + step > end)
+            {
+                self.drawGlyph(kind, font.glyphOf('…'), x, line, color, pixels);
+                return area.right();
+            }
+            self.drawGlyph(kind, glyph, x, line, color, pixels);
+            x += step;
+        }
+        return x / self.scale;
+    }
+
+    /// Draws one character of code in a place for it.
+    pub void writeCharacter(*var self, char32 character, float32 x, float32 y, float32 height, float32 size, areas.Color color)
+    {
+        val pixels = cast<float32>(self.pixelSize(size));
+        val lineHeight = (codeFont.ascent + codeFont.descent) * pixels;
+        val line = mathematics.roundToNearest((y + height / 2) * self.scale - lineHeight / 2 + codeFont.ascent * pixels);
+        self.drawGlyph(.Code, codeFont.glyphOf(character), x * self.scale, line, color, pixels);
+    }
+
+    void drawGlyph(*var self, FontKind kind, uint32 glyph, float32 x, float32 line, areas.Color color, float32 size)
+    {
+        val whole = mathematics.roundDown(x);
+        val shift = cast<uint32>((x - whole) * 4);
+        self.drawPicture(PictureKey { kind = cast<uint32>(kind), number = glyph, size = cast<uint32>(size), shift = shift }, whole, line, color);
+    }
+
+    /// Draws an icon in the middle of an area.
+    pub void drawIcon(*var self, areas.Area area, icons.Icon icon, float32 size, areas.Color color)
+    {
+        val pixels = self.pixelSize(size);
+        val x = mathematics.roundToNearest((area.x + area.width / 2) * self.scale - cast<float32>(pixels) / 2);
+        val y = mathematics.roundToNearest((area.y + area.height / 2) * self.scale - cast<float32>(pixels) / 2);
+        self.drawPicture(PictureKey { kind = iconPictures, number = cast<uint32>(icon), size = pixels, shift = 0 }, x, y, color);
+    }
+
+    // -------------------------------------------------------- pictures
+
+    void drawPicture(*var self, PictureKey key, float32 x, float32 y, areas.Color color)
+    {
+        val picture = self.pictures.get(key) ?? self.makePicture(key);
+        if (picture.width == 0)
+        {
+            return;
+        }
+        val source = sdl.SDL_FRect { x = picture.x, y = picture.y, w = picture.width, h = picture.height };
+        val target = sdl.SDL_FRect { x = x + picture.left, y = y + picture.top, w = picture.width, h = picture.height };
+        unsafe
+        {
+            _ = sdl.SDL_SetTextureColorMod(self.texture, color.red, color.green, color.blue);
+            _ = sdl.SDL_SetTextureAlphaMod(self.texture, color.alpha);
+            _ = sdl.SDL_RenderTexture(self.renderer, self.texture, &source, &target);
+        }
+    }
+
+    Picture makePicture(*var self, PictureKey key)
+    {
+        var picture = Picture { x = 0, y = 0, width = 0, height = 0, left = 0, top = 0 };
+        val size = cast<float32>(key.size);
+        if (key.kind >= iconPictures)
+        {
+            var shape = shapes.Shape.create(key.size, key.size);
+            defer shape.release();
+            if (key.kind == iconPictures)
+            {
+                icons.addIcon(&var shape, cast<icons.Icon>(key.number), size);
+            }
+            else
+            {
+                addCorner(&var shape, key.number, size);
+            }
+            self.store(&var picture, &shape, key.size, key.size);
+        }
+        else
+        {
+            val font = fontOf(cast<FontKind>(key.kind));
+            val box = font.boxOf(key.number, size);
+            if (box != null)
+            {
+                val shift = cast<float32>(key.shift) / 4;
+                picture.left = mathematics.roundDown(box.left + shift);
+                picture.top = mathematics.roundDown(box.top);
+                val width = cast<uint32>(mathematics.roundUp(box.right + shift) - picture.left);
+                val height = cast<uint32>(mathematics.roundUp(box.bottom) - picture.top);
+                var shape = shapes.Shape.create(width, height);
+                defer shape.release();
+                font.addGlyph(&var shape, key.number, size, shapes.Point { x = shift - picture.left, y = -picture.top });
+                self.store(&var picture, &shape, width, height);
+            }
+        }
+        self.pictures.set(key, picture);
+        return picture;
+    }
+
+    /// Finds a place for a picture in the texture.
+    void store(*var self, *var Picture picture, *shapes.Shape shape, uint32 wantedWidth, uint32 wantedHeight)
+    {
+        val width = cast<int32>(wantedWidth);
+        val height = cast<int32>(wantedHeight);
+        if (width == 0 || height == 0 || width + 2 > textureSize || height + 2 > textureSize)
+        {
+            return;
+        }
+        if (self.freeX + width + 1 > textureSize)
+        {
+            self.freeX = 1;
+            self.freeY += self.rowHeight + 1;
+            self.rowHeight = 0;
+        }
+        if (self.freeY + height + 1 > textureSize)
+        {
+            // It is full, so all of it is made again when it is needed.
+            self.pictures.clear();
+            self.freeX = 1;
+            self.freeY = 1;
+            self.rowHeight = 0;
+        }
+        var coverage = collections.List<uint8>.create();
+        defer coverage.release();
+        shape.coverage(&var coverage);
+        var pixels = collections.List<uint8>.create();
+        defer pixels.release();
+        pixels.makeRoomFor(4 * coverage.count());
+        for (covered in coverage.items())
+        {
+            pixels.appendAll([255, 255, 255, covered]);
+        }
+        val place = sdl.SDL_Rect { x = self.freeX, y = self.freeY, w = width, h = height };
+        _ = unsafe sdl.SDL_UpdateTexture(self.texture, &place, pixels.items().pointer, 4 * width);
+        picture.x = cast<float32>(self.freeX);
+        picture.y = cast<float32>(self.freeY);
+        picture.width = cast<float32>(width);
+        picture.height = cast<float32>(height);
+        self.freeX += width + 1;
+        self.rowHeight = mathematics.maximumOf(self.rowHeight, height);
+    }
+}
+
+/// A quarter of a circle: at the left or right (1), and at the top or bottom (2).
+void addCorner(*var shapes.Shape shape, uint32 number, float32 size)
+{
+    val middle = shapes.Point { x = if (number % 2 == 0) size else 0, y = if (number < 2) size else 0 };
+    shape.moveTo(middle);
+    val steps = 16;
+    for (i in 0..steps + 1)
+    {
+        val angle = cast<float32>(i) / cast<float32>(steps) * cast<float32>(mathematics.pi) / 2;
+        val x = mathematics.cosineOf(angle) * size;
+        val y = mathematics.sineOf(angle) * size;
+        shape.lineTo(shapes.Point
+        {
+            x = if (number % 2 == 0) size - x else x,
+            y = if (number < 2) size - y else y,
+        });
+    }
+    shape.close();
+}

@@ -1,0 +1,139 @@
+// Programs that run next to this one, whose output a thread collects.
+
+import std.memory;
+import std.processes;
+import std.texts;
+import std.threads;
+
+/// What the thread and the rest of the program share.
+resource struct Shared
+{
+    processes.RunningProgram program;
+    threads.Lock lock;
+    texts.TextBuilder output; // Only with the lock.
+    bool hasEnded; // Only with the lock.
+    void() onChange;
+
+    int32 finish(self)
+    {
+        self.lock.release();
+        self.output.release();
+        return self.program.waitForEnd() catch (_) -1;
+    }
+}
+
+pub resource struct Connection
+{
+    @escapes *var Shared shared;
+    threads.Thread reader;
+
+    /// Starts a program. The function is called by another thread whenever there
+    /// is new output, and at the end.
+    @escapes pub processes.ProcessError!Self start([]string command, string folder, bool joinsErrors, void() onChange)
+    {
+        val program = try processes.startProgram(command, processes.StartOptions
+        {
+            folder = folder,
+            connectsInput = true,
+            connectsOutput = true,
+            joinsErrors = joinsErrors,
+            isSeparate = true,
+        });
+        unsafe
+        {
+            val shared = &var memory.allocateItems<Shared>(memory.defaultAllocator(), 1)[0];
+            *shared = Shared { program = program, lock = threads.Lock.create(), output = texts.TextBuilder.create(), hasEnded = false, onChange = onChange };
+            val reader = threads.startThread(shared, readOutput) catch (error)
+            {
+                _ = stopProgram(shared);
+                fail error;
+            };
+            return Self { shared = shared, reader = reader };
+        }
+    }
+
+    pub processes.ProcessError!void write(*var self, string text)
+    {
+        try self.shared.program.input.writeText(text);
+    }
+
+    pub void closeInput(*var self)
+    {
+        self.shared.program.closeInput();
+    }
+
+    /// Adds what came since the last time. Returns whether the program still runs.
+    pub bool takeOutput(*var self, *var texts.TextBuilder text)
+    {
+        self.shared.lock.take();
+        defer self.shared.lock.giveBack();
+        text.writeText(self.shared.output.text());
+        self.shared.output.clear();
+        return !self.shared.hasEnded;
+    }
+
+    /// Ends the program now. It still needs 'finish'.
+    pub void stop(*var self)
+    {
+        self.shared.program.stop();
+    }
+
+    /// Waits for the end, and returns the exit code.
+    pub int32 finish(self)
+    {
+        self.reader.waitForEnd();
+        return unsafe stopProgram(self.shared);
+    }
+}
+
+/// Releases everything that is shared.
+unsafe int32 stopProgram(@escapes *var Shared shared)
+{
+    val all = unsafe *shared;
+    unsafe memory.releaseItems(memory.defaultAllocator(), sliceFrom(shared, 1));
+    return all.finish();
+}
+
+void readOutput(*var Shared shared)
+{
+    var buffer = [cast<uint8>(0); 16384];
+    while (true)
+    {
+        val size = shared.program.output.readBytes(&var buffer[..]) catch (_) 0;
+        shared.lock.take();
+        shared.output.writeText(texts.textFromBytes(buffer[..size]));
+        shared.hasEnded = size == 0;
+        shared.lock.giveBack();
+        shared.onChange();
+        if (size == 0)
+        {
+            return;
+        }
+    }
+}
+
+void nothing()
+{
+}
+
+test "a program that answers"
+{
+    if (target.operatingSystem == .Windows)
+    {
+        return;
+    }
+    var connection = Connection.start(["cat"], "", true, nothing) catch (_)
+    {
+        expect(false);
+        return;
+    };
+    connection.write("Hello") catch (_) {};
+    connection.closeInput();
+    var text = texts.TextBuilder.create();
+    defer text.release();
+    while (connection.takeOutput(&var text))
+    {
+    }
+    expect(text.text() == "Hello");
+    expect(connection.finish() == 0);
+}

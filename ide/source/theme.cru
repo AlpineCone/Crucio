@@ -1,0 +1,64 @@
+// The colors and sizes of everything.
+
+import areas;
+import highlighting;
+
+areas.Color color(uint32 number)
+{
+    return areas.Color.fromNumber(number);
+}
+
+pub areas.Color background = comptime color(0x1E2028); // Behind code.
+pub areas.Color panel = comptime color(0x262933);
+pub areas.Color bar = comptime color(0x2D303C);
+pub areas.Color border = comptime color(0x383C4A);
+pub areas.Color raised = comptime color(0x3A3F4F); // Buttons and fields.
+pub areas.Color hovered = comptime color(0x474D60);
+pub areas.Color selected = comptime color(0x34405E);
+pub areas.Color accent = comptime color(0x5B8DEF);
+pub areas.Color accentHovered = comptime color(0x74A0F5);
+pub areas.Color text = comptime color(0xD8DCE6);
+pub areas.Color weakText = comptime color(0x8D94A6);
+pub areas.Color faintText = comptime color(0x5C6377);
+pub areas.Color white = comptime color(0xFFFFFF);
+pub areas.Color good = comptime color(0x5FBF77);
+pub areas.Color bad = comptime color(0xF06A6A);
+pub areas.Color warning = comptime color(0xE5B454);
+pub areas.Color currentLine = comptime color(0x252833);
+pub areas.Color selection = comptime color(0x36507F);
+pub areas.Color sameWord = comptime color(0x353B4D);
+pub areas.Color foundText = comptime color(0x5C4F2B);
+
+pub var float32 codeSize = 14;
+pub var float32 lineHeight = 21;
+
+/// Makes code larger or smaller.
+pub void changeSize(float32 step)
+{
+    val size = codeSize + step;
+    if (size >= 8 && size <= 40)
+    {
+        codeSize = size;
+        lineHeight = cast<float32>(cast<int32>(size * 1.5));
+    }
+}
+
+pub float32 textSize = 13;
+pub float32 smallSize = 12;
+pub float32 rowHeight = 24;
+
+pub areas.Color ofWord(highlighting.WordKind kind)
+{
+    return switch (kind)
+    {
+        .Plain => text,
+        .Keyword => color(0xC792EA),
+        .Type => color(0x7FD1C7),
+        .Function => color(0x82AAFF),
+        .Number => color(0xF2A971),
+        .Text => color(0xB5D487),
+        .Comment => color(0x6C7489),
+        .Documentation => color(0x7D93A8),
+        .Attribute => color(0xE5B454),
+    };
+}

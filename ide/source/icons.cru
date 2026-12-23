@@ -1,0 +1,155 @@
+// The pictures on buttons, drawn with lines in a square of 16 by 16.
+
+import std.texts;
+import shapes;
+
+pub enum Icon
+{
+    NewFile, Open, Save, Undo, Redo, Run, Stop, Test, Check, File, Folder, OpenFolder,
+    ChevronRight, ChevronDown, Close, Search, Error, Warning, Information, Menu, Plus, Bulb,
+    Function, Type, Field, Variable, Module, Word, Clean, Copy, Cut, Paste, Refresh, Settings, Dot,
+}
+
+struct Drawing
+{
+    /// Move, line, curve and close, as in SVG: "M1 2L3 4Q5 6 7 8Z".
+    string path;
+    bool isFilled = false;
+}
+
+Drawing drawingOf(Icon icon)
+{
+    return switch (icon)
+    {
+        .NewFile => Drawing { path = "M9 2L4 2L4 14L8 14M9 2L12 5L12 7M9 2L9 5L12 5M11.5 9.5L11.5 14.5M9 12L14 12" },
+        .Open, .OpenFolder => Drawing { path = "M2 13L2 3.5L6 3.5L7.5 5.5L13 5.5L13 7.5M2 13L4.2 7.5L15 7.5L12.8 13Z" },
+        .Save => Drawing { path = "M2.5 2.5L11 2.5L13.5 5L13.5 13.5L2.5 13.5ZM5 2.5L5 6L10 6L10 2.5M4.5 13.5L4.5 9L11.5 9L11.5 13.5" },
+        .Undo => Drawing { path = "M6 3L2.5 6.5L6 10M2.5 6.5L9.5 6.5Q13.5 6.5 13.5 10Q13.5 13 9.5 13L7 13" },
+        .Redo => Drawing { path = "M10 3L13.5 6.5L10 10M13.5 6.5L6.5 6.5Q2.5 6.5 2.5 10Q2.5 13 6.5 13L9 13" },
+        .Run => Drawing { path = "M4 2.5L13 8L4 13.5Z", isFilled = true },
+        .Stop => Drawing { path = "M3.5 3.5L12.5 3.5L12.5 12.5L3.5 12.5Z", isFilled = true },
+        .Test => Drawing { path = "M6 2L6 6.5L2.8 12.5Q2.3 14 4 14L12 14Q13.7 14 13.2 12.5L10 6.5L10 2M4.8 2L11.2 2M4.6 9.8L11.4 9.8" },
+        .Check => Drawing { path = "M2.5 8.5L6.3 12.2L13.5 4" },
+        .File => Drawing { path = "M9 2L4 2L4 14L12 14L12 5ZM9 2L9 5L12 5" },
+        .Folder => Drawing { path = "M2 13L2 3.5L6 3.5L7.5 5.5L14 5.5L14 13Z" },
+        .ChevronRight => Drawing { path = "M6 4L10 8L6 12" },
+        .ChevronDown => Drawing { path = "M4 6L8 10L12 6" },
+        .Close => Drawing { path = "M4 4L12 12M12 4L4 12" },
+        .Search => Drawing { path = "M11 6.8Q11 11 6.8 11Q2.5 11 2.5 6.8Q2.5 2.5 6.8 2.5Q11 2.5 11 6.8ZM10 10L14 14" },
+        .Error => Drawing { path = "M14 8Q14 14 8 14Q2 14 2 8Q2 2 8 2Q14 2 14 8ZM5.8 5.8L10.2 10.2M10.2 5.8L5.8 10.2" },
+        .Warning => Drawing { path = "M8 2L14.5 13.5L1.5 13.5ZM8 6.5L8 9.5M8 11.4L8 11.6" },
+        .Information => Drawing { path = "M14 8Q14 14 8 14Q2 14 2 8Q2 2 8 2Q14 2 14 8ZM8 7.3L8 11M8 5L8 5.2" },
+        .Menu => Drawing { path = "M2.5 4.5L13.5 4.5M2.5 8L13.5 8M2.5 11.5L13.5 11.5" },
+        .Plus => Drawing { path = "M8 3L8 13M3 8L13 8" },
+        .Bulb => Drawing { path = "M6 11.5L6 10Q3.5 8.5 3.5 6Q3.5 1.8 8 1.8Q12.5 1.8 12.5 6Q12.5 8.5 10 10L10 11.5ZM6.3 14L9.7 14" },
+        .Function => Drawing { path = "M6 3Q4 3 4 5L4 6.5Q4 8 2.5 8Q4 8 4 9.5L4 11Q4 13 6 13M10 3Q12 3 12 5L12 6.5Q12 8 13.5 8Q12 8 12 9.5L12 11Q12 13 10 13" },
+        .Type => Drawing { path = "M8 2L13.5 5L13.5 11L8 14L2.5 11L2.5 5ZM2.5 5L8 8L13.5 5M8 8L8 14" },
+        .Field => Drawing { path = "M2.5 5L13.5 5L13.5 11L2.5 11ZM5.5 8L10.5 8" },
+        .Variable => Drawing { path = "M4.5 3L2.5 3L2.5 13L4.5 13M11.5 3L13.5 3L13.5 13L11.5 13M6 6L10 10M10 6L6 10" },
+        .Module => Drawing { path = "M2.5 2.5L7 2.5L7 7L2.5 7ZM9 9L13.5 9L13.5 13.5L9 13.5ZM9 2.5L13.5 2.5L13.5 7L9 7ZM2.5 9L7 9L7 13.5L2.5 13.5Z" },
+        .Word => Drawing { path = "M3 5L13 5M3 8L10 8M3 11L12 11" },
+        .Clean => Drawing { path = "M2.5 4L13.5 4M5 8L13.5 8M2.5 12L10 12" },
+        .Copy => Drawing { path = "M5.5 5.5L13.5 5.5L13.5 13.5L5.5 13.5ZM5.5 10.5L2.5 10.5L2.5 2.5L10.5 2.5L10.5 5.5" },
+        .Cut => Drawing { path = "M4 2.5L10 11M12 2.5L6 11M6 12.5Q6 14 4.3 14Q2.8 14 2.8 12.5Q2.8 11 4.3 11Q6 11 6 12.5ZM13.2 12.5Q13.2 14 11.7 14Q10 14 10 12.5Q10 11 11.7 11Q13.2 11 13.2 12.5Z" },
+        .Paste => Drawing { path = "M5.5 3L3 3L3 14L13 14L13 3L10.5 3M5.5 2L10.5 2L10.5 4.5L5.5 4.5Z" },
+        .Refresh => Drawing { path = "M13 8Q13 13 8 13Q3 13 3 8Q3 3 8 3Q11 3 12.7 5.5M13 2.5L13 6L9.5 6" },
+        .Settings => Drawing { path = "M2.5 5L8 5M11 5L13.5 5M9.5 3.3L9.5 6.7M2.5 11L5 11M8 11L13.5 11M6.5 9.3L6.5 12.7" },
+        .Dot => Drawing { path = "M11.5 8Q11.5 11.5 8 11.5Q4.5 11.5 4.5 8Q4.5 4.5 8 4.5Q11.5 4.5 11.5 8Z", isFilled = true },
+    };
+}
+
+/// Reads the numbers of a path.
+struct PathReader
+{
+    string text;
+    float32 scale;
+    usize position = 0;
+
+    float32 readNumber(*var self)
+    {
+        while (self.text[self.position] == ' ')
+        {
+            self.position += 1;
+        }
+        val start = self.position;
+        while (self.position < self.text.length && (texts.isAsciiDigit(self.text[self.position]) || self.text[self.position] == '.'))
+        {
+            self.position += 1;
+        }
+        return (texts.readReal<float32>(self.text[start..self.position]) catch (_) 0) * self.scale;
+    }
+
+    shapes.Point readPoint(*var self)
+    {
+        val x = self.readNumber();
+        return shapes.Point { x = x, y = self.readNumber() };
+    }
+}
+
+/// Adds an icon to a shape that has this many pixels on each side.
+pub void addIcon(*var shapes.Shape shape, Icon icon, float32 size)
+{
+    val drawing = drawingOf(icon);
+    val scale = size / 16;
+    // Lines of less than a pixel would be hard to see.
+    val lineWidth = if (1.25 * scale > 1) 1.25 * scale else 1;
+    var reader = PathReader { text = drawing.path, scale = scale };
+    var start = shapes.Point { x = 0, y = 0 };
+    var here = start;
+    while (reader.position < reader.text.length)
+    {
+        val command = reader.text[reader.position];
+        reader.position += 1;
+        switch (command)
+        {
+            'M' =>
+            {
+                start = reader.readPoint();
+                here = start;
+                if (drawing.isFilled)
+                {
+                    shape.moveTo(start);
+                }
+            }
+            'L' =>
+            {
+                val next = reader.readPoint();
+                if (drawing.isFilled)
+                {
+                    shape.lineTo(next);
+                }
+                else
+                {
+                    shape.addLine(here, next, lineWidth);
+                }
+                here = next;
+            }
+            'Q' =>
+            {
+                val control = reader.readPoint();
+                val next = reader.readPoint();
+                if (drawing.isFilled)
+                {
+                    shape.curveTo(control, next);
+                }
+                else
+                {
+                    shape.addCurvedLine(here, control, next, lineWidth);
+                }
+                here = next;
+            }
+            else =>
+            {
+                if (drawing.isFilled)
+                {
+                    shape.close();
+                }
+                else
+                {
+                    shape.addLine(here, start, lineWidth);
+                }
+                here = start;
+            }
+        }
+    }
+}

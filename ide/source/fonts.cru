@@ -1,0 +1,404 @@
+// Reads TrueType fonts, and turns outlines into pixels.
+
+import std.collections;
+import std.mathematics;
+import shapes;
+
+uint32 readTwo([]uint8 data, usize position)
+{
+    return cast<uint32>(data[position]) << 8 | data[position + 1];
+}
+
+int32 readSignedTwo([]uint8 data, usize position)
+{
+    return truncate<int16>(readTwo(data, position));
+}
+
+uint32 readFour([]uint8 data, usize position)
+{
+    return readTwo(data, position) << 16 | readTwo(data, position + 2);
+}
+
+usize findTable([]uint8 data, string name)
+{
+    for (i in 0..readTwo(data, 4))
+    {
+        val entry = 12 + 16 * cast<usize>(i);
+        var isSame = true;
+        for (k, letter in name)
+        {
+            isSame = isSame && data[entry + k] == cast<uint8>(letter);
+        }
+        if (isSame)
+        {
+            return readFour(data, entry + 8);
+        }
+    }
+    return 0;
+}
+
+pub struct Font
+{
+    []uint8 data;
+    usize characters;
+    usize glyphs;
+    usize locations;
+    usize widths;
+    uint32 widthCount;
+    bool hasLongLocations;
+    /// The height above the line and below it, as a part of the font size.
+    pub float32 ascent;
+    pub float32 descent;
+    float32 unitsPerSize;
+
+    /// The fonts are a part of the program, so this runs while compiling.
+    pub Self fromBytes([]uint8 data)
+    {
+        val head = findTable(data, "head");
+        val horizontal = findTable(data, "hhea");
+        val unitsPerSize = cast<float32>(readTwo(data, head + 18));
+        val characterTable = findTable(data, "cmap");
+        var usize characters = 0;
+        for (i in 0..readTwo(data, characterTable + 2))
+        {
+            val part = characterTable + readFour(data, characterTable + 8 + 8 * cast<usize>(i));
+            val format = readTwo(data, part);
+            // The one with all characters is better.
+            if (format == 12 || format == 4 && characters == 0)
+            {
+                characters = part;
+            }
+        }
+        return Self
+        {
+            data = data,
+            characters = characters,
+            glyphs = findTable(data, "glyf"),
+            locations = findTable(data, "loca"),
+            widths = findTable(data, "hmtx"),
+            widthCount = readTwo(data, horizontal + 34),
+            hasLongLocations = readTwo(data, head + 50) != 0,
+            ascent = cast<float32>(readSignedTwo(data, horizontal + 4)) / unitsPerSize,
+            descent = -cast<float32>(readSignedTwo(data, horizontal + 6)) / unitsPerSize,
+            unitsPerSize = unitsPerSize,
+        };
+    }
+
+    /// The number of the glyph for a character, which is 0 if there is none.
+    pub uint32 glyphOf(*self, char32 character)
+    {
+        val code = cast<uint32>(character);
+        val table = self.characters;
+        if (readTwo(self.data, table) == 12)
+        {
+            var uint32 low = 0;
+            var high = readFour(self.data, table + 12);
+            while (low < high)
+            {
+                val middle = (low + high) / 2;
+                val group = table + 16 + 12 * cast<usize>(middle);
+                if (code < readFour(self.data, group))
+                {
+                    high = middle;
+                }
+                else if (code > readFour(self.data, group + 4))
+                {
+                    low = middle + 1;
+                }
+                else
+                {
+                    return readFour(self.data, group + 8) + code - readFour(self.data, group);
+                }
+            }
+            return 0;
+        }
+        if (code > 0xFFFF)
+        {
+            return 0;
+        }
+        usize doubleCount = readTwo(self.data, table + 6);
+        for (i in 0..doubleCount / 2)
+        {
+            val end = readTwo(self.data, table + 14 + 2 * i);
+            if (code > end)
+            {
+                continue;
+            }
+            val start = readTwo(self.data, table + 16 + doubleCount + 2 * i);
+            if (code < start)
+            {
+                return 0;
+            }
+            val difference = readTwo(self.data, table + 16 + 2 * doubleCount + 2 * i);
+            val rangePlace = table + 16 + 3 * doubleCount + 2 * i;
+            val range = readTwo(self.data, rangePlace);
+            if (range == 0)
+            {
+                return code + difference & 0xFFFF;
+            }
+            val glyph = readTwo(self.data, rangePlace + range + 2 * (code - start));
+            return if (glyph == 0) 0 else glyph + difference & 0xFFFF;
+        }
+        return 0;
+    }
+
+    /// How far the next glyph is from this one, for this font size.
+    pub float32 widthOf(*self, uint32 glyph, float32 size)
+    {
+        val index = mathematics.minimumOf(glyph, self.widthCount - 1);
+        return cast<float32>(readTwo(self.data, self.widths + 4 * cast<usize>(index))) * size / self.unitsPerSize;
+    }
+
+    /// Where the outline of a glyph is, or null if it has none, as a space.
+    ?usize outlineOf(*self, uint32 glyph)
+    {
+        usize index = glyph;
+        usize start = if (self.hasLongLocations) readFour(self.data, self.locations + 4 * index) else 2 * readTwo(self.data, self.locations + 2 * index);
+        usize end = if (self.hasLongLocations) readFour(self.data, self.locations + 4 * index + 4) else 2 * readTwo(self.data, self.locations + 2 * index + 2);
+        return if (start == end) null else self.glyphs + start;
+    }
+
+    /// The box around a glyph, in pixels with y downwards from the line.
+    pub ?shapes.Box boxOf(*self, uint32 glyph, float32 size)
+    {
+        val outline = self.outlineOf(glyph) ?? return null;
+        val scale = size / self.unitsPerSize;
+        return shapes.Box
+        {
+            left = cast<float32>(readSignedTwo(self.data, outline + 2)) * scale,
+            top = -cast<float32>(readSignedTwo(self.data, outline + 8)) * scale,
+            right = cast<float32>(readSignedTwo(self.data, outline + 6)) * scale,
+            bottom = -cast<float32>(readSignedTwo(self.data, outline + 4)) * scale,
+        };
+    }
+
+    /// Adds the outline of a glyph to a shape.
+    pub void addGlyph(*self, *var shapes.Shape shape, uint32 glyph, float32 size, shapes.Point origin)
+    {
+        val scale = size / self.unitsPerSize;
+        self.addOutline(shape, glyph, Placement { xx = scale, yy = -scale, origin = origin }, 0);
+    }
+
+    void addOutline(*self, *var shapes.Shape shape, uint32 glyph, Placement placement, uint32 depth)
+    {
+        val outline = self.outlineOf(glyph) ?? return;
+        val contourCount = readSignedTwo(self.data, outline);
+        if (contourCount >= 0)
+        {
+            self.addSimpleOutline(shape, outline, cast<usize>(contourCount), placement);
+        }
+        else if (depth < 8)
+        {
+            self.addCombinedOutline(shape, outline + 10, placement, depth);
+        }
+    }
+
+    void addSimpleOutline(*self, *var shapes.Shape shape, usize outline, usize contourCount, Placement placement)
+    {
+        val ends = outline + 10;
+        if (contourCount == 0)
+        {
+            return;
+        }
+        usize pointCount = readTwo(self.data, ends + 2 * (contourCount - 1)) + 1;
+        var place = ends + 2 * contourCount;
+        place += 2 + readTwo(self.data, place);
+
+        // Flags first, then all horizontal steps, then all vertical ones.
+        var points = collections.List<OutlinePoint>.create();
+        defer points.release();
+        points.makeRoomFor(pointCount);
+        var flags = collections.List<uint8>.create();
+        defer flags.release();
+        while (flags.count() < pointCount)
+        {
+            val flag = self.data[place];
+            place += 1;
+            flags.append(flag);
+            if (flag & 8 != 0)
+            {
+                for (_ in 0..self.data[place])
+                {
+                    flags.append(flag);
+                }
+                place += 1;
+            }
+        }
+        var int32 x = 0;
+        for (flag in flags.items()[..pointCount])
+        {
+            x += self.readStep(&var place, flag & 2 != 0, flag & 16 != 0);
+            points.append(OutlinePoint { isOnLine = flag & 1 != 0, x = x });
+        }
+        var int32 y = 0;
+        for (i, flag in flags.items()[..pointCount])
+        {
+            y += self.readStep(&var place, flag & 4 != 0, flag & 32 != 0);
+            points.mutableItems()[i].y = y;
+        }
+
+        var usize start = 0;
+        for (i in 0..contourCount)
+        {
+            val end = cast<usize>(readTwo(self.data, ends + 2 * i)) + 1;
+            addContour(shape, points.items()[start..end], placement);
+            start = end;
+        }
+    }
+
+    /// A step is one byte with a sign in the flag, two bytes, or nothing.
+    int32 readStep(*self, *var usize place, bool isShort, bool isSameOrPositive)
+    {
+        if (isShort)
+        {
+            int32 distance = self.data[*place];
+            *place += 1;
+            return if (isSameOrPositive) distance else -distance;
+        }
+        if (isSameOrPositive)
+        {
+            return 0;
+        }
+        val distance = readSignedTwo(self.data, *place);
+        *place += 2;
+        return distance;
+    }
+
+    /// Glyphs such as 'ä' are made from others.
+    void addCombinedOutline(*self, *var shapes.Shape shape, usize start, Placement placement, uint32 depth)
+    {
+        var place = start;
+        while (true)
+        {
+            val flags = readTwo(self.data, place);
+            val glyph = readTwo(self.data, place + 2);
+            place += 4;
+            var shapes.Point move = shapes.Point { x = 0, y = 0 };
+            if (flags & 1 != 0)
+            {
+                move = shapes.Point { x = cast<float32>(readSignedTwo(self.data, place)), y = cast<float32>(readSignedTwo(self.data, place + 2)) };
+                place += 4;
+            }
+            else
+            {
+                move = shapes.Point { x = cast<float32>(truncate<int8>(self.data[place])), y = cast<float32>(truncate<int8>(self.data[place + 1])) };
+                place += 2;
+            }
+            var part = Placement { xx = 1, yy = 1, origin = move };
+            if (flags & 8 != 0)
+            {
+                part.xx = self.readFraction(&var place);
+                part.yy = part.xx;
+            }
+            else if (flags & 0x40 != 0)
+            {
+                part.xx = self.readFraction(&var place);
+                part.yy = self.readFraction(&var place);
+            }
+            else if (flags & 0x80 != 0)
+            {
+                part.xx = self.readFraction(&var place);
+                part.xy = self.readFraction(&var place);
+                part.yx = self.readFraction(&var place);
+                part.yy = self.readFraction(&var place);
+            }
+            self.addOutline(shape, glyph, placement.after(&part), depth + 1);
+            if (flags & 0x20 == 0)
+            {
+                return;
+            }
+        }
+    }
+
+    float32 readFraction(*self, *var usize place)
+    {
+        val value = readSignedTwo(self.data, *place);
+        *place += 2;
+        return cast<float32>(value) / 16384;
+    }
+}
+
+struct OutlinePoint
+{
+    bool isOnLine;
+    int32 x;
+    int32 y = 0;
+}
+
+void addContour(*var shapes.Shape shape, []OutlinePoint points, Placement placement)
+{
+    if (points.length < 2)
+    {
+        return;
+    }
+    // Between two points that are both off the line is one that is on it.
+    val first = points[0];
+    val last = points[points.length - 1];
+    val start = if (first.isOnLine) placement.apply(first) else if (last.isOnLine) placement.apply(last) else shapes.middleOf(placement.apply(first), placement.apply(last));
+    shape.moveTo(start);
+    var ?shapes.Point control = null;
+    for (point in points)
+    {
+        val here = placement.apply(point);
+        val before = control;
+        if (point.isOnLine)
+        {
+            if (before != null)
+            {
+                shape.curveTo(before, here);
+            }
+            else
+            {
+                shape.lineTo(here);
+            }
+            control = null;
+        }
+        else
+        {
+            if (before != null)
+            {
+                shape.curveTo(before, shapes.middleOf(before, here));
+            }
+            control = here;
+        }
+    }
+    val before = control;
+    if (before != null)
+    {
+        shape.curveTo(before, start);
+    }
+    shape.close();
+}
+
+/// Moves, stretches and turns points.
+struct Placement
+{
+    float32 xx;
+    float32 xy = 0;
+    float32 yx = 0;
+    float32 yy;
+    shapes.Point origin;
+
+    shapes.Point apply(*self, OutlinePoint point)
+    {
+        return self.applyTo(cast<float32>(point.x), cast<float32>(point.y));
+    }
+
+    shapes.Point applyTo(*self, float32 x, float32 y)
+    {
+        return shapes.Point { x = self.xx * x + self.yx * y + self.origin.x, y = self.xy * x + self.yy * y + self.origin.y };
+    }
+
+    /// Does the other one first.
+    Placement after(*self, *Placement other)
+    {
+        return Placement
+        {
+            xx = self.xx * other.xx + self.yx * other.xy,
+            xy = self.xy * other.xx + self.yy * other.xy,
+            yx = self.xx * other.yx + self.yx * other.yy,
+            yy = self.xy * other.yx + self.yy * other.yy,
+            origin = self.applyTo(other.origin.x, other.origin.y),
+        };
+    }
+}

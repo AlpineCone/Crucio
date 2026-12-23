@@ -1,0 +1,767 @@
+// Asks the compiler about the code, over its language server.
+
+import std.collections;
+import std.json;
+import std.processes;
+import std.texts;
+import connections;
+import documents;
+import icons;
+import problems;
+
+enum Purpose
+{
+    Start,
+    Suggestions,
+    Explanation,
+    Definition,
+    Uses,
+    Changes, // Renaming and formatting.
+    Fixes,
+    Other,
+}
+
+/// A name that can be written at the cursor.
+pub resource struct Suggestion
+{
+    texts.TextBuilder labelText;
+    texts.TextBuilder codeText;
+    texts.TextBuilder detailText;
+    texts.TextBuilder orderText;
+    texts.TextBuilder importText; // A line to add at the top, or nothing.
+    pub documents.Place importPlace;
+    pub icons.Icon icon;
+
+    pub string label(*self)
+    {
+        return self.labelText.text();
+    }
+
+    /// What to write. "$0" is where the cursor goes, if it is there.
+    pub string code(*self)
+    {
+        return self.codeText.text();
+    }
+
+    pub string detail(*self)
+    {
+        return self.detailText.text();
+    }
+
+    pub string addedImport(*self)
+    {
+        return self.importText.text();
+    }
+
+    pub void release(self)
+    {
+        self.labelText.release();
+        self.codeText.release();
+        self.detailText.release();
+        self.orderText.release();
+        self.importText.release();
+    }
+}
+
+/// A place in a file.
+pub resource struct Location
+{
+    texts.TextBuilder pathText;
+    pub documents.Place start;
+    pub documents.Place end;
+
+    pub string path(*self)
+    {
+        return self.pathText.text();
+    }
+
+    pub void release(self)
+    {
+        self.pathText.release();
+    }
+}
+
+/// A text that belongs in the place of a part of a file.
+pub resource struct TextChange
+{
+    pub Location location;
+    texts.TextBuilder newText;
+
+    pub string text(*self)
+    {
+        return self.newText.text();
+    }
+
+    pub void release(self)
+    {
+        self.location.release();
+        self.newText.release();
+    }
+}
+
+/// Something that the compiler can do about a problem.
+pub resource struct Fix
+{
+    texts.TextBuilder titleText;
+    pub collections.List<TextChange> changes;
+
+    pub string title(*self)
+    {
+        return self.titleText.text();
+    }
+
+    pub void release(self)
+    {
+        self.titleText.release();
+        self.changes.releaseEach(void(TextChange change) { change.release(); });
+    }
+}
+
+pub resource struct Assistant
+{
+    connections.Connection connection;
+    texts.TextBuilder received;
+    int64 lastQuestion = 0;
+    collections.Map<int64, Purpose> open;
+    bool isReady = false;
+    pub bool isRunning = true;
+    texts.TextBuilder waiting; // What is sent as soon as the server is ready.
+
+    pub collections.List<problems.Problem> problems;
+    pub collections.List<Suggestion> suggestions;
+    /// Goes up when new suggestions are there.
+    pub uint32 suggestionsVersion = 0;
+    int64 suggestionsQuestion = 0;
+    pub texts.TextBuilder explanation;
+    int64 explanationQuestion = 0;
+    /// Where to go, after the question where something is declared.
+    pub collections.List<Location> definitions;
+    pub bool hasDefinitions = false;
+    pub collections.List<Location> uses;
+    pub bool hasUses = false;
+    pub collections.List<TextChange> changes;
+    pub bool hasChanges = false;
+    texts.TextBuilder formattedPath;
+    pub collections.List<Fix> fixes;
+    int64 fixesQuestion = 0;
+    bool areFixesComplete = false;
+    /// Why something did not work, or nothing.
+    pub texts.TextBuilder message;
+
+    /// Starts the server of this compiler for a folder.
+    @escapes pub processes.ProcessError!Self start(string compiler, string folder, void() onChange)
+    {
+        val connection = try connections.Connection.start([compiler, "language-server"], folder, false, onChange);
+        var result = Self
+        {
+            connection = connection,
+            received = texts.TextBuilder.create(),
+            open = collections.Map<int64, Purpose>.create(),
+            waiting = texts.TextBuilder.create(),
+            problems = collections.List<problems.Problem>.create(),
+            suggestions = collections.List<Suggestion>.create(),
+            explanation = texts.TextBuilder.create(),
+            definitions = collections.List<Location>.create(),
+            uses = collections.List<Location>.create(),
+            changes = collections.List<TextChange>.create(),
+            fixes = collections.List<Fix>.create(),
+            message = texts.TextBuilder.create(),
+            formattedPath = texts.TextBuilder.create(),
+        };
+        result.introduce(folder);
+        return result;
+    }
+
+    pub void release(self)
+    {
+        var connection = self.connection;
+        connection.stop();
+        _ = connection.finish();
+        self.received.release();
+        self.open.release();
+        self.waiting.release();
+        self.problems.releaseEach(void(problems.Problem problem) { problem.release(); });
+        self.suggestions.releaseEach(void(Suggestion suggestion) { suggestion.release(); });
+        self.explanation.release();
+        self.definitions.releaseEach(void(Location location) { location.release(); });
+        self.uses.releaseEach(void(Location location) { location.release(); });
+        self.changes.releaseEach(void(TextChange change) { change.release(); });
+        self.fixes.releaseEach(void(Fix fix) { fix.release(); });
+        self.message.release();
+        self.formattedPath.release();
+    }
+
+    // -------------------------------------------------------- sending
+
+    void send(*var self, string content, bool isFirst)
+    {
+        var whole = texts.TextBuilder.create();
+        defer whole.release();
+        whole.append("Content-Length: {content.length}\r\n\r\n");
+        whole.writeText(content);
+        if (!self.isReady && !isFirst)
+        {
+            self.waiting.writeText(whole.text());
+            return;
+        }
+        self.connection.write(whole.text()) catch (_)
+        {
+            self.isRunning = false;
+        };
+    }
+
+    int64 ask(*var self, string method, Purpose purpose, capturing void(*var json.JsonWriter) writeParameters)
+    {
+        self.lastQuestion += 1;
+        var content = texts.TextBuilder.create();
+        defer content.release();
+        var writer = json.JsonWriter.into(&var content);
+        writer.startObject();
+        writer.writeName("jsonrpc");
+        writer.writeText("2.0");
+        writer.writeName("id");
+        writer.writeInteger(self.lastQuestion);
+        writer.writeName("method");
+        writer.writeText(method);
+        writer.writeName("params");
+        writer.startObject();
+        writeParameters(&var writer);
+        writer.endObject();
+        writer.endObject();
+        self.open.set(self.lastQuestion, purpose);
+        self.send(content.text(), purpose == .Start);
+        return self.lastQuestion;
+    }
+
+    void tell(*var self, string method, bool isFirst, capturing void(*var json.JsonWriter) writeParameters)
+    {
+        var content = texts.TextBuilder.create();
+        defer content.release();
+        var writer = json.JsonWriter.into(&var content);
+        writer.startObject();
+        writer.writeName("jsonrpc");
+        writer.writeText("2.0");
+        writer.writeName("method");
+        writer.writeText(method);
+        writer.writeName("params");
+        writer.startObject();
+        writeParameters(&var writer);
+        writer.endObject();
+        writer.endObject();
+        self.send(content.text(), isFirst);
+    }
+
+    void introduce(*var self, string folder)
+    {
+        _ = self.ask("initialize", .Start, void(*var json.JsonWriter writer)
+        {
+            writer.writeName("processId");
+            writer.writeNull();
+            writer.writeName("rootUri");
+            writeAddress(writer, folder);
+            writer.writeName("capabilities");
+            writer.startObject();
+            writer.writeName("general");
+            writer.startObject();
+            writer.writeName("positionEncodings");
+            writer.startList();
+            writer.writeText("utf-8");
+            writer.endList();
+            writer.endObject();
+            writer.endObject();
+        });
+    }
+
+    pub void openFile(*var self, *documents.Document document)
+    {
+        self.tell("textDocument/didOpen", false, void(*var json.JsonWriter writer)
+        {
+            writer.writeName("textDocument");
+            writer.startObject();
+            writer.writeName("uri");
+            writeAddress(writer, document.path());
+            writer.writeName("languageId");
+            writer.writeText("crucio");
+            writer.writeName("version");
+            writer.writeInteger(document.version);
+            writer.writeName("text");
+            writer.writeText(document.text());
+            writer.endObject();
+        });
+    }
+
+    pub void changeFile(*var self, *documents.Document document)
+    {
+        self.tell("textDocument/didChange", false, void(*var json.JsonWriter writer)
+        {
+            writer.writeName("textDocument");
+            writer.startObject();
+            writer.writeName("uri");
+            writeAddress(writer, document.path());
+            writer.writeName("version");
+            writer.writeInteger(document.version);
+            writer.endObject();
+            writer.writeName("contentChanges");
+            writer.startList();
+            writer.startObject();
+            writer.writeName("text");
+            writer.writeText(document.text());
+            writer.endObject();
+            writer.endList();
+        });
+    }
+
+    pub void closeFile(*var self, string path)
+    {
+        self.tell("textDocument/didClose", false, void(*var json.JsonWriter writer) { writeFile(writer, path); });
+    }
+
+    /// Files on the disk are new, changed or gone.
+    pub void noticeSavedFile(*var self, string path)
+    {
+        self.tell("textDocument/didSave", false, void(*var json.JsonWriter writer) { writeFile(writer, path); });
+    }
+
+    pub void askForSuggestions(*var self, string path, documents.Place place)
+    {
+        self.suggestionsQuestion = self.ask("textDocument/completion", .Suggestions, void(*var json.JsonWriter writer) { writePlace(writer, path, place); });
+    }
+
+    pub void askForExplanation(*var self, string path, documents.Place place)
+    {
+        self.explanation.clear();
+        self.explanationQuestion = self.ask("textDocument/hover", .Explanation, void(*var json.JsonWriter writer) { writePlace(writer, path, place); });
+    }
+
+    pub void askForDefinition(*var self, string path, documents.Place place)
+    {
+        _ = self.ask("textDocument/definition", .Definition, void(*var json.JsonWriter writer) { writePlace(writer, path, place); });
+    }
+
+    pub void askForUses(*var self, string path, documents.Place place)
+    {
+        _ = self.ask("textDocument/references", .Uses, void(*var json.JsonWriter writer)
+        {
+            writePlace(writer, path, place);
+            writer.writeName("context");
+            writer.startObject();
+            writer.writeName("includeDeclaration");
+            writer.writeBoolean(true);
+            writer.endObject();
+        });
+    }
+
+    pub void rename(*var self, string path, documents.Place place, string newName)
+    {
+        _ = self.ask("textDocument/rename", .Changes, void(*var json.JsonWriter writer)
+        {
+            writePlace(writer, path, place);
+            writer.writeName("newName");
+            writer.writeText(newName);
+        });
+    }
+
+    pub void format(*var self, string path)
+    {
+        // The answer has no path in it.
+        self.formattedPath.clear();
+        self.formattedPath.writeText(path);
+        _ = self.ask("textDocument/formatting", .Changes, void(*var json.JsonWriter writer)
+        {
+            writeFile(writer, path);
+            writer.writeName("options");
+            writer.startObject();
+            writer.endObject();
+        });
+    }
+
+    pub void askForFixes(*var self, string path, documents.Place start, documents.Place end)
+    {
+        self.fixes.clearEach(void(Fix fix) { fix.release(); });
+        self.areFixesComplete = false;
+        self.fixesQuestion = self.ask("textDocument/codeAction", .Fixes, void(*var json.JsonWriter writer)
+        {
+            writeFile(writer, path);
+            writer.writeName("range");
+            writer.startObject();
+            writer.writeName("start");
+            writePosition(writer, start);
+            writer.writeName("end");
+            writePosition(writer, end);
+            writer.endObject();
+            writer.writeName("context");
+            writer.startObject();
+            writer.writeName("diagnostics");
+            writer.startList();
+            writer.endList();
+            writer.endObject();
+        });
+    }
+
+    // -------------------------------------------------------- receiving
+
+    /// Reads all answers that have come.
+    pub void receive(*var self)
+    {
+        if (!self.connection.takeOutput(&var self.received))
+        {
+            self.isRunning = false;
+        }
+        var usize start = 0;
+        while (true)
+        {
+            val rest = self.received.text()[start..];
+            val headEnd = texts.positionOf(rest, "\r\n\r\n") ?? break;
+            val name = "Content-Length: ";
+            val head = rest[..headEnd];
+            if (!texts.startsWith(head, name))
+            {
+                self.isRunning = false;
+                break;
+            }
+            val length = texts.readInteger<usize>(texts.trimSpaces(head[name.length..])) catch (_) break;
+            if (rest.length < headEnd + 4 + length)
+            {
+                break;
+            }
+            var message = texts.TextBuilder.create();
+            defer message.release();
+            message.writeText(rest[headEnd + 4..][..length]);
+            start += headEnd + 4 + length;
+            self.receiveMessage(message.text());
+        }
+        // Keeps the part of a message that has not come as a whole.
+        if (start > 0)
+        {
+            var rest = texts.TextBuilder.create();
+            rest.writeText(self.received.text()[start..]);
+            replaceValue(&var self.received, rest).release();
+        }
+    }
+
+    void receiveMessage(*var self, string text)
+    {
+        val document = json.readJson(text) catch (_) return;
+        defer document.release();
+        val message = document.root();
+        if ((message.member("method").text() ?? "") == "textDocument/publishDiagnostics")
+        {
+            self.receiveProblems(message.member("params"));
+            return;
+        }
+        val question = message.member("id").integer() ?? return;
+        val purpose = self.open.remove(question) ?? return;
+        val result = message.member("result");
+        val failure = message.member("error").member("message").text();
+        if (failure != null)
+        {
+            self.message.clear();
+            self.message.writeText(failure);
+        }
+        switch (purpose)
+        {
+            .Start =>
+            {
+                self.isReady = true;
+                self.tell("initialized", true, void(*var json.JsonWriter _) {});
+                self.connection.write(self.waiting.text()) catch (_) { self.isRunning = false; };
+                self.waiting.clear();
+            }
+            .Suggestions =>
+            {
+                if (question == self.suggestionsQuestion)
+                {
+                    self.receiveSuggestions(result);
+                }
+            }
+            .Explanation =>
+            {
+                if (question == self.explanationQuestion)
+                {
+                    self.explanation.clear();
+                    self.explanation.writeText(result.member("contents").member("value").text() ?? "");
+                }
+            }
+            .Definition =>
+            {
+                readLocations(result, &var self.definitions);
+                self.hasDefinitions = true;
+            }
+            .Uses =>
+            {
+                readLocations(result, &var self.uses);
+                self.hasUses = true;
+            }
+            .Changes =>
+            {
+                self.changes.clearEach(void(TextChange change) { change.release(); });
+                if (result.kind() == .List)
+                {
+                    readChanges(result, self.formattedPath.text(), &var self.changes);
+                }
+                else
+                {
+                    readWorkspaceChanges(result, &var self.changes);
+                }
+                self.hasChanges = true;
+            }
+            .Fixes =>
+            {
+                if (question == self.fixesQuestion)
+                {
+                    self.receiveFixes(result);
+                }
+            }
+            .Other => {}
+        }
+    }
+
+    pub void forgetProblems(*var self, string path)
+    {
+        var usize index = 0;
+        while (index < self.problems.count())
+        {
+            if (self.problems.items()[index].path() == path)
+            {
+                unsafe self.problems.removeAt(index).release();
+            }
+            else
+            {
+                index += 1;
+            }
+        }
+    }
+
+    void receiveProblems(*var self, json.JsonValue parameters)
+    {
+        var path = pathFromAddress(parameters.member("uri").text() ?? "");
+        defer path.release();
+        self.forgetProblems(path.text());
+        for (each in parameters.member("diagnostics").items())
+        {
+            val severity = switch (each.member("severity").integer() ?? 1) { 1 => problems.Severity.Error, 2 => problems.Severity.Warning, else => problems.Severity.Information };
+            val range = each.member("range");
+            self.problems.append(problems.Problem.create(path.text(), each.member("message").text() ?? "", severity, readPlace(range.member("start")), readPlace(range.member("end"))));
+        }
+    }
+
+    void receiveSuggestions(*var self, json.JsonValue result)
+    {
+        self.suggestions.clearEach(void(Suggestion suggestion) { suggestion.release(); });
+        val list = if (result.kind() == .List) result else result.member("items");
+        for (each in list.items())
+        {
+            val label = each.member("label").text() ?? continue;
+            val added = each.member("additionalTextEdits").item(0);
+            self.suggestions.append(Suggestion
+            {
+                labelText = copyOf(label),
+                codeText = copyOf(each.member("insertText").text() ?? label),
+                detailText = copyOf(each.member("detail").text() ?? ""),
+                orderText = copyOf(each.member("sortText").text() ?? label),
+                importText = copyOf(added.member("newText").text() ?? ""),
+                importPlace = readPlace(added.member("range").member("start")),
+                icon = iconOfKind(each.member("kind").integer() ?? 0),
+            });
+        }
+        collections.sortItemsBy(self.suggestions.mutableItems(), bool(*Suggestion first, *Suggestion second)
+        {
+            return texts.comesBefore(first.orderText.text(), second.orderText.text());
+        });
+        self.suggestionsVersion += 1;
+    }
+
+    /// Whether the last question about fixes has its answer.
+    pub bool hasAllFixes(*self)
+    {
+        return self.areFixesComplete;
+    }
+
+    void receiveFixes(*var self, json.JsonValue result)
+    {
+        self.areFixesComplete = true;
+        for (each in result.items())
+        {
+            var changes = collections.List<TextChange>.create();
+            readWorkspaceChanges(each.member("edit"), &var changes);
+            self.fixes.append(Fix { titleText = copyOf(each.member("title").text() ?? ""), changes = changes });
+        }
+    }
+}
+
+@escapes pub texts.TextBuilder copyOf(string text)
+{
+    var copy = texts.TextBuilder.create();
+    copy.writeText(text);
+    return copy;
+}
+
+icons.Icon iconOfKind(int64 kind)
+{
+    return switch (kind)
+    {
+        2, 3, 4 => .Function,
+        5, 10, 20 => .Field,
+        6, 12, 21 => .Variable,
+        7, 8, 13, 22, 25 => .Type,
+        9 => .Module,
+        else => .Word,
+    };
+}
+
+// ------------------------------------------------------------ files and places
+
+/// The address of a file, as "file:///home/a%20b.cru".
+void writeAddress(*var json.JsonWriter writer, string path)
+{
+    var address = texts.TextBuilder.create();
+    defer address.release();
+    address.writeText("file://");
+    if (!texts.startsWith(path, "/"))
+    {
+        address.writeText("/");
+    }
+    for (letter in path)
+    {
+        val code = cast<uint8>(letter);
+        if (letter == '\\')
+        {
+            address.writeText("/");
+        }
+        else if (texts.isAsciiLetter(letter) || texts.isAsciiDigit(letter) || letter == '/' || letter == '-' || letter == '_' || letter == '.' || letter == '~')
+        {
+            address.writeText([letter]);
+        }
+        else
+        {
+            address.append("%{code >> 4:x}{code & 15:x}");
+        }
+    }
+    writer.writeText(address.text());
+}
+
+@escapes pub texts.TextBuilder pathFromAddress(string address)
+{
+    var path = texts.TextBuilder.create();
+    val start = "file://";
+    var rest = if (texts.startsWith(address, start)) address[start.length..] else address;
+    while (rest.length > 0)
+    {
+        if (rest[0] == '%' && rest.length >= 3)
+        {
+            val code = texts.readIntegerWithBase<uint8>(rest[1..3], 16) catch (_) cast<uint8>('?');
+            path.writeText([cast<char8>(code)]);
+            rest = rest[3..];
+        }
+        else
+        {
+            path.writeText(rest[..1]);
+            rest = rest[1..];
+        }
+    }
+    // On Windows a slash stands in front of the drive.
+    if (path.length() > 2 && path.text()[0] == '/' && path.text()[2] == ':')
+    {
+        val whole = copyOf(path.text()[1..]);
+        path.release();
+        return whole;
+    }
+    return path;
+}
+
+void writeFile(*var json.JsonWriter writer, string path)
+{
+    writer.writeName("textDocument");
+    writer.startObject();
+    writer.writeName("uri");
+    writeAddress(writer, path);
+    writer.endObject();
+}
+
+void writePosition(*var json.JsonWriter writer, documents.Place place)
+{
+    writer.startObject();
+    writer.writeName("line");
+    writer.writeInteger(cast<int64>(place.line));
+    writer.writeName("character");
+    writer.writeInteger(cast<int64>(place.column));
+    writer.endObject();
+}
+
+void writePlace(*var json.JsonWriter writer, string path, documents.Place place)
+{
+    writeFile(writer, path);
+    writer.writeName("position");
+    writePosition(writer, place);
+}
+
+documents.Place readPlace(json.JsonValue position)
+{
+    return documents.Place
+    {
+        line = cast<usize>(position.member("line").integer() ?? 0),
+        column = cast<usize>(position.member("character").integer() ?? 0),
+    };
+}
+
+@escapes Location readLocation(string address, json.JsonValue range)
+{
+    return Location { pathText = pathFromAddress(address), start = readPlace(range.member("start")), end = readPlace(range.member("end")) };
+}
+
+void readLocations(json.JsonValue result, *var collections.List<Location> locations)
+{
+    locations.clearEach(void(Location location) { location.release(); });
+    if (result.kind() == .Object)
+    {
+        locations.append(readLocation(result.member("uri").text() ?? "", result.member("range")));
+    }
+    for (each in result.items())
+    {
+        locations.append(readLocation(each.member("uri").text() ?? "", each.member("range")));
+    }
+}
+
+void readChanges(json.JsonValue list, string path, *var collections.List<TextChange> changes)
+{
+    for (each in list.items())
+    {
+        val range = each.member("range");
+        changes.append(TextChange
+        {
+            location = Location { pathText = copyOf(path), start = readPlace(range.member("start")), end = readPlace(range.member("end")) },
+            newText = copyOf(each.member("newText").text() ?? ""),
+        });
+    }
+}
+
+void readWorkspaceChanges(json.JsonValue result, *var collections.List<TextChange> changes)
+{
+    for (file in result.member("changes").members())
+    {
+        val path = pathFromAddress(file.name);
+        defer path.release();
+        readChanges(file.value, path.text(), changes);
+    }
+    for (file in result.member("documentChanges").items())
+    {
+        val path = pathFromAddress(file.member("textDocument").member("uri").text() ?? "");
+        defer path.release();
+        readChanges(file.member("edits"), path.text(), changes);
+    }
+}
+
+test "addresses of files"
+{
+    var output = texts.TextBuilder.create();
+    defer output.release();
+    var writer = json.JsonWriter.into(&var output);
+    writeAddress(&var writer, "/a b/ü.cru");
+    expect(output.text() == "\"file:///a%20b/%c3%bc.cru\"");
+    val path = pathFromAddress("file:///a%20b/%c3%bc.cru");
+    defer path.release();
+    expect(path.text() == "/a b/ü.cru");
+    val windowsPath = pathFromAddress("file:///C%3A/x.cru");
+    defer windowsPath.release();
+    expect(windowsPath.text() == "C:/x.cru");
+}

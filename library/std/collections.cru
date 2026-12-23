@@ -118,6 +118,51 @@ pub resource struct List<T>
         self.usedCount += 1;
     }
 
+    /// Puts copies of these values in the place of those from 'start' up to
+    /// 'end', which is not one of them. There can be more or fewer than before.
+    /// The new ones must not be those of this list.
+    pub void replaceRange(*var self, usize start, usize end, []T values)
+    {
+        requireIndex(start <= end && end <= self.usedCount);
+        val oldCount = self.usedCount;
+        val removedCount = end - start;
+        if (values.length > removedCount)
+        {
+            // Makes the list longer first, and moves the rest to its new end.
+            self.appendAll(values[..values.length - removedCount]);
+            val distance = values.length - removedCount;
+            var i = oldCount;
+            unsafe
+            {
+                while (i > end)
+                {
+                    i -= 1;
+                    self.storage[i + distance] = self.storage[i];
+                }
+            }
+        }
+        else if (values.length < removedCount)
+        {
+            val distance = removedCount - values.length;
+            unsafe
+            {
+                for (i in end..oldCount)
+                {
+                    self.storage[i - distance] = self.storage[i];
+                }
+            }
+            self.usedCount -= distance;
+        }
+        for (i in 0..values.length)
+        {
+            val value = unsafe values[i];
+            unsafe
+            {
+                self.storage[start + i] = value;
+            }
+        }
+    }
+
     /// Takes a value out and closes the gap, so the others keep their order.
     @escapes pub T removeAt(*var self, usize index)
     {

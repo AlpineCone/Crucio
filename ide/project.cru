@@ -1,0 +1,6 @@
+Project project = Project {
+    name = "crucio-ide",
+    includeFolders = ["external/include"],
+    files = ["external/libSDL3.a"],
+    libraries = ["m"],
+};

@@ -1,0 +1,178 @@
+// Which parts of a program get which color. This only looks at the letters, so
+// it is there at once while somebody types.
+
+import std.collections;
+import std.texts;
+import documents;
+
+pub enum WordKind
+{
+    Plain,
+    Keyword,
+    Type,
+    Function,
+    Number,
+    Text,
+    Comment,
+    Documentation,
+    Attribute,
+}
+
+pub struct Highlight
+{
+    pub usize start;
+    pub usize end;
+    pub WordKind kind;
+}
+
+[]string keywords = [
+    "as", "asm", "break", "capturing", "catch", "comptime", "continue", "defer", "else", "enum", "errdefer", "extern", "fail",
+    "false", "for", "if", "import", "in", "interface", "null", "pub", "resource", "return", "self", "struct", "switch", "test",
+    "true", "try", "type", "union", "unsafe", "val", "var", "while",
+];
+
+[]string simpleTypes = [
+    "bool", "void", "never", "string", "char8", "char16", "char32", "usize", "isize", "int8", "int16", "int32", "int64", "int128",
+    "uint8", "uint16", "uint32", "uint64", "uint128", "float16", "float32", "float64", "float128", "vector",
+];
+
+bool isAny([]string words, string word)
+{
+    for (other in words)
+    {
+        if (other == word)
+        {
+            return true;
+        }
+    }
+    return false;
+}
+
+pub bool isKeyword(string word)
+{
+    return isAny(keywords, word);
+}
+
+/// Finds everything in a program that has a color, from its start to its end.
+pub void findHighlights(string text, *var collections.List<Highlight> found)
+{
+    found.clear();
+    var usize position = 0;
+    while (position < text.length)
+    {
+        val start = position;
+        val letter = text[position];
+        val rest = text[position..];
+        var kind = WordKind.Plain;
+        if (texts.startsWith(rest, "//"))
+        {
+            position += texts.positionOf(rest, "\n") ?? rest.length;
+            kind = if (texts.startsWith(rest, "///")) .Documentation else .Comment;
+        }
+        else if (texts.startsWith(rest, "/*"))
+        {
+            val end = texts.positionOf(rest[2..], "*/");
+            position = if (end != null) position + end + 4 else text.length;
+            kind = .Comment;
+        }
+        else if (texts.startsWith(rest, "\"\"\""))
+        {
+            val end = texts.positionOf(rest[3..], "\"\"\"");
+            position = if (end != null) position + end + 6 else text.length;
+            kind = .Text;
+        }
+        else if (letter == '"' || letter == '\'')
+        {
+            position += 1;
+            while (position < text.length && text[position] != letter && text[position] != '\n')
+            {
+                position += if (text[position] == '\\' && position + 1 < text.length) 2 else 1;
+            }
+            if (position < text.length && text[position] == letter)
+            {
+                position += 1;
+            }
+            kind = .Text;
+        }
+        else if (texts.isAsciiDigit(letter))
+        {
+            while (position < text.length && (documents.isWordLetter(text[position]) || text[position] == '.' && position + 1 < text.length && texts.isAsciiDigit(text[position + 1])))
+            {
+                position += 1;
+            }
+            kind = .Number;
+        }
+        else if (documents.isWordLetter(letter) || letter == '@')
+        {
+            position += 1;
+            while (position < text.length && documents.isWordLetter(text[position]))
+            {
+                position += 1;
+            }
+            kind = kindOfWord(text, start, position);
+        }
+        else
+        {
+            position += 1;
+            continue;
+        }
+        if (kind != .Plain)
+        {
+            found.append(Highlight { start = start, end = position, kind = kind });
+        }
+    }
+}
+
+WordKind kindOfWord(string text, usize start, usize end)
+{
+    val word = text[start..end];
+    if (word[0] == '@')
+    {
+        return .Attribute;
+    }
+    if (isAny(keywords, word))
+    {
+        return .Keyword;
+    }
+    val isCalled = end < text.length && text[end] == '(';
+    // Functions from C, such as 'SDL_PushEvent(…)'.
+    if (isCalled && texts.contains(word, "_"))
+    {
+        return .Function;
+    }
+    // The compiler warns about types that do not start like this.
+    if (isAny(simpleTypes, word) || word[0] >= 'A' && word[0] <= 'Z')
+    {
+        return .Type;
+    }
+    if (isCalled)
+    {
+        return .Function;
+    }
+    // Such as 'maximumOf<float32>(1, 2)'.
+    if (end + 1 < text.length && text[end] == '<' && text[end + 1] != ' ')
+    {
+        val close = texts.positionOf(text[end..], ">") ?? return .Plain;
+        val after = end + close + 1;
+        if (close < 60 && after < text.length && text[after] == '(')
+        {
+            return .Function;
+        }
+    }
+    return .Plain;
+}
+
+test "colors of a line"
+{
+    var found = collections.List<Highlight>.create();
+    defer found.release();
+    val text = "pub int32 add(Point p) { return max<int32>(p.x, 0x1F) + \"a\\\"b\".length; } // sum";
+    findHighlights(text, &var found);
+    var words = texts.TextBuilder.create();
+    defer words.release();
+    for (highlight in found.items())
+    {
+        words.append("{text[highlight.start..highlight.end]}:{highlight.kind} ");
+    }
+    expect(words.text() == "pub:Keyword int32:Type add:Function Point:Type return:Keyword max:Function int32:Type 0x1F:Number \"a\\\"b\":Text // sum:Comment ");
+}

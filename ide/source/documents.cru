@@ -1,0 +1,825 @@
+// A text that is being edited, with its cursor and everything to undo.
+
+import std.collections;
+import std.files;
+import std.mathematics;
+import std.texts;
+
+/// One change, which can be undone.
+resource struct Edit
+{
+    usize position;
+    texts.TextBuilder removed;
+    texts.TextBuilder inserted;
+    usize cursorBefore;
+    usize anchorBefore;
+    bool joinsPrevious; // Is undone together with the one before.
+
+    void release(self)
+    {
+        self.removed.release();
+        self.inserted.release();
+    }
+}
+
+pub struct Range
+{
+    pub usize start;
+    pub usize end;
+
+    pub bool isEmpty(*self)
+    {
+        return self.start == self.end;
+    }
+}
+
+/// A line and a column, which counts bytes. Both start at zero.
+pub struct Place
+{
+    pub usize line;
+    pub usize column;
+}
+
+pub resource struct Document
+{
+    texts.TextBuilder pathText;
+    collections.List<char8> letters;
+    collections.List<usize> lineStarts;
+    /// Where the next letter goes. What is between it and the anchor is selected.
+    pub usize cursor = 0;
+    pub usize anchor = 0;
+    /// The column that moving up and down tries to keep.
+    ?usize wantedColumn = null;
+    collections.List<Edit> edits;
+    usize doneCount = 0;
+    usize savedCount = 0;
+    bool isTyping = false;
+    bool isSavedStateLost = false;
+    /// Goes up with every change.
+    pub int64 version = 1;
+    /// Files that belong to others can only be looked at.
+    pub bool isReadOnly = false;
+
+    @escapes pub Self create(string path, string text)
+    {
+        var result = Self
+        {
+            pathText = texts.TextBuilder.create(),
+            letters = collections.List<char8>.create(),
+            lineStarts = collections.List<usize>.create(),
+            edits = collections.List<Edit>.create(),
+        };
+        result.pathText.writeText(path);
+        // Windows ends lines with two characters. Only the second one is kept.
+        var isFirst = true;
+        for (part in texts.split(text, "\r\n"))
+        {
+            if (!isFirst)
+            {
+                result.letters.append('\n');
+            }
+            isFirst = false;
+            result.letters.appendAll(part);
+        }
+        result.lineStarts.append(0);
+        for (i, letter in result.letters.items())
+        {
+            if (letter == '\n')
+            {
+                result.lineStarts.append(i + 1);
+            }
+        }
+        return result;
+    }
+
+    pub void release(self)
+    {
+        self.pathText.release();
+        self.letters.release();
+        self.lineStarts.release();
+        self.edits.releaseEach(void(Edit edit) { edit.release(); });
+    }
+
+    pub string path(*self)
+    {
+        return self.pathText.text();
+    }
+
+    pub void setPath(*var self, string path)
+    {
+        self.pathText.clear();
+        self.pathText.writeText(path);
+    }
+
+    pub string text(*self)
+    {
+        return self.letters.items();
+    }
+
+    pub bool isChanged(*self)
+    {
+        return self.isSavedStateLost || self.doneCount != self.savedCount;
+    }
+
+    pub files.FileError!void save(*var self)
+    {
+        try files.writeTextFile(self.path(), self.text());
+        self.savedCount = self.doneCount;
+        self.isSavedStateLost = false;
+        self.isTyping = false;
+    }
+
+    // -------------------------------------------------------- places
+
+    pub usize lineCount(*self)
+    {
+        return self.lineStarts.count();
+    }
+
+    pub usize lineOf(*self, usize position)
+    {
+        var usize low = 0;
+        var high = self.lineStarts.count();
+        while (high - low > 1)
+        {
+            val middle = (low + high) / 2;
+            if (self.lineStarts.items()[middle] <= position)
+            {
+                low = middle;
+            }
+            else
+            {
+                high = middle;
+            }
+        }
+        return low;
+    }
+
+    /// A line without its end.
+    pub Range lineRange(*self, usize line)
+    {
+        val starts = self.lineStarts.items();
+        return Range { start = starts[line], end = if (line + 1 < starts.length) starts[line + 1] - 1 else self.letters.count() };
+    }
+
+    pub string lineText(*self, usize line)
+    {
+        val range = self.lineRange(line);
+        return self.text()[range.start..range.end];
+    }
+
+    pub Place placeOf(*self, usize position)
+    {
+        val line = self.lineOf(position);
+        return Place { line = line, column = position - self.lineStarts.items()[line] };
+    }
+
+    pub usize positionOf(*self, Place place)
+    {
+        if (place.line >= self.lineCount())
+        {
+            return self.letters.count();
+        }
+        val range = self.lineRange(place.line);
+        return mathematics.minimumOf(range.start + place.column, range.end);
+    }
+
+    pub usize positionAfter(*self, usize position)
+    {
+        val text = self.text();
+        var next = position;
+        if (next < text.length)
+        {
+            next += 1;
+        }
+        while (next < text.length && isInsideCharacter(text[next]))
+        {
+            next += 1;
+        }
+        return next;
+    }
+
+    pub usize positionBefore(*self, usize position)
+    {
+        var before = position;
+        if (before > 0)
+        {
+            before -= 1;
+        }
+        while (before > 0 && isInsideCharacter(self.text()[before]))
+        {
+            before -= 1;
+        }
+        return before;
+    }
+
+    /// The word around a position, or the one that ends there.
+    pub Range wordAt(*self, usize position)
+    {
+        val text = self.text();
+        var start = position;
+        while (start > 0 && isWordLetter(text[start - 1]))
+        {
+            start -= 1;
+        }
+        var end = position;
+        while (end < text.length && isWordLetter(text[end]))
+        {
+            end += 1;
+        }
+        return Range { start = start, end = end };
+    }
+
+    pub usize nextWordEnd(*self, usize position)
+    {
+        val text = self.text();
+        var end = position;
+        while (end < text.length && !isWordLetter(text[end]))
+        {
+            end += 1;
+        }
+        return self.wordAt(end).end;
+    }
+
+    pub usize previousWordStart(*self, usize position)
+    {
+        val text = self.text();
+        var start = position;
+        while (start > 0 && !isWordLetter(text[start - 1]))
+        {
+            start -= 1;
+        }
+        return self.wordAt(start).start;
+    }
+
+    // -------------------------------------------------------- selecting
+
+    pub Range selection(*self)
+    {
+        return Range { start = mathematics.minimumOf(self.cursor, self.anchor), end = mathematics.maximumOf(self.cursor, self.anchor) };
+    }
+
+    pub string selectedText(*self)
+    {
+        val range = self.selection();
+        return self.text()[range.start..range.end];
+    }
+
+    /// Moves the cursor, and selects what is in between if 'extends' is true.
+    pub void moveTo(*var self, usize position, bool extends)
+    {
+        self.cursor = mathematics.minimumOf(position, self.letters.count());
+        if (!extends)
+        {
+            self.anchor = self.cursor;
+        }
+        self.wantedColumn = null;
+        self.isTyping = false;
+    }
+
+    pub void select(*var self, Range range)
+    {
+        self.moveTo(range.start, false);
+        self.moveTo(range.end, true);
+    }
+
+    pub void selectAll(*var self)
+    {
+        self.select(Range { start = 0, end = self.letters.count() });
+    }
+
+    /// Moves up or down by this many lines.
+    pub void moveByLines(*var self, isize count, bool extends)
+    {
+        val place = self.placeOf(self.cursor);
+        val column = self.wantedColumn ?? place.column;
+        val wantedLine = cast<isize>(place.line) + count;
+        var target = self.cursor;
+        if (wantedLine < 0)
+        {
+            target = 0;
+        }
+        else if (wantedLine >= cast<isize>(self.lineCount()))
+        {
+            target = self.letters.count();
+        }
+        else
+        {
+            target = self.positionOf(Place { line = cast<usize>(wantedLine), column = column });
+            while (target > 0 && target < self.letters.count() && isInsideCharacter(self.text()[target]))
+            {
+                target -= 1;
+            }
+        }
+        self.moveTo(target, extends);
+        self.wantedColumn = column;
+    }
+
+    /// The first letter of a line, or its start if the cursor is there already.
+    pub void moveToLineStart(*var self, bool extends)
+    {
+        val range = self.lineRange(self.lineOf(self.cursor));
+        var first = range.start;
+        while (first < range.end && texts.isSpace(self.text()[first]))
+        {
+            first += 1;
+        }
+        self.moveTo(if (self.cursor == first) range.start else first, extends);
+    }
+
+    pub void moveToLineEnd(*var self, bool extends)
+    {
+        self.moveTo(self.lineRange(self.lineOf(self.cursor)).end, extends);
+    }
+
+    // -------------------------------------------------------- changing
+
+    /// Puts a text in the place of a part. Everything else that changes the text
+    /// uses this. The cursor goes behind it.
+    pub void replace(*var self, Range range, string newText, bool joinsPrevious)
+    {
+        if (self.isReadOnly)
+        {
+            return;
+        }
+        if (range.isEmpty() && newText.length == 0)
+        {
+            return;
+        }
+        // What was undone cannot come back after this.
+        if (self.doneCount < self.edits.count() && self.savedCount > self.doneCount)
+        {
+            self.isSavedStateLost = true;
+        }
+        while (self.edits.count() > self.doneCount)
+        {
+            val undone = self.edits.removeLast() ?? break;
+            undone.release();
+        }
+        val cursorBefore = self.cursor;
+        val anchorBefore = self.anchor;
+        var isJoined = false;
+        // Letters that are typed one after the other are one change.
+        if (self.isTyping && range.isEmpty() && newText.length == 1 && newText[0] != '\n' && self.doneCount > 0 && self.savedCount != self.doneCount)
+        {
+            val last = &var self.edits.mutableItems()[self.doneCount - 1];
+            if (last.position + last.inserted.length() == range.start)
+            {
+                last.inserted.writeText(newText);
+                isJoined = true;
+            }
+        }
+        if (!isJoined)
+        {
+            var edit = Edit
+            {
+                position = range.start,
+                removed = texts.TextBuilder.create(),
+                inserted = texts.TextBuilder.create(),
+                cursorBefore = cursorBefore,
+                anchorBefore = anchorBefore,
+                joinsPrevious = joinsPrevious,
+            };
+            edit.removed.writeText(self.text()[range.start..range.end]);
+            edit.inserted.writeText(newText);
+            self.edits.append(edit);
+            self.doneCount += 1;
+        }
+        self.change(range, newText);
+        self.moveTo(range.start + newText.length, false);
+        self.isTyping = newText.length == 1;
+    }
+
+    void change(*var self, Range range, string newText)
+    {
+        val firstLine = self.lineOf(range.start);
+        val lastLine = self.lineOf(range.end);
+        self.letters.replaceRange(range.start, range.end, newText);
+        var starts = collections.List<usize>.create();
+        defer starts.release();
+        for (i, letter in newText)
+        {
+            if (letter == '\n')
+            {
+                starts.append(range.start + i + 1);
+            }
+        }
+        self.lineStarts.replaceRange(firstLine + 1, lastLine + 1, starts.items());
+        for (*var start in &var self.lineStarts.mutableItems()[firstLine + 1 + starts.count()..])
+        {
+            *start = *start - (range.end - range.start) + newText.length;
+        }
+        self.version += 1;
+    }
+
+    /// Writes a text at the cursor, in place of what is selected.
+    pub void insert(*var self, string newText)
+    {
+        self.replace(self.selection(), newText, false);
+    }
+
+    /// Starts a new line that is indented like this one, and more after '{'.
+    pub void insertLine(*var self)
+    {
+        if (self.isReadOnly)
+        {
+            return;
+        }
+        val range = self.selection();
+        val line = self.lineText(self.lineOf(range.start));
+        val before = line[..range.start - self.lineRange(self.lineOf(range.start)).start];
+        var indentation = texts.TextBuilder.create();
+        defer indentation.release();
+        indentation.writeText("\n");
+        for (letter in before)
+        {
+            if (letter != ' ' && letter != '\t')
+            {
+                break;
+            }
+            indentation.writeText(if (letter == ' ') " " else "\t");
+        }
+        val outer = indentation.length();
+        val isOpen = texts.endsWith(texts.trimSpacesAtEnd(before), "{");
+        if (isOpen)
+        {
+            indentation.writeText("    ");
+        }
+        val cursor = range.start + indentation.length();
+        val isClosed = isOpen && range.end < self.letters.count() && self.text()[range.end] == '}';
+        if (isClosed)
+        {
+            var copy = texts.TextBuilder.create();
+            defer copy.release();
+            copy.writeText(indentation.text()[..outer]);
+            indentation.writeText(copy.text());
+        }
+        self.replace(range, indentation.text(), false);
+        self.moveTo(cursor, false);
+    }
+
+    /// What typing a letter does: some bring the one that closes them.
+    pub void typeText(*var self, string newText)
+    {
+        if (self.isReadOnly)
+        {
+            return;
+        }
+        val range = self.selection();
+        val text = self.text();
+        char8 next = if (range.end < text.length) text[range.end] else '\n';
+        if (newText.length == 1)
+        {
+            val letter = newText[0];
+            if (range.isEmpty() && letter == next && (letter == ')' || letter == ']' || letter == '}' || letter == '"'))
+            {
+                self.moveTo(range.start + 1, false);
+                return;
+            }
+            val closing = switch (letter) { '(' => ")", '[' => "]", '{' => "}", '"' => "\"", else => "" };
+            if (closing.length > 0)
+            {
+                if (!range.isEmpty())
+                {
+                    self.replace(Range { start = range.end, end = range.end }, closing, false);
+                    self.replace(Range { start = range.start, end = range.start }, newText, true);
+                    self.select(Range { start = range.start + 1, end = range.end + 1 });
+                    return;
+                }
+                val isAfterWord = letter == '"' && range.start > 0 && (isWordLetter(text[range.start - 1]) || text[range.start - 1] == '"' || text[range.start - 1] == '\\');
+                if (!isWordLetter(next) && next != '"' && !isAfterWord)
+                {
+                    var both = texts.TextBuilder.create();
+                    defer both.release();
+                    both.writeText(newText);
+                    both.writeText(closing);
+                    self.replace(range, both.text(), false);
+                    self.moveTo(range.start + 1, false);
+                    return;
+                }
+            }
+            // A closing brace belongs one step further to the left.
+            if (letter == '}' && range.isEmpty())
+            {
+                val line = self.lineRange(self.lineOf(range.start));
+                if (range.start >= line.start + 4 && texts.trimSpaces(text[line.start..range.start]).length == 0)
+                {
+                    self.replace(Range { start = range.start - 4, end = range.start }, newText, false);
+                    return;
+                }
+            }
+        }
+        self.insert(newText);
+    }
+
+    /// Removes what is selected, or the letter in front of the cursor.
+    pub void eraseBefore(*var self, bool wholeWord)
+    {
+        if (self.isReadOnly)
+        {
+            return;
+        }
+        var range = self.selection();
+        if (range.isEmpty())
+        {
+            range.start = if (wholeWord) self.previousWordStart(self.cursor) else self.positionBefore(self.cursor);
+            // Spaces at the start of a line go in steps.
+            val line = self.lineRange(self.lineOf(self.cursor));
+            val column = self.cursor - line.start;
+            if (!wholeWord && column > 0 && texts.trimSpaces(self.text()[line.start..self.cursor]).length == 0 && self.text()[range.start] == ' ')
+            {
+                range.start = line.start + (column - 1) / 4 * 4;
+            }
+            // Two brackets with nothing between them go together.
+            if (!wholeWord && range.end < self.letters.count() && range.start + 1 == range.end)
+            {
+                val pair = self.text()[range.start..range.end + 1];
+                if (pair == "()" || pair == "[]" || pair == "{}" || pair == "\"\"")
+                {
+                    range.end += 1;
+                }
+            }
+        }
+        self.replace(range, "", false);
+    }
+
+    pub void eraseAfter(*var self, bool wholeWord)
+    {
+        if (self.isReadOnly)
+        {
+            return;
+        }
+        var range = self.selection();
+        if (range.isEmpty())
+        {
+            range.end = if (wholeWord) self.nextWordEnd(self.cursor) else self.positionAfter(self.cursor);
+        }
+        self.replace(range, "", false);
+    }
+
+    /// Indents the selected lines, or does the opposite.
+    pub void indent(*var self, bool isLess)
+    {
+        if (self.isReadOnly)
+        {
+            return;
+        }
+        val range = self.selection();
+        val firstLine = self.lineOf(range.start);
+        val lastLine = self.lineOf(range.end);
+        if (range.isEmpty() && !isLess)
+        {
+            val column = self.placeOf(self.cursor).column;
+            val spaces = "    ";
+            self.insert(spaces[..4 - column % 4]);
+            return;
+        }
+        var joins = false;
+        for (line in firstLine..lastLine + 1)
+        {
+            val whole = self.lineRange(line);
+            if (isLess)
+            {
+                var count = whole.start;
+                while (count < whole.end && count < whole.start + 4 && self.text()[count] == ' ')
+                {
+                    count += 1;
+                }
+                if (count > whole.start)
+                {
+                    self.replace(Range { start = whole.start, end = count }, "", joins);
+                    joins = true;
+                }
+            }
+            else if (!whole.isEmpty())
+            {
+                self.replace(Range { start = whole.start, end = whole.start }, "    ", joins);
+                joins = true;
+            }
+        }
+        self.select(Range { start = self.lineRange(firstLine).start, end = self.lineRange(lastLine).end });
+    }
+
+    /// Turns the selected lines into comments, or back if all of them are.
+    pub void toggleComments(*var self)
+    {
+        if (self.isReadOnly)
+        {
+            return;
+        }
+        val range = self.selection();
+        val firstLine = self.lineOf(range.start);
+        val lastLine = self.lineOf(range.end);
+        var areComments = true;
+        var column = largestColumn;
+        for (line in firstLine..lastLine + 1)
+        {
+            val text = self.lineText(line);
+            val trimmed = texts.trimSpacesAtStart(text);
+            if (trimmed.length > 0)
+            {
+                areComments = areComments && texts.startsWith(trimmed, "//");
+                column = mathematics.minimumOf(column, text.length - trimmed.length);
+            }
+        }
+        if (column == largestColumn)
+        {
+            return;
+        }
+        var joins = false;
+        for (line in firstLine..lastLine + 1)
+        {
+            val text = self.lineText(line);
+            val trimmed = texts.trimSpacesAtStart(text);
+            if (trimmed.length == 0)
+            {
+                continue;
+            }
+            val start = self.lineRange(line).start;
+            if (areComments)
+            {
+                val place = start + text.length - trimmed.length;
+                usize length = if (texts.startsWith(trimmed, "// ")) 3 else 2;
+                self.replace(Range { start = place, end = place + length }, "", joins);
+            }
+            else
+            {
+                self.replace(Range { start = start + column, end = start + column }, "// ", joins);
+            }
+            joins = true;
+        }
+        if (firstLine != lastLine)
+        {
+            self.select(Range { start = self.lineRange(firstLine).start, end = self.lineRange(lastLine).end });
+        }
+    }
+
+    pub bool canUndo(*self)
+    {
+        return self.doneCount > 0;
+    }
+
+    pub bool canRedo(*self)
+    {
+        return self.doneCount < self.edits.count();
+    }
+
+    pub void undo(*var self)
+    {
+        while (self.doneCount > 0)
+        {
+            self.doneCount -= 1;
+            var old = texts.TextBuilder.create();
+            defer old.release();
+            val edit = &self.edits.items()[self.doneCount];
+            old.writeText(edit.removed.text());
+            val range = Range { start = edit.position, end = edit.position + edit.inserted.length() };
+            val cursor = edit.cursorBefore;
+            val anchor = edit.anchorBefore;
+            val joinsPrevious = edit.joinsPrevious;
+            self.change(range, old.text());
+            self.moveTo(anchor, false);
+            self.moveTo(cursor, true);
+            if (!joinsPrevious)
+            {
+                return;
+            }
+        }
+    }
+
+    pub void redo(*var self)
+    {
+        while (self.doneCount < self.edits.count())
+        {
+            var new = texts.TextBuilder.create();
+            defer new.release();
+            val edit = &self.edits.items()[self.doneCount];
+            new.writeText(edit.inserted.text());
+            val range = Range { start = edit.position, end = edit.position + edit.removed.length() };
+            self.doneCount += 1;
+            self.change(range, new.text());
+            self.moveTo(range.start + new.length(), false);
+            if (self.doneCount == self.edits.count() || !self.edits.items()[self.doneCount].joinsPrevious)
+            {
+                return;
+            }
+        }
+    }
+}
+
+usize largestColumn = 1 << 30;
+
+/// Characters outside of ASCII have several bytes. These are not the first one.
+pub bool isInsideCharacter(char8 letter)
+{
+    return cast<uint8>(letter) & 0xC0 == 0x80;
+}
+
+pub bool isWordLetter(char8 letter)
+{
+    return texts.isAsciiLetter(letter) || texts.isAsciiDigit(letter) || letter == '_' || cast<uint8>(letter) >= 0x80;
+}
+
+void requireSameLines(*Document document)
+{
+    val fresh = Document.create("", document.text());
+    defer fresh.release();
+    expect(document.lineStarts.items() == fresh.lineStarts.items());
+}
+
+test "typing, undoing and lines"
+{
+    var document = Document.create("x.cru", "one\r\ntwo\nthree");
+    defer document.release();
+    expect(document.lineCount() == 3);
+    expect(document.lineText(1) == "two");
+    document.moveTo(3, false);
+    for (letter in ["(", "a", ")", " ", "{"])
+    {
+        document.typeText(letter);
+    }
+    expect(document.lineText(0) == "one(a) {}");
+    document.insertLine();
+    document.typeText("x");
+    expect(document.text() == "one(a) {\n    x\n}\ntwo\nthree");
+    requireSameLines(&document);
+    while (document.canUndo())
+    {
+        document.undo();
+        requireSameLines(&document);
+    }
+    expect(document.text() == "one\ntwo\nthree" && !document.isChanged());
+    while (document.canRedo())
+    {
+        document.redo();
+    }
+    expect(document.text() == "one(a) {\n    x\n}\ntwo\nthree" && document.isChanged());
+}
+
+test "comments and indentation"
+{
+    var document = Document.create("", "a\n\n    b\nc");
+    defer document.release();
+    document.selectAll();
+    document.toggleComments();
+    expect(document.text() == "// a\n\n//     b\n// c");
+    document.toggleComments();
+    expect(document.text() == "a\n\n    b\nc");
+    document.indent(false);
+    expect(document.text() == "    a\n\n        b\n    c");
+    document.undo();
+    document.undo();
+    document.undo();
+    expect(document.text() == "a\n\n    b\nc" && !document.isChanged() && document.lineCount() == 4);
+}
+
+test "random changes"
+{
+    var document = Document.create("", "");
+    defer document.release();
+    var uint32 seed = 7;
+    for (i in 0..600)
+    {
+        seed = seed *% 1103515245 +% 12345;
+        val number = seed >> 8;
+        val length = document.text().length;
+        document.moveTo(cast<usize>(number) % (length + 1), false);
+        document.moveTo(cast<usize>(number >> 7) % (length + 1), number & 1 != 0);
+        switch (number >> 14 & 7)
+        {
+            0 => document.typeText("ab"),
+            1 => document.insertLine(),
+            2 => document.eraseBefore(number & 2 != 0),
+            3 => document.eraseAfter(number & 2 != 0),
+            4 => document.indent(number & 2 != 0),
+            5 => document.toggleComments(),
+            6 => document.undo(),
+            else => document.typeText(if (number & 2 == 0) "{" else "x\ny\n"),
+        }
+        if (i % 10 == 0)
+        {
+            requireSameLines(&document);
+        }
+    }
+    while (document.canUndo())
+    {
+        document.undo();
+    }
+    expect(document.text().length == 0 && document.lineCount() == 1);
+}
+
+test "a file that can only be read"
+{
+    var document = Document.create("", "one {\n");
+    defer document.release();
+    document.isReadOnly = true;
+    document.moveTo(5, false);
+    document.insertLine();
+    document.typeText("(");
+    document.insert("x");
+    document.eraseBefore(false);
+    document.indent(false);
+    document.toggleComments();
+    expect(document.text() == "one {\n");
+    expect(document.cursor == 5 && !document.canUndo() && !document.isChanged());
+}

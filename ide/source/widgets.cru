@@ -1,0 +1,538 @@
+// Buttons, lists, fields and everything else that people see and touch.
+//
+// The whole window is drawn again whenever something happens. A widget is a
+// call that draws it and tells what the mouse does with it.
+
+import std.collections;
+import std.mathematics;
+import std.texts;
+import areas;
+import canvas;
+import documents;
+import icons;
+import theme;
+import c "SDL3/SDL.h" as sdl;
+
+pub struct Key
+{
+    pub uint32 code; // One of 'SDLK_'.
+    pub bool control; // The command key on macOS.
+    pub bool shift;
+    pub bool alt;
+}
+
+pub enum MouseShape
+{
+    Arrow,
+    Hand,
+    Text,
+    ResizeSideways,
+    ResizeUpDown,
+}
+
+/// What the mouse does with a widget.
+pub struct Touch
+{
+    pub bool isOver = false;
+    pub bool isHeld = false;
+    pub bool isClicked = false;
+    pub bool isRightClicked = false;
+}
+
+pub resource struct Interface
+{
+    pub canvas.Canvas canvas;
+    pub float32 mouseX = -1;
+    pub float32 mouseY = -1;
+    pub float32 wheel = 0;
+    pub float32 sideWheel = 0;
+    pub bool isDown = false;
+    pub bool wasPressed = false;
+    pub bool wasReleased = false;
+    pub bool wasRightPressed = false;
+    pub bool isShiftDown = false;
+    pub bool isControlDown = false;
+    pub uint32 clickCount = 0;
+    pub collections.List<Key> keys;
+    pub texts.TextBuilder typedText;
+    /// The widget that the mouse was pressed on, until it is released.
+    pub uint64 held = 0;
+    /// The field that gets what is typed, or 0 for the code.
+    pub uint64 focused = 0;
+    pub MouseShape mouseShape = .Arrow;
+    /// In milliseconds.
+    pub uint64 now = 0;
+    /// Whether what is drawn lies above everything else, such as a menu.
+    pub bool isOnTop = false;
+    // What was covered by menus in the last frame, and in this one.
+    collections.List<areas.Area> coveredBefore;
+    collections.List<areas.Area> covered;
+    uint64 hintWidget = 0;
+    uint64 hintSince = 0;
+    areas.Area hintArea = areas.Area { x = 0, y = 0, width = 0, height = 0 };
+    texts.TextBuilder hint;
+    /// When the window has to be drawn again even if nothing happens.
+    pub uint64 nextFrame = 0;
+    /// Where the text that is typed appears, for input methods.
+    pub areas.Area typingArea = areas.Area { x = 0, y = 0, width = 0, height = 0 };
+
+    pub Self create(canvas.Canvas newCanvas)
+    {
+        return Self
+        {
+            canvas = newCanvas,
+            keys = collections.List<Key>.create(),
+            typedText = texts.TextBuilder.create(),
+            coveredBefore = collections.List<areas.Area>.create(),
+            covered = collections.List<areas.Area>.create(),
+            hint = texts.TextBuilder.create(),
+        };
+    }
+
+    pub void release(self)
+    {
+        self.canvas.release();
+        self.keys.release();
+        self.typedText.release();
+        self.coveredBefore.release();
+        self.covered.release();
+        self.hint.release();
+    }
+
+    pub void startFrame(*var self, uint64 now)
+    {
+        self.now = now;
+        self.nextFrame = 0;
+        self.mouseShape = .Arrow;
+        self.coveredBefore.clear();
+        self.coveredBefore.appendAll(self.covered.items());
+        self.covered.clear();
+        self.hint.clear();
+    }
+
+    /// Forgets what happened, because all of it was used.
+    pub void endFrame(*var self)
+    {
+        self.drawHint();
+        if (self.wasPressed || self.wasReleased || self.wasRightPressed || self.keys.count() > 0 || self.typedText.length() > 0)
+        {
+            // What was drawn before the click was noticed can be out of date.
+            self.drawAgainAt(self.now);
+        }
+        self.wheel = 0;
+        self.sideWheel = 0;
+        self.wasPressed = false;
+        self.wasReleased = false;
+        self.wasRightPressed = false;
+        self.keys.clear();
+        self.typedText.clear();
+        if (!self.isDown)
+        {
+            self.held = 0;
+        }
+    }
+
+    pub void drawAgainAt(*var self, uint64 time)
+    {
+        if (self.nextFrame == 0 || time < self.nextFrame)
+        {
+            self.nextFrame = time;
+        }
+    }
+
+    // -------------------------------------------------------- mouse
+
+    /// Says that a menu or window is here, so that nothing below it gets the mouse.
+    pub void cover(*var self, areas.Area area)
+    {
+        self.covered.append(area);
+    }
+
+    pub bool isOver(*self, areas.Area area)
+    {
+        if (!area.contains(self.mouseX, self.mouseY))
+        {
+            return false;
+        }
+        if (self.isOnTop)
+        {
+            return true;
+        }
+        for (covered in self.coveredBefore.items())
+        {
+            if (covered.contains(self.mouseX, self.mouseY))
+            {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    /// Anything that can be clicked. The number tells widgets apart.
+    pub Touch touch(*var self, uint64 widget, areas.Area area)
+    {
+        val isOver = self.isOver(area);
+        var result = Touch { isOver = isOver && (self.held == 0 || self.held == widget) };
+        if (isOver && self.wasPressed && self.held == 0)
+        {
+            self.held = widget;
+        }
+        if (self.held == widget)
+        {
+            result.isHeld = self.isDown;
+            result.isClicked = isOver && self.wasReleased;
+        }
+        result.isRightClicked = isOver && self.wasRightPressed;
+        return result;
+    }
+
+    /// Shows a short text when the mouse stays on something.
+    pub void explain(*var self, uint64 widget, areas.Area area, string text)
+    {
+        // An open menu matters more than the button below it.
+        if (!self.isOnTop && self.coveredBefore.count() > 0)
+        {
+            return;
+        }
+        if (self.hintWidget != widget)
+        {
+            self.hintWidget = widget;
+            self.hintSince = self.now;
+        }
+        if (self.now - self.hintSince < 500)
+        {
+            self.drawAgainAt(self.hintSince + 500);
+            return;
+        }
+        self.hintArea = area;
+        self.hint.clear();
+        self.hint.writeText(text);
+    }
+
+    void drawHint(*var self)
+    {
+        if (self.hint.length() == 0)
+        {
+            return;
+        }
+        val width = self.canvas.widthOf(self.hint.text(), .Text, theme.smallSize) + 16;
+        val left = mathematics.minimumOf(self.hintArea.x, self.canvas.width() - width - 6);
+        val area = areas.Area { x = areas.positive(left), y = self.hintArea.bottom() + 6, width = width, height = 24 };
+        self.canvas.limitTo(null);
+        self.drawShadow(area, 5);
+        self.canvas.outline(area, 5, theme.hovered, theme.raised);
+        _ = self.canvas.write(textIn(area, 8), self.hint.text(), .Text, theme.smallSize, theme.text);
+    }
+
+    pub void drawShadow(*var self, areas.Area area, float32 radius)
+    {
+        val black = areas.Color { red = 0, green = 0, blue = 0, alpha = 22 };
+        for (i in 1..6)
+        {
+            val distance = cast<float32>(i);
+            self.canvas.fillRound(areas.Area { x = area.x - distance, y = area.y - distance + 2, width = area.width + 2 * distance, height = area.height + 2 * distance }, radius + distance, black);
+        }
+    }
+
+    // -------------------------------------------------------- widgets
+
+    /// A button with an icon, a text or both. Returns whether it was clicked.
+    pub bool button(*var self, uint64 widget, areas.Area area, ?icons.Icon icon, string label, ButtonLook look)
+    {
+        val touch = self.touch(widget, area);
+        var fill = look.fill;
+        if (touch.isOver && look.isEnabled)
+        {
+            fill = if (look.isStrong) theme.accentHovered else if (touch.isHeld) theme.selected else theme.hovered;
+            self.mouseShape = .Hand;
+        }
+        if (!look.isEnabled && look.isStrong)
+        {
+            fill = theme.raised;
+        }
+        if (fill.alpha > 0)
+        {
+            self.canvas.fillRound(area, 5, fill);
+        }
+        val color = if (look.isEnabled) look.color else theme.faintText;
+        var place = area;
+        if (icon != null)
+        {
+            val iconArea = if (label.length > 0) place.cutLeft(30) else place;
+            self.canvas.drawIcon(iconArea, icon, look.iconSize, if (look.isEnabled) look.iconColor ?? color else color);
+        }
+        else
+        {
+            val space = place.width - self.canvas.widthOf(label, .Text, theme.textSize);
+            _ = place.cutLeft(mathematics.maximumOf<float32>(space / 2, 0));
+        }
+        if (label.length > 0)
+        {
+            _ = self.canvas.write(place, label, .Text, theme.textSize, color);
+        }
+        if (touch.isOver && look.hint.length > 0)
+        {
+            self.explain(widget, area, look.hint);
+        }
+        return touch.isClicked && look.isEnabled;
+    }
+
+    /// How wide a button has to be for its label.
+    pub float32 buttonWidth(*self, string label, bool hasIcon)
+    {
+        return self.canvas.widthOf(label, .Text, theme.textSize) + (if (hasIcon) 42 else 24);
+    }
+
+    /// The bar at the side that shows which part of something long can be seen.
+    /// Returns the new position.
+    pub float32 scrollBar(*var self, uint64 widget, areas.Area area, float32 position, float32 seen, float32 whole)
+    {
+        val largest = areas.positive(whole - seen);
+        if (largest == 0)
+        {
+            return 0;
+        }
+        var result = mathematics.limitToRange(position, 0, largest);
+        val length = mathematics.maximumOf(area.height * seen / whole, 28);
+        val room = area.height - length;
+        val touch = self.touch(widget, area);
+        if (touch.isHeld && room > 0)
+        {
+            result = mathematics.limitToRange((self.mouseY - area.y - length / 2) / room * largest, 0, largest);
+        }
+        val thumb = areas.Area { x = area.x + 3, y = area.y + room * result / largest, width = area.width - 6, height = length };
+        self.canvas.fillRound(thumb, thumb.width / 2, if (touch.isHeld || touch.isOver) theme.faintText else theme.raised);
+        return result;
+    }
+
+    /// A line between two parts of the window that can be moved. Returns how far.
+    pub float32 divider(*var self, uint64 widget, areas.Area area, bool isUpright)
+    {
+        val thick = if (isUpright) areas.Area { x = area.x - 3, y = area.y, width = 7, height = area.height } else areas.Area { x = area.x, y = area.y - 3, width = area.width, height = 7 };
+        val touch = self.touch(widget, thick);
+        self.canvas.fill(area, if (touch.isOver || touch.isHeld) theme.accent else theme.border);
+        if (touch.isOver || touch.isHeld)
+        {
+            self.mouseShape = if (isUpright) .ResizeSideways else .ResizeUpDown;
+        }
+        if (!touch.isHeld && !(self.held == widget && self.wasReleased))
+        {
+            return 0;
+        }
+        return if (isUpright) self.mouseX - area.x else self.mouseY - area.y;
+    }
+
+    /// A field for one line of text. Returns true when Enter is pressed.
+    pub bool textField(*var self, uint64 widget, areas.Area area, *var documents.Document document, string placeholder)
+    {
+        val touch = self.touch(widget, area);
+        val isFocused = self.focused == widget || touch.isHeld;
+        if (touch.isOver)
+        {
+            self.mouseShape = .Text;
+        }
+        self.canvas.outline(area, 5, if (isFocused) theme.accent else theme.border, theme.background);
+        val inner = textIn(area, 8);
+        if (touch.isHeld)
+        {
+            self.focused = widget;
+            var position = document.text().length;
+            var end = inner.x;
+            for (i, letter in document.text())
+            {
+                if (documents.isInsideCharacter(letter))
+                {
+                    continue;
+                }
+                val next = document.positionAfter(i);
+                val width = self.canvas.widthOf(document.text()[i..next], .Text, theme.textSize);
+                if (self.mouseX < end + width / 2)
+                {
+                    position = i;
+                    break;
+                }
+                end += width;
+            }
+            document.moveTo(position, !self.wasPressed);
+            if (self.clickCount >= 2 && self.wasPressed)
+            {
+                document.selectAll();
+            }
+        }
+        var isDone = false;
+        if (isFocused)
+        {
+            isDone = self.typeInto(document, true);
+        }
+        if (document.text().length == 0)
+        {
+            _ = self.canvas.write(inner, placeholder, .Text, theme.textSize, theme.faintText);
+        }
+        if (isFocused)
+        {
+            val range = document.selection();
+            val start = inner.x + self.canvas.widthOf(document.text()[..range.start], .Text, theme.textSize);
+            val end = inner.x + self.canvas.widthOf(document.text()[..range.end], .Text, theme.textSize);
+            self.canvas.fill(areas.Area { x = start, y = area.y + 4, width = end - start, height = area.height - 8 }, theme.selection);
+            val cursor = inner.x + self.canvas.widthOf(document.text()[..document.cursor], .Text, theme.textSize);
+            val cursorArea = areas.Area { x = cursor, y = area.y + 5, width = 1.5, height = area.height - 10 };
+            self.canvas.fill(cursorArea, theme.accent);
+            self.typingArea = cursorArea;
+        }
+        _ = self.canvas.write(inner, document.text(), .Text, theme.textSize, theme.text);
+        return isDone;
+    }
+
+    /// Changes a text with everything that was typed. Returns true for Enter in a
+    /// field, which has only one line.
+    pub bool typeInto(*var self, *var documents.Document document, bool isField)
+    {
+        var isDone = false;
+        if (self.typedText.length() > 0)
+        {
+            if (isField)
+            {
+                document.insert(self.typedText.text());
+            }
+            else
+            {
+                document.typeText(self.typedText.text());
+            }
+            self.typedText.clear();
+        }
+        for (key in self.keys.items())
+        {
+            val word = key.control || key.alt;
+            switch (key.code)
+            {
+                sdl.SDLK_LEFT =>
+                {
+                    val range = document.selection();
+                    val target = if (word) document.previousWordStart(document.cursor) else document.positionBefore(document.cursor);
+                    document.moveTo(if (!range.isEmpty() && !key.shift) range.start else target, key.shift);
+                }
+                sdl.SDLK_RIGHT =>
+                {
+                    val range = document.selection();
+                    val target = if (word) document.nextWordEnd(document.cursor) else document.positionAfter(document.cursor);
+                    document.moveTo(if (!range.isEmpty() && !key.shift) range.end else target, key.shift);
+                }
+                sdl.SDLK_UP =>
+                {
+                    if (!isField)
+                    {
+                        document.moveByLines(-1, key.shift);
+                    }
+                }
+                sdl.SDLK_DOWN =>
+                {
+                    if (!isField)
+                    {
+                        document.moveByLines(1, key.shift);
+                    }
+                }
+                sdl.SDLK_HOME =>
+                {
+                    if (key.control || isField)
+                    {
+                        document.moveTo(0, key.shift);
+                    }
+                    else
+                    {
+                        document.moveToLineStart(key.shift);
+                    }
+                }
+                sdl.SDLK_END =>
+                {
+                    if (key.control)
+                    {
+                        document.moveTo(document.text().length, key.shift);
+                    }
+                    else
+                    {
+                        document.moveToLineEnd(key.shift);
+                    }
+                }
+                sdl.SDLK_BACKSPACE => document.eraseBefore(word),
+                sdl.SDLK_DELETE => document.eraseAfter(word),
+                sdl.SDLK_RETURN, sdl.SDLK_KP_ENTER =>
+                {
+                    if (isField)
+                    {
+                        isDone = true;
+                    }
+                    else
+                    {
+                        document.insertLine();
+                    }
+                }
+                sdl.SDLK_TAB =>
+                {
+                    if (!isField)
+                    {
+                        document.indent(key.shift);
+                    }
+                }
+                else => {}
+            }
+        }
+        self.keys.clear();
+        return isDone;
+    }
+
+    /// Takes one key out of those that were pressed, if it is there.
+    pub bool takeKey(*var self, uint32 code)
+    {
+        for (i, key in self.keys.items())
+        {
+            if (key.code == code)
+            {
+                _ = self.keys.removeAt(i);
+                return true;
+            }
+        }
+        return false;
+    }
+}
+
+/// How a button looks.
+pub struct ButtonLook
+{
+    pub areas.Color fill = areas.Color { red = 0, green = 0, blue = 0, alpha = 0 };
+    pub areas.Color color = theme.text;
+    pub ?areas.Color iconColor = null;
+    pub float32 iconSize = 16;
+    pub bool isEnabled = true;
+    pub bool isStrong = false;
+    /// Shown when the mouse stays on it.
+    pub string hint = "";
+
+    /// The button that most people want.
+    pub Self strong()
+    {
+        return Self { fill = theme.accent, color = theme.white, isStrong = true };
+    }
+
+    /// One that stands out from what is behind it.
+    pub Self solid()
+    {
+        return Self { fill = theme.raised };
+    }
+}
+
+/// The place for a text in an area, with space on both sides.
+pub areas.Area textIn(areas.Area area, float32 distance)
+{
+    return areas.Area { x = area.x + distance, y = area.y, width = areas.positive(area.width - 2 * distance), height = area.height };
+}
+
+/// Makes a number for a widget from its name, and which one of many it is.
+pub uint64 widgetNumber(string name, usize index = 0)
+{
+    var uint64 number = 14695981039346656037;
+    for (letter in name)
+    {
+        number = (number ^ cast<uint8>(letter)) *% 1099511628211;
+    }
+    return number +% cast<uint64>(index) *% 0x9E37_79B9_7F4A_7C15 | 1;
+}

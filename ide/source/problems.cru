@@ -1,0 +1,51 @@
+// What the compiler found.
+
+import std.texts;
+import documents;
+
+pub enum Severity
+{
+    Error,
+    Warning,
+    Information,
+}
+
+pub resource struct Problem
+{
+    texts.TextBuilder pathText;
+    texts.TextBuilder messageText;
+    pub Severity severity;
+    pub documents.Place start;
+    pub documents.Place end;
+
+    @escapes pub Self create(string path, string message, Severity severity, documents.Place start, documents.Place end)
+    {
+        var result = Self
+        {
+            pathText = texts.TextBuilder.create(),
+            messageText = texts.TextBuilder.create(),
+            severity = severity,
+            start = start,
+            end = end,
+        };
+        result.pathText.writeText(path);
+        result.messageText.writeText(message);
+        return result;
+    }
+
+    pub string path(*self)
+    {
+        return self.pathText.text();
+    }
+
+    pub string message(*self)
+    {
+        return self.messageText.text();
+    }
+
+    pub void release(self)
+    {
+        self.pathText.release();
+        self.messageText.release();
+    }
+}

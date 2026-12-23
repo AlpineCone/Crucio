@@ -1,0 +1,1132 @@
+// The project that is open, its files, and what the commands do with them.
+
+import std.collections;
+import std.files;
+import std.processes;
+import std.texts;
+import assistant;
+import commands;
+import connections;
+import documents;
+import editor;
+import fileTree;
+import problems;
+import theme;
+import c "SDL3/SDL.h" as sdl;
+
+pub enum BottomPage
+{
+    Problems,
+    Output,
+    Uses,
+}
+
+/// A window in the middle that asks for something.
+pub enum Dialog
+{
+    None,
+    NewFile,
+    NewFolder,
+    RenameFile,
+    DeleteFile,
+    RenameSymbol,
+    OpenFolder,
+    NewProject,
+    CloseChanged,
+    QuitChanged,
+    About,
+}
+
+pub enum BuildMode
+{
+    Debug,
+    ReleaseSafe,
+    ReleaseFast,
+
+    pub string title(*self)
+    {
+        return switch (*self) { .Debug => "Debug", .ReleaseSafe => "Release, safe", .ReleaseFast => "Release, fast" };
+    }
+
+    pub string option(*self)
+    {
+        return switch (*self) { .Debug => "debug", .ReleaseSafe => "release-safe", .ReleaseFast => "release-fast" };
+    }
+}
+
+pub struct FoundCount
+{
+    pub usize count = 0;
+    pub usize current = 0;
+}
+
+pub resource struct Workbench
+{
+    texts.TextBuilder compiler;
+    texts.TextBuilder folderText;
+    pub fileTree.FileTree tree;
+    pub collections.List<editor.OpenFile> openFiles;
+    pub usize current = 0;
+    // One or none of each.
+    collections.List<assistant.Assistant> assistants;
+    collections.List<connections.Connection> running;
+    pub texts.TextBuilder output;
+    pub BottomPage bottomPage = .Problems;
+    pub bool showsFiles = true;
+    pub bool showsBottom = true;
+    pub BuildMode mode = .Debug;
+
+    pub Dialog dialog = .None;
+    pub documents.Document dialogText;
+    /// The file or folder that the dialog is about.
+    pub texts.TextBuilder dialogPath;
+    /// The folder that is looked at to choose one.
+    pub texts.TextBuilder browsedFolder;
+    pub texts.TextBuilder status;
+    /// When the message at the bottom goes away, or 0 if it was not shown yet.
+    pub uint64 statusEnd = 0;
+    pub bool showsFind = false;
+    pub bool showsReplace = false;
+    pub documents.Document findText;
+    pub documents.Document replaceText;
+    pub bool wantsFindFocus = false;
+    pub bool wantsDialogFocus = false;
+    pub bool wantsQuit = false;
+
+    /// Suggestions are shown for a word that starts here.
+    pub bool showsSuggestions = false;
+    pub bool showsFixes = false;
+    pub usize suggestionStart = 0;
+    pub usize chosenSuggestion = 0;
+    void() onChange;
+
+    pub Self create(string compiler, void() onChange)
+    {
+        var result = Self
+        {
+            compiler = texts.TextBuilder.create(),
+            folderText = texts.TextBuilder.create(),
+            tree = fileTree.FileTree.create(""),
+            openFiles = collections.List<editor.OpenFile>.create(),
+            assistants = collections.List<assistant.Assistant>.create(),
+            running = collections.List<connections.Connection>.create(),
+            output = texts.TextBuilder.create(),
+            dialogText = documents.Document.create("", ""),
+            dialogPath = texts.TextBuilder.create(),
+            browsedFolder = texts.TextBuilder.create(),
+            status = texts.TextBuilder.create(),
+            findText = documents.Document.create("", ""),
+            replaceText = documents.Document.create("", ""),
+            onChange = onChange,
+        };
+        result.compiler.writeText(compiler);
+        return result;
+    }
+
+    pub void release(self)
+    {
+        self.compiler.release();
+        self.folderText.release();
+        self.tree.release();
+        self.openFiles.releaseEach(void(editor.OpenFile file) { file.release(); });
+        self.assistants.releaseEach(void(assistant.Assistant each) { each.release(); });
+        self.running.releaseEach(void(connections.Connection each)
+        {
+            var program = each;
+            program.stop();
+            _ = program.finish();
+        });
+        self.output.release();
+        self.dialogText.release();
+        self.dialogPath.release();
+        self.browsedFolder.release();
+        self.status.release();
+        self.findText.release();
+        self.replaceText.release();
+    }
+
+    pub string folder(*self)
+    {
+        return self.folderText.text();
+    }
+
+    pub ?*var editor.OpenFile currentFile(*var self)
+    {
+        return if (self.current < self.openFiles.count()) &var self.openFiles.mutableItems()[self.current] else null;
+    }
+
+    pub ?*var assistant.Assistant helper(*var self)
+    {
+        return if (self.assistants.isEmpty()) null else &var self.assistants.mutableItems()[0];
+    }
+
+    pub []problems.Problem problems(*self)
+    {
+        return if (self.assistants.isEmpty()) [] else self.assistants.items()[0].problems.items();
+    }
+
+    pub bool isRunning(*self)
+    {
+        return !self.running.isEmpty();
+    }
+
+    pub void say(*var self, string text)
+    {
+        self.status.clear();
+        self.statusEnd = 0;
+        self.status.writeText(text);
+    }
+
+    // -------------------------------------------------------- folders and files
+
+    pub void openFolder(*var self, string path)
+    {
+        val copy = assistant.copyOf(path);
+        defer copy.release();
+        self.folderText.clear();
+        self.folderText.writeText(copy.text());
+        self.openFiles.clearEach(void(editor.OpenFile file) { file.release(); });
+        self.current = 0;
+        replaceValue(&var self.tree, fileTree.FileTree.create(copy.text())).release();
+        self.assistants.clearEach(void(assistant.Assistant each) { each.release(); });
+        val started = assistant.Assistant.start(self.compiler.text(), copy.text(), self.onChange) catch (_)
+        {
+            self.say("The compiler 'crucio' was not found, so there are no errors and suggestions.");
+            return;
+        };
+        self.assistants.append(started);
+        // Starts with the program itself.
+        var main = assistant.copyOf(copy.text());
+        defer main.release();
+        main.writeText("/source/main.cru");
+        if (files.isFile(main.text()))
+        {
+            self.openFile(main.text());
+            self.tree.toggle(files.folderOf(main.text()));
+        }
+    }
+
+    /// Shows a file, and reads it if it is not open yet.
+    pub void openFile(*var self, string path)
+    {
+        for (i, *file in self.openFiles.items())
+        {
+            if (file.document.path() == path)
+            {
+                self.current = i;
+                return;
+            }
+        }
+        val text = files.readTextFile(path) catch (_)
+        {
+            self.say("This file cannot be read.");
+            return;
+        };
+        defer text.release();
+        if (!texts.isUtf8(text.text()) || texts.contains(text.text(), "\0"))
+        {
+            self.say("This is not a text file.");
+            return;
+        }
+        self.openFiles.append(editor.OpenFile.create(documents.Document.create(path, text.text())));
+        self.current = self.openFiles.count() - 1;
+        val file = self.currentFile() ?? return;
+        // Such as the standard library, or the headers of the system.
+        file.document.isReadOnly = !isInside(path, self.folder());
+        if (isCrucio(path))
+        {
+            val helper = self.helper() ?? return;
+            helper.openFile(&file.document);
+            file.sentVersion = file.document.version;
+        }
+    }
+
+    pub void goTo(*var self, string path, documents.Place start, documents.Place end)
+    {
+        self.openFile(path);
+        val file = self.currentFile() ?? return;
+        if (file.document.path() == path)
+        {
+            file.document.select(documents.Range { start = file.document.positionOf(start), end = file.document.positionOf(end) });
+            file.showsCursor = true;
+        }
+    }
+
+    pub void closeFile(*var self, usize index)
+    {
+        val file = unsafe self.openFiles.removeAt(index);
+        val helper = self.helper();
+        if (helper != null && isCrucio(file.document.path()))
+        {
+            helper.closeFile(file.document.path());
+        }
+        file.release();
+        if (self.current > index || self.current >= self.openFiles.count() && self.current > 0)
+        {
+            self.current -= 1;
+        }
+        self.showsSuggestions = false;
+    }
+
+    pub void saveFile(*var self, usize index)
+    {
+        val file = &var self.openFiles.mutableItems()[index];
+        file.document.save() catch (_)
+        {
+            self.say("This file cannot be written.");
+            return;
+        };
+        val helper = self.helper() ?? return;
+        helper.noticeSavedFile(file.document.path());
+    }
+
+    void moveOpenFile(*var self, *var editor.OpenFile file, string oldPath, string newPath)
+    {
+        var path = assistant.copyOf(newPath);
+        defer path.release();
+        path.writeText(file.document.path()[oldPath.length..]);
+        val helper = self.helper();
+        if (helper != null)
+        {
+            helper.closeFile(file.document.path());
+            helper.forgetProblems(file.document.path());
+        }
+        file.document.setPath(path.text());
+        if (helper != null && isCrucio(path.text()))
+        {
+            helper.openFile(&file.document);
+            file.sentVersion = file.document.version;
+        }
+    }
+
+    /// Lets the compiler look again, because a file is gone or has another name.
+    void noticeFiles(*var self, string path)
+    {
+        val helper = self.helper() ?? return;
+        helper.forgetProblems(path);
+        helper.noticeSavedFile(path);
+    }
+
+    pub void saveAll(*var self)
+    {
+        for (i in 0..self.openFiles.count())
+        {
+            if (self.openFiles.items()[i].document.isChanged())
+            {
+                self.saveFile(i);
+            }
+        }
+    }
+
+    pub bool hasChanges(*self)
+    {
+        for (*file in self.openFiles.items())
+        {
+            if (file.document.isChanged())
+            {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    /// Changes files as the compiler says, such as to rename something.
+    pub void applyChanges(*var self, []assistant.TextChange changes)
+    {
+        val before = self.current;
+        var changed = texts.TextList.create();
+        defer changed.release();
+        for (*change in changes)
+        {
+            if (collections.positionOfItem(changed.items(), change.location.path()) == null)
+            {
+                changed.append(change.location.path());
+            }
+        }
+        for (path in changed.items())
+        {
+            self.openFile(path);
+            val file = self.currentFile() ?? continue;
+            if (file.document.path() != path)
+            {
+                continue;
+            }
+            // From the end to the start, so that no change moves another one.
+            var order = collections.List<usize>.create();
+            defer order.release();
+            for (i, *change in changes)
+            {
+                if (change.location.path() == path)
+                {
+                    order.append(i);
+                }
+            }
+            val document = &var file.document;
+            collections.sortItemsBy(order.mutableItems(), bool(*usize first, *usize second)
+            {
+                val one = changes[*first].location.start;
+                val other = changes[*second].location.start;
+                return one.line > other.line || one.line == other.line && one.column > other.column;
+            });
+            var cursor = document.cursor;
+            var joins = false;
+            for (i in order.items())
+            {
+                val change = &changes[i];
+                val range = documents.Range { start = document.positionOf(change.location.start), end = document.positionOf(change.location.end) };
+                // Of a whole new text, only the part that is different counts.
+                val trimmed = differentPart(document.text()[range.start..range.end], change.text());
+                document.replace(documents.Range { start = range.start + trimmed.start, end = range.end - trimmed.sameAtEnd }, change.text()[trimmed.start..change.text().length - trimmed.sameAtEnd], joins);
+                joins = true;
+                // The cursor stays with the letters around it.
+                if (cursor > range.end)
+                {
+                    cursor = cursor - (range.end - range.start) + change.text().length;
+                }
+                else if (cursor > range.start)
+                {
+                    cursor = if (cursor - range.start < trimmed.start + 1) cursor else if (range.end - cursor < trimmed.sameAtEnd + 1) range.start + change.text().length - (range.end - cursor) else range.start + trimmed.start;
+                }
+            }
+            document.moveTo(cursor, false);
+        }
+        if (before < self.openFiles.count())
+        {
+            self.current = before;
+        }
+    }
+
+    /// Tells the compiler about changes, and reads what it says.
+    pub void talkToCompiler(*var self)
+    {
+        val helper = self.helper() ?? return;
+        helper.receive();
+        for (*var file in &var self.openFiles.mutableItems()[..])
+        {
+            if (file.sentVersion != file.document.version && isCrucio(file.document.path()))
+            {
+                helper.changeFile(&file.document);
+                file.sentVersion = file.document.version;
+            }
+        }
+        if (helper.message.length() > 0)
+        {
+            self.say(helper.message.text());
+            helper.message.clear();
+        }
+        if (helper.hasDefinitions)
+        {
+            helper.hasDefinitions = false;
+            if (helper.definitions.isEmpty())
+            {
+                self.say("The compiler does not know this name.");
+                return;
+            }
+            val target = &helper.definitions.items()[0];
+            val path = assistant.copyOf(target.path());
+            defer path.release();
+            self.goTo(path.text(), target.start, target.end);
+        }
+        if (helper.hasUses)
+        {
+            helper.hasUses = false;
+            self.bottomPage = .Uses;
+            self.showsBottom = true;
+        }
+        if (helper.hasChanges)
+        {
+            helper.hasChanges = false;
+            val changes = replaceValue(&var helper.changes, collections.List<assistant.TextChange>.create());
+            defer changes.releaseEach(void(assistant.TextChange change) { change.release(); });
+            self.applyChanges(changes.items());
+        }
+    }
+
+    // -------------------------------------------------------- running
+
+    /// Runs the compiler, with its output in the panel at the bottom.
+    pub void runCompiler(*var self, string action, string argument)
+    {
+        self.stopProgram();
+        self.saveAll();
+        self.output.clear();
+        self.bottomPage = .Output;
+        self.showsBottom = true;
+        var command = texts.TextList.create();
+        defer command.release();
+        command.append(self.compiler.text());
+        command.append(action);
+        command.append("--mode");
+        command.append(self.mode.option());
+        var project = assistant.copyOf(self.folder());
+        defer project.release();
+        project.writeText("/project.cru");
+        if (!files.isFile(project.text()))
+        {
+            val file = self.currentFile() ?? return;
+            command.append(file.document.path());
+        }
+        if (argument.length > 0)
+        {
+            command.append(argument);
+        }
+        self.output.append("> crucio {action} {argument}\n");
+        val started = connections.Connection.start(command.items(), self.folder(), true, self.onChange) catch (_)
+        {
+            self.output.writeText("The compiler cannot be started.\n");
+            return;
+        };
+        self.running.append(started);
+    }
+
+    pub void stopProgram(*var self)
+    {
+        if (self.running.isEmpty())
+        {
+            return;
+        }
+        var program = self.running.removeLast() ?? return;
+        program.stop();
+        _ = program.takeOutput(&var self.output);
+        _ = program.finish();
+        self.output.writeText("\n> stopped\n");
+    }
+
+    pub void readProgram(*var self)
+    {
+        if (self.running.isEmpty() || self.running.mutableItems()[0].takeOutput(&var self.output))
+        {
+            return;
+        }
+        val program = self.running.removeLast() ?? return;
+        val code = program.finish();
+        if (code == 0)
+        {
+            self.output.writeText("\n> done\n");
+        }
+        else
+        {
+            self.output.append("\n> ended with {code}\n");
+        }
+    }
+
+    pub void writeToProgram(*var self, string text)
+    {
+        if (!self.running.isEmpty())
+        {
+            self.output.writeText(text);
+            _ = self.running.mutableItems()[0].write(text);
+        }
+    }
+
+    // -------------------------------------------------------- commands
+
+    pub void ask(*var self, Dialog dialog, string path, string text)
+    {
+        val pathCopy = assistant.copyOf(path);
+        self.dialog = dialog;
+        replaceValue(&var self.dialogPath, pathCopy).release();
+        replaceValue(&var self.dialogText, documents.Document.create("", text)).release();
+        self.dialogText.selectAll();
+        val ending = texts.lastPositionOf(text, ".") ?? 0;
+        if (dialog == .RenameFile && ending > 0)
+        {
+            // The ending mostly stays.
+            self.dialogText.select(documents.Range { start = 0, end = ending });
+        }
+        self.wantsDialogFocus = true;
+    }
+
+    pub bool canDo(*var self, commands.Command command)
+    {
+        return switch (command)
+        {
+            .NewFile, .NewFolder => self.folder().length > 0,
+            .Save, .Cut, .Paste, .Replace, .ToggleComment, .FormatFile, .RenameSymbol, .ShowFixes, .Suggest => self.canChangeFile(),
+            .CloseFile, .Copy, .SelectAll, .Find, .GoToDefinition, .FindUses => self.currentFile() != null,
+            .SaveAll => self.hasChanges(),
+            .Undo => self.canUndoOrRedo(true),
+            .Redo => self.canUndoOrRedo(false),
+            .Run, .Test, .Build => self.currentFile() != null || self.folder().length > 0,
+            .Stop => self.isRunning(),
+            else => true,
+        };
+    }
+
+    bool canChangeFile(*var self)
+    {
+        val file = self.currentFile() ?? return false;
+        return !file.document.isReadOnly;
+    }
+
+    bool canUndoOrRedo(*var self, bool isUndo)
+    {
+        val file = self.currentFile() ?? return false;
+        return if (isUndo) file.document.canUndo() else file.document.canRedo();
+    }
+
+    pub void execute(*var self, commands.Command command)
+    {
+        if (!self.canDo(command))
+        {
+            return;
+        }
+        self.showsSuggestions = false;
+        self.showsFixes = false;
+        switch (command)
+        {
+            .NewProject => self.browse(.NewProject),
+            .OpenFolder => self.browse(.OpenFolder),
+            .NewFile, .NewFolder =>
+            {
+                val folder = assistant.copyOf(self.chosenFolder());
+                defer folder.release();
+                self.ask(if (command == .NewFile) .NewFile else .NewFolder, folder.text(), "");
+            }
+            .RenameFile, .DeleteFile =>
+            {
+                val path = assistant.copyOf(self.dialogPath.text());
+                defer path.release();
+                self.ask(if (command == .RenameFile) .RenameFile else .DeleteFile, path.text(), files.fileNameOf(path.text()));
+            }
+            .Save => self.saveFile(self.current),
+            .SaveAll => self.saveAll(),
+            .CloseFile =>
+            {
+                if (self.openFiles.items()[self.current].document.isChanged())
+                {
+                    self.dialog = .CloseChanged;
+                }
+                else
+                {
+                    self.closeFile(self.current);
+                }
+            }
+            .Quit =>
+            {
+                if (self.hasChanges())
+                {
+                    self.dialog = .QuitChanged;
+                }
+                else
+                {
+                    self.wantsQuit = true;
+                }
+            }
+            .Run => self.runCompiler("run", ""),
+            .Test => self.runCompiler("test", ""),
+            .Build => self.runCompiler("build", ""),
+            .Stop => self.stopProgram(),
+            .ToggleFiles =>
+            {
+                self.showsFiles = !self.showsFiles;
+            }
+            .ToggleBottom =>
+            {
+                self.showsBottom = !self.showsBottom;
+            }
+            .LargerText =>
+            {
+                theme.changeSize(1);
+            }
+            .SmallerText =>
+            {
+                theme.changeSize(-1);
+            }
+            .About =>
+            {
+                self.dialog = .About;
+            }
+            else => self.executeInFile(command),
+        }
+    }
+
+    void executeInFile(*var self, commands.Command command)
+    {
+        val file = self.currentFile() ?? return;
+        val document = &var file.document;
+        val place = document.placeOf(document.cursor);
+        val helper = self.helper();
+        file.showsCursor = true;
+        switch (command)
+        {
+            .Undo => document.undo(),
+            .Redo => document.redo(),
+            .Cut =>
+            {
+                copyToClipboard(document.selectedText());
+                document.insert("");
+            }
+            .Copy => copyToClipboard(document.selectedText()),
+            .Paste =>
+            {
+                val text = textOfClipboard();
+                defer text.release();
+                document.insert(text.text());
+            }
+            .SelectAll =>
+            {
+                document.selectAll();
+                file.showsCursor = false;
+            }
+            .Find, .Replace =>
+            {
+                self.showsFind = true;
+                self.showsReplace = command == .Replace;
+                self.wantsFindFocus = true;
+                val selected = document.selectedText();
+                if (selected.length > 0 && !texts.contains(selected, "\n"))
+                {
+                    replaceValue(&var self.findText, documents.Document.create("", selected)).release();
+                }
+                self.findText.selectAll();
+            }
+            .ToggleComment => document.toggleComments(),
+            .FormatFile =>
+            {
+                if (helper != null)
+                {
+                    self.talkToCompiler();
+                    helper.format(document.path());
+                }
+            }
+            .GoToDefinition =>
+            {
+                if (helper != null)
+                {
+                    helper.askForDefinition(document.path(), place);
+                }
+            }
+            .FindUses =>
+            {
+                if (helper != null)
+                {
+                    helper.askForUses(document.path(), place);
+                }
+            }
+            .RenameSymbol =>
+            {
+                val word = document.wordAt(document.cursor);
+                if (!word.isEmpty())
+                {
+                    self.ask(.RenameSymbol, document.path(), document.text()[word.start..word.end]);
+                }
+                else
+                {
+                    self.say("Click a name first.");
+                }
+            }
+            .ShowFixes =>
+            {
+                if (helper != null)
+                {
+                    val range = document.selection();
+                    helper.askForFixes(document.path(), document.placeOf(range.start), document.placeOf(range.end));
+                    self.showsFixes = true;
+                }
+            }
+            .Suggest => self.suggest(),
+            else => {}
+        }
+    }
+
+    /// Asks for names that fit at the cursor.
+    pub void suggest(*var self)
+    {
+        val file = self.currentFile() ?? return;
+        val helper = self.helper() ?? return;
+        if (!isCrucio(file.document.path()))
+        {
+            return;
+        }
+        self.talkToCompiler();
+        self.suggestionStart = file.document.wordAt(file.document.cursor).start;
+        self.chosenSuggestion = 0;
+        self.showsSuggestions = true;
+        helper.askForSuggestions(file.document.path(), file.document.placeOf(file.document.cursor));
+    }
+
+    /// Writes the suggestion in the place of the word that was started.
+    pub void acceptSuggestion(*var self, *assistant.Suggestion suggestion)
+    {
+        self.showsSuggestions = false;
+        val file = self.currentFile() ?? return;
+        val document = &var file.document;
+        var code = texts.TextBuilder.create();
+        defer code.release();
+        var ?usize cursor = null;
+        // Every line of a longer one is indented like the first one.
+        val line = document.lineText(document.lineOf(self.suggestionStart));
+        val indentation = assistant.copyOf(line[..line.length - texts.trimSpacesAtStart(line).length]);
+        defer indentation.release();
+        var isFirst = true;
+        for (part in texts.split(suggestion.code(), "\n"))
+        {
+            if (!isFirst)
+            {
+                code.writeText("\n");
+                code.writeText(indentation.text());
+            }
+            isFirst = false;
+            val split = texts.splitAtFirst(part, "$0");
+            if (split != null)
+            {
+                code.writeText(split.before);
+                cursor = code.length();
+                code.writeText(split.after);
+            }
+            else
+            {
+                code.writeText(part);
+            }
+        }
+        val range = documents.Range { start = self.suggestionStart, end = document.wordAt(document.cursor).end };
+        // The brackets may be there already.
+        val text = document.text();
+        val hasBracket = range.end < text.length && text[range.end] == '(';
+        val written = if (hasBracket) (texts.splitAtFirst(code.text(), "(") ?? texts.SplitText { before = code.text(), after = "" }).before else code.text();
+        document.replace(range, written, false);
+        val place = cursor;
+        if (place != null && !hasBracket)
+        {
+            document.moveTo(range.start + place, false);
+        }
+        if (suggestion.addedImport().length > 0)
+        {
+            val position = document.positionOf(suggestion.importPlace);
+            val end = document.cursor;
+            document.replace(documents.Range { start = position, end = position }, suggestion.addedImport(), true);
+            document.moveTo(end + suggestion.addedImport().length, false);
+        }
+        file.showsCursor = true;
+    }
+
+    // -------------------------------------------------------- finding
+
+    /// Selects the next place with the text that is looked for.
+    pub void findNext(*var self, bool isBackwards)
+    {
+        val file = self.currentFile() ?? return;
+        val wanted = self.findText.text();
+        val text = file.document.text();
+        if (wanted.length == 0)
+        {
+            return;
+        }
+        val selection = file.document.selection();
+        val found = if (isBackwards) texts.lastPositionOf(text[..selection.start], wanted) ?? texts.lastPositionOf(text, wanted) else positionAfter(text, wanted, selection.end) ?? texts.positionOf(text, wanted);
+        if (found == null)
+        {
+            self.say("There is no such text in this file.");
+            return;
+        }
+        file.document.select(documents.Range { start = found, end = found + wanted.length });
+        file.showsCursor = true;
+    }
+
+    /// Follows what is typed into the field, starting where the cursor is.
+    pub void findWhileTyping(*var self)
+    {
+        val file = self.currentFile() ?? return;
+        val wanted = self.findText.text();
+        if (wanted.length == 0)
+        {
+            return;
+        }
+        val text = file.document.text();
+        val start = positionAfter(text, wanted, file.document.selection().start) ?? texts.positionOf(text, wanted) ?? return;
+        file.document.select(documents.Range { start = start, end = start + wanted.length });
+        file.showsCursor = true;
+    }
+
+    /// How often the text is there, and which of them is selected, counted from 1.
+    pub FoundCount countFound(*self, string text, documents.Range selection)
+    {
+        val wanted = self.findText.text();
+        var result = FoundCount {};
+        var usize position = 0;
+        while (wanted.length > 0)
+        {
+            val found = positionAfter(text, wanted, position) ?? break;
+            result.count += 1;
+            if (found == selection.start && found + wanted.length == selection.end)
+            {
+                result.current = result.count;
+            }
+            position = found + wanted.length;
+        }
+        return result;
+    }
+
+    pub void replaceNext(*var self)
+    {
+        val file = self.currentFile() ?? return;
+        if (file.document.selectedText() == self.findText.text() && self.findText.text().length > 0)
+        {
+            file.document.insert(self.replaceText.text());
+        }
+        self.findNext(false);
+    }
+
+    pub void replaceEverywhere(*var self)
+    {
+        val file = self.currentFile() ?? return;
+        val wanted = self.findText.text();
+        if (wanted.length == 0)
+        {
+            return;
+        }
+        var usize count = 0;
+        var usize position = 0;
+        while (true)
+        {
+            val found = positionAfter(file.document.text(), wanted, position) ?? break;
+            file.document.replace(documents.Range { start = found, end = found + wanted.length }, self.replaceText.text(), count > 0);
+            position = found + self.replaceText.text().length;
+            count += 1;
+        }
+        self.status.clear();
+        self.statusEnd = 0;
+        self.status.append("Replaced {count}.");
+    }
+
+    // -------------------------------------------------------- dialogs
+
+    void browse(*var self, Dialog dialog)
+    {
+        if (self.browsedFolder.length() == 0)
+        {
+            val start = if (self.folder().length > 0) assistant.copyOf(files.folderOf(self.folder())) else homeFolder();
+            replaceValue(&var self.browsedFolder, start).release();
+        }
+        self.ask(dialog, "", if (dialog == .NewProject) "game" else "");
+    }
+
+    /// The folder of what was clicked in the list of files, or that of the open file.
+    string chosenFolder(*var self)
+    {
+        val clicked = self.dialogPath.text();
+        if (clicked.length > 0)
+        {
+            return if (files.isFolder(clicked)) clicked else files.folderOf(clicked);
+        }
+        val file = self.currentFile() ?? return self.folder();
+        return files.folderOf(file.document.path());
+    }
+
+    /// Does what the dialog asked for.
+    pub void answer(*var self)
+    {
+        val dialog = self.dialog;
+        self.dialog = .None;
+        val name = texts.trimSpaces(self.dialogText.text());
+        val path = assistant.copyOf(self.dialogPath.text());
+        defer path.release();
+        self.dialogPath.clear();
+        var newPath = assistant.copyOf(path.text());
+        defer newPath.release();
+        switch (dialog)
+        {
+            .NewFile, .NewFolder =>
+            {
+                if (name.length == 0)
+                {
+                    return;
+                }
+                newPath.writeText("/");
+                newPath.writeText(name);
+                if (dialog == .NewFolder)
+                {
+                    files.createFolders(newPath.text()) catch (_) { self.say("This folder cannot be made."); };
+                }
+                else
+                {
+                    if (!texts.contains(files.fileNameOf(name), "."))
+                    {
+                        newPath.writeText(".cru");
+                    }
+                    if (!files.exists(newPath.text()))
+                    {
+                        files.writeTextFile(newPath.text(), "") catch (_) { self.say("This file cannot be made."); };
+                    }
+                    self.openFile(newPath.text());
+                }
+                self.tree.refresh();
+            }
+            .RenameFile =>
+            {
+                newPath.clear();
+                newPath.writeText(files.folderOf(path.text()));
+                newPath.writeText("/");
+                newPath.writeText(name);
+                if (name.length == 0 || files.exists(newPath.text()))
+                {
+                    self.say("There is a file with this name already.");
+                    return;
+                }
+                files.move(path.text(), newPath.text()) catch (_)
+                {
+                    self.say("This cannot be renamed.");
+                    return;
+                };
+                for (*var file in &var self.openFiles.mutableItems()[..])
+                {
+                    // Also what is inside of a folder that got another name.
+                    if (isInside(file.document.path(), path.text()))
+                    {
+                        self.moveOpenFile(file, path.text(), newPath.text());
+                    }
+                }
+                self.noticeFiles(path.text());
+                self.tree.refresh();
+            }
+            .DeleteFile =>
+            {
+                val isDeleted = if (files.isFolder(path.text())) deletesFolder(path.text()) else deletesFile(path.text());
+                if (!isDeleted)
+                {
+                    self.say("This cannot be deleted. A folder has to be empty.");
+                    return;
+                }
+                for (i, *file in self.openFiles.items())
+                {
+                    if (file.document.path() == path.text())
+                    {
+                        self.closeFile(i);
+                        break;
+                    }
+                }
+                self.noticeFiles(path.text());
+                self.tree.refresh();
+            }
+            .RenameSymbol =>
+            {
+                val file = self.currentFile() ?? return;
+                val helper = self.helper() ?? return;
+                helper.rename(path.text(), file.document.placeOf(file.document.cursor), name);
+            }
+            .OpenFolder => self.openFolder(self.browsedFolder.text()),
+            .NewProject => self.createProject(name),
+            .CloseChanged =>
+            {
+                self.saveFile(self.current);
+                self.closeFile(self.current);
+            }
+            .QuitChanged =>
+            {
+                self.saveAll();
+                self.wantsQuit = true;
+            }
+            .About, .None => {}
+        }
+    }
+
+    void createProject(*var self, string name)
+    {
+        var path = assistant.copyOf(self.browsedFolder.text());
+        defer path.release();
+        path.writeText("/");
+        path.writeText(name);
+        val result = processes.runProgramForOutput([self.compiler.text(), "create", path.text()]) catch (_)
+        {
+            self.say("The compiler cannot be started.");
+            return;
+        };
+        defer result.release();
+        if (result.exitCode != 0)
+        {
+            self.say("The project cannot be made there. Is there a folder with this name already?");
+            return;
+        }
+        self.openFolder(path.text());
+    }
+}
+
+bool deletesFile(string path)
+{
+    files.deleteFile(path) catch (_) return false;
+    return true;
+}
+
+bool deletesFolder(string path)
+{
+    files.deleteEmptyFolder(path) catch (_) return false;
+    return true;
+}
+
+pub bool isCrucio(string path)
+{
+    return texts.endsWith(path, ".cru");
+}
+
+@escapes texts.TextBuilder homeFolder()
+{
+    return processes.environmentVariable("HOME") ?? processes.environmentVariable("USERPROFILE") ?? assistant.copyOf("/");
+}
+
+?usize positionAfter(string text, string wanted, usize start)
+{
+    val found = texts.positionOf(text[start..], wanted) ?? return null;
+    return start + found;
+}
+
+struct Difference
+{
+    usize start; // How much is the same at the start.
+    usize sameAtEnd;
+}
+
+Difference differentPart(string old, string new)
+{
+    val shorter = if (old.length < new.length) old.length else new.length;
+    var usize start = 0;
+    while (start < shorter && old[start] == new[start])
+    {
+        start += 1;
+    }
+    var usize end = 0;
+    while (end < shorter - start && old[old.length - 1 - end] == new[new.length - 1 - end])
+    {
+        end += 1;
+    }
+    // Whole characters only.
+    while (start > 0 && (start < old.length && documents.isInsideCharacter(old[start]) || start < new.length && documents.isInsideCharacter(new[start])))
+    {
+        start -= 1;
+    }
+    while (end > 0 && documents.isInsideCharacter(old[old.length - end]))
+    {
+        end -= 1;
+    }
+    return Difference { start = start, sameAtEnd = end };
+}
+
+// ------------------------------------------------------------ clipboard
+
+pub void copyToClipboard(string text)
+{
+    if (text.length == 0)
+    {
+        return;
+    }
+    var copy = assistant.copyOf(text);
+    defer copy.release();
+    copy.writeText("\0");
+    _ = unsafe sdl.SDL_SetClipboardText(copy.text().pointer);
+}
+
+@escapes pub texts.TextBuilder textOfClipboard()
+{
+    val found = unsafe sdl.SDL_GetClipboardText() ?? return texts.TextBuilder.create();
+    var text = texts.TextBuilder.create();
+    // Lines end with one character here, whatever the system does.
+    text.appendReplaced(unsafe texts.textFromZeroEnded(found), "\r\n", "\n");
+    unsafe sdl.SDL_free(found);
+    return text;
+}
+
+/// Whether a path is a folder, or something in it.
+bool isInside(string path, string folder)
+{
+    return texts.startsWith(path, folder) && (path.length == folder.length || path[folder.length] == '/');
+}
