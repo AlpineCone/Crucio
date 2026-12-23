@@ -644,7 +644,8 @@ private:
         case TypeKind::Struct: return type->structure->isAbstract;
         case TypeKind::Enum: return type->enumeration->isAbstract;
         case TypeKind::Interface: return type->info->isAbstract;
-        case TypeKind::Array: return type->length >= unknownLength || isAbstract(type->element);
+        case TypeKind::Array:
+        case TypeKind::Vector: return type->length >= unknownLength || isAbstract(type->element);
         default:
             return isAbstract(type->element) || (type->failure != nullptr && isAbstract(type->failure)) ||
                    std::ranges::any_of(type->parameters, isAbstract);
@@ -1193,6 +1194,11 @@ private:
             const TypeInfo* info = actual->is(TypeKind::Struct) ? static_cast<const TypeInfo*>(actual->structure)
                                    : actual->is(TypeKind::Enum) ? actual->enumeration
                                                                 : actual->info;
+            if (actual->is(TypeKind::Vector) && named->path.size() == 1 && named->path[0].text == "vector" && named->arguments.size() == 2) {
+                unify(named->arguments[0], actual->element, arguments);
+                unifyLength(named->arguments[1], actual, arguments);
+                return;
+            }
             const Template* generic = findTemplate(*named);
             if (generic == nullptr || info == nullptr || info->origin != generic->node ||
                 info->arguments.size() != named->arguments.size()) {
@@ -1219,8 +1225,7 @@ private:
         } else if (const auto* array = as<ArrayType>(pattern)) {
             if (actual->is(TypeKind::Array)) {
                 unify(array->element, actual->element, arguments);
-                Expr* length = lengthOf(actual, {});
-                unifyValue(array->length, {.name = {}, .value = length, .isAbstract = length->kind == ExprKind::Unknown}, arguments);
+                unifyLength(array->length, actual, arguments);
             }
         } else if (const auto* optional = as<OptionalType>(pattern)) {
             unify(optional->value, actual->is(TypeKind::Optional) ? actual->element : actual, arguments);
@@ -1239,6 +1244,11 @@ private:
                 }
             }
         }
+    }
+
+    void unifyLength(const Node* pattern, const Type* actual, GenericArguments& arguments) {
+        Expr* length = lengthOf(actual, {});
+        unifyValue(pattern, {.name = {}, .value = length, .isAbstract = length->kind == ExprKind::Unknown}, arguments);
     }
 
     static void unifyValue(const Node* pattern, const GenericArgument& known, GenericArguments& arguments) {
@@ -1983,6 +1993,30 @@ private:
         }
     }
 
+    /// `vector<T, n>`
+    const Type* resolveVector(const NamedType& named) {
+        if (named.arguments.size() != 2) {
+            errorWithHint(rangeOf(&named), "a vector needs a type and a length", "write them, as in 'vector<float32, 4>'");
+            return types.error;
+        }
+        const Type* element = resolveValueType(named.arguments[0], "an element is");
+        const auto* name = as<NamedType>(named.arguments[1]);
+        const std::optional<uint64_t> length = arrayLength(name != nullptr ? asExpression(*name) : named.arguments[1]);
+        if (element->isError() || !length) {
+            return types.error;
+        }
+        if (!isNumeric(element) && !element->is(TypeKind::Bool)) {
+            errorWithHint(rangeOf(named.arguments[0]), std::format("a vector holds numbers or bools, not {}", quoted(element)),
+                          element->is(TypeKind::Parameter) ? "ask for ': Number'" : "use an array");
+            return types.error;
+        }
+        if (*length == 0 || (*length > 256 && *length < unknownLength)) {
+            error(rangeOf(named.arguments[1]), "a vector has 1 to 256 elements");
+            return types.error;
+        }
+        return types.vector(element, *length);
+    }
+
     const Type* resolveNamed(const NamedType& named) {
         const Name& name = named.path[0];
         if (!name) {
@@ -2000,8 +2034,7 @@ private:
             return resolvePath(named);
         }
         if (name.text == "vector") {
-            unsupported(&named, "vectors are");
-            return types.error;
+            return resolveVector(named);
         }
         const bool hasArguments = !named.arguments.empty();
         const auto takesNone = [&] {
@@ -3135,7 +3168,7 @@ private:
         if (type->isError()) {
             return false;
         }
-        if (!type->is(TypeKind::Array) && !type->is(TypeKind::Slice)) {
+        if (!type->isRow() && !type->is(TypeKind::Slice)) {
             error(range, "a loop goes over a range, an array or a slice, not {}", quoted(type));
             return false;
         }
@@ -3145,7 +3178,7 @@ private:
         }
         Expr* place = make(ExprKind::Global, type, range);
         place->global = makeGlobal("elements", sequence);
-        const bool isArray = type->is(TypeKind::Array);
+        const bool isArray = type->isRow();
         const uint64_t length = isArray                                ? type->length
                                 : sequence->kind == ExprKind::String   ? sequence->text.size()
                                 : sequence->kind == ExprKind::MakeSlice ? sequence->b->integer->getZExtValue()
@@ -3260,6 +3293,7 @@ private:
         case TypeKind::Pointer: return 6;
         case TypeKind::Slice: return 7;
         case TypeKind::Array: return 8;
+        case TypeKind::Vector: return 13;
         case TypeKind::Optional: return 9;
         case TypeKind::Capturing:
         case TypeKind::Function: return 10;
@@ -3702,7 +3736,7 @@ private:
         const Type* type = sequence->type;
         bool isAddress = false;
         bool isMutable = false;
-        if (type->is(TypeKind::Pointer) && type->element->is(TypeKind::Array)) {
+        if (type->is(TypeKind::Pointer) && type->element->isRow()) {
             isAddress = true;
             isMutable = type->isMutable;
             sequence = make(ExprKind::Dereference, type->element, sequence->range, sequence);
@@ -3714,12 +3748,12 @@ private:
         if (type->isError()) {
             return type;
         }
-        if (!type->is(TypeKind::Array) && !type->is(TypeKind::Slice)) {
+        if (!type->isRow() && !type->is(TypeKind::Slice)) {
             error(sequence->range, "a loop goes over a range, an array, a slice or an iterator, not {}", quoted(type));
             return types.error;
         }
         const Type* element = type->element;
-        if (type->is(TypeKind::Array)) {
+        if (type->isRow()) {
             sequence = make(ExprKind::ArraySlice, types.slice(element, isMutable), sequence->range, sequence);
         }
         stmt.value = sequence;
@@ -4173,6 +4207,10 @@ private:
         }
         if (isPlainEnum(from) && to->is(TypeKind::Integer)) {
             return true;
+        }
+        if (from->isRow() && to->isRow() && from->length == to->length) {
+            // An array and a vector have the same elements.
+            return from->element == to->element || (from->is(TypeKind::Vector) && to->is(TypeKind::Vector) && castable(from->element, to->element));
         }
         const auto isPlain = [this](const Type* type) {
             return isNumeric(type) || type->is(TypeKind::Character);
@@ -5670,7 +5708,7 @@ private:
     Expr* followPointer(Expr* value) {
         if (value->type->is(TypeKind::Pointer)) {
             const Type* target = value->type->element;
-            if (target->is(TypeKind::Struct) || target->is(TypeKind::Enum) || target->is(TypeKind::Array) || target->is(TypeKind::Slice)) {
+            if (target->is(TypeKind::Struct) || target->is(TypeKind::Enum) || target->isRow() || target->is(TypeKind::Slice)) {
                 return make(ExprKind::Dereference, target, value->range, value);
             }
         }
@@ -5712,8 +5750,15 @@ private:
         if (type->isError()) {
             return errorExpr(range);
         }
-        if (type->is(TypeKind::Array) && name == "length") {
+        if (type->isRow() && name == "length") {
             return lengthOf(type, range);
+        }
+        if (type->is(TypeKind::Vector)) {
+            const size_t index = name.size() == 1 ? std::string_view("xyzw").find(name) : std::string_view::npos;
+            if (index < 4 && index < type->length) {
+                return make(ExprKind::Element, type->element, range, base,
+                            typedInteger(APSInt(APInt(64, index), true), types.usize, range));
+            }
         }
         if (type->is(TypeKind::Slice) && name == "length") {
             return make(ExprKind::Length, types.usize, range, base);
@@ -5804,11 +5849,12 @@ private:
         if (type->isError() || index->kind == ExprKind::Error) {
             return errorExpr(range);
         }
-        if (type->is(TypeKind::Array)) {
+        if (type->isRow()) {
             if (index->kind == ExprKind::Integer &&
                 (index->integer->isNegative() || index->integer->getActiveBits() > 64 ||
                  index->integer->getZExtValue() >= type->length)) {
-                error(index->range, "this index is outside the array, which has {} elements", type->length);
+                error(index->range, "this index is outside the {}, which has {} elements",
+                      type->is(TypeKind::Array) ? "array" : "vector", type->length);
                 return errorExpr(range);
             }
             return make(ExprKind::Element, type->element, range, base, index);
@@ -5843,9 +5889,10 @@ private:
             (high != nullptr && high->kind == ExprKind::Error)) {
             return errorExpr(range);
         }
-        if (type->is(TypeKind::Array)) {
+        if (type->isRow()) {
             if (!isPlace(base)) {
-                errorWithHint(base->range, "this array is a temporary value and has no address",
+                errorWithHint(base->range, type->is(TypeKind::Array) ? "this array is a temporary value and has no address"
+                                                                        : "this vector is a temporary value and has no address",
                               "store it in a variable first");
                 return errorExpr(range);
             }
@@ -5856,7 +5903,8 @@ private:
                 if (bound != nullptr && bound->kind == ExprKind::Integer &&
                     (bound->integer->isNegative() || bound->integer->getActiveBits() > 64 ||
                      bound->integer->getZExtValue() > type->length)) {
-                    error(bound->range, "this is outside the array, which has {} elements", type->length);
+                    error(bound->range, "this is outside the {}, which has {} elements", type->is(TypeKind::Array) ? "array" : "vector",
+                          type->length);
                     return errorExpr(range);
                 }
             }
@@ -6027,8 +6075,11 @@ private:
         for (size_t i = 0; i < node.arguments.size(); ++i) {
             const Node* argument = node.arguments[i];
             const size_t index = arguments.size();
-            const bool isReady = i < ready.size() && ready[i] != nullptr;
-            Expr* value = isReady ? ready[i] : checkValue(argument, index < wanted ? type->parameters[index] : nullptr);
+            const Type* const parameter = index < wanted ? type->parameters[index] : nullptr;
+            // The type of the elements was not known yet when these were checked.
+            const bool isList = argument->kind == NodeKind::ArrayLiteral || argument->kind == NodeKind::ArrayFill;
+            const bool isReady = i < ready.size() && ready[i] != nullptr && !(isList && ready[i]->type != parameter);
+            Expr* value = isReady ? ready[i] : checkValue(argument, parameter);
             if (index < wanted) {
                 value = coerce(value, type->parameters[index]);
             } else if (function != nullptr && function->isVariadic) {
@@ -6146,7 +6197,7 @@ private:
         if (name == "bitCast") {
             requireUnsafe(range, name);
             const auto isScalar = [](const Type* t) {
-                return t->isNumber() || t->is(TypeKind::Character) || t->is(TypeKind::Pointer) ||
+                return laneOf(t)->isNumber() || t->is(TypeKind::Character) || t->is(TypeKind::Pointer) ||
                        t->isNullable();
             };
             if (!isScalar(from) || !isScalar(type)) {
@@ -6154,7 +6205,10 @@ private:
                       quoted(type));
                 return errorExpr(range);
             }
-            if (layoutOf(from).size != layoutOf(type).size) {
+            const auto sizeOf = [this](const Type* t) {
+                return t->is(TypeKind::Vector) ? t->length * layoutOf(t->element).size : layoutOf(t).size;
+            };
+            if (sizeOf(from) != sizeOf(type)) {
                 error(range, "{} and {} have different sizes", quoted(from), quoted(type));
                 return errorExpr(range);
             }
@@ -6162,7 +6216,10 @@ private:
         }
         if (name == "truncate") {
             const bool isKnown = !isAbstract(from) && !isAbstract(type);
-            if (!isIntegral(from) || !isIntegral(type) || (isKnown && type->bits > from->bits)) {
+            const bool sameShape = from->is(TypeKind::Vector) == type->is(TypeKind::Vector) &&
+                                   (!type->is(TypeKind::Vector) || from->length == type->length);
+            if (!sameShape || !isIntegral(laneOf(from)) || !isIntegral(laneOf(type)) ||
+                (isKnown && laneOf(type)->bits > laneOf(from)->bits)) {
                 error(range, "'truncate' makes an integer shorter, and cannot turn {} into {}", quoted(from),
                       quoted(type));
                 return errorExpr(range);
@@ -6332,6 +6389,10 @@ private:
             const bool isHuge = element.size != 0 && type->length > hugeSize / element.size;
             return {isHuge ? hugeSize : element.size * type->length, element.alignment};
         }
+        case TypeKind::Vector: {
+            const uint64_t size = std::bit_ceil(type->length * layoutOf(type->element).size);
+            return {size, size};
+        }
         case TypeKind::Optional: {
             if (type->isNullable()) {
                 return {8, 8};
@@ -6481,21 +6542,21 @@ private:
         if (type->isError()) {
             return errorExpr(range);
         }
-        const bool isInteger = isIntegral(type);
-        const bool valid = node.op == UnaryOperator::Negate       ? isNumeric(type)
-                           : node.op == UnaryOperator::Complement ? isInteger
-                                                                  : type->is(TypeKind::Bool);
+        const Type* lane = laneOf(type);
+        const bool valid = node.op == UnaryOperator::Negate       ? isNumeric(lane)
+                           : node.op == UnaryOperator::Complement ? isIntegral(lane)
+                                                                  : lane->is(TypeKind::Bool);
         if (!valid) {
             error(range, "'{}' does not work on {}", spelling(node.op),
                   value->isUntyped ? describeLiteral(value) : quoted(type));
             return errorExpr(range);
         }
-        if (node.op == UnaryOperator::Negate && isAbstract(type) && !isReal(type)) {
+        if (node.op == UnaryOperator::Negate && isAbstract(lane) && !isReal(lane)) {
             errorWithHint(range, std::format("{} may have no negative numbers", quoted(type)),
                           "subtract from 0, which traps if there are none");
             return errorExpr(range);
         }
-        if (node.op == UnaryOperator::Negate && type->is(TypeKind::Integer) && !value->isUntyped && !type->isSigned) {
+        if (node.op == UnaryOperator::Negate && lane->is(TypeKind::Integer) && !value->isUntyped && !lane->isSigned) {
             errorWithHint(range, std::format("{} cannot be negative", withArticle(type)),
                           "write '0 -% x' for the bit pattern");
             return errorExpr(range);
@@ -6588,7 +6649,7 @@ private:
             return binaryOperation(node.op, checkValue(node.left, right->type), right, range);
         }
         Expr* left = checkValue(node.left, operand);
-        const Type* other = isShift(node.op) ? nullptr : needsType(node.right) ? left->type : operand;
+        const Type* other = isShift(node.op) ? nullptr : needsType(node.right) || left->type->is(TypeKind::Vector) ? left->type : operand;
         Expr* right = checkValue(node.right, other);
         return binaryOperation(node.op, left, right, range);
     }
@@ -6615,6 +6676,19 @@ private:
                 return errorExpr(range);
             }
             null = make(ExprKind::Null, other->type, null->range);
+        } else if (left->type->is(TypeKind::Vector) != right->type->is(TypeKind::Vector)) {
+            // The number goes with every element.
+            Expr*& number = left->type->is(TypeKind::Vector) ? right : left;
+            const Type* vector = left->type->is(TypeKind::Vector) ? left->type : right->type;
+            if (!number->isUntyped && !isNumeric(number->type) && !number->type->is(TypeKind::Bool)) {
+                error(range, "{} and {} do not mix", quoted(left->type), quoted(right->type));
+                return errorExpr(range);
+            }
+            number = coerce(number, vector->element);
+            if (number->kind == ExprKind::Error) {
+                return number;
+            }
+            number = make(ExprKind::Fill, vector, number->range, number);
         } else if (left->isUntyped && right->isUntyped) {
             return literalOperation(op, left, right, range);
         } else if (!unify(left, right)) {
@@ -6623,12 +6697,18 @@ private:
 
         const Type* type = left->type;
         const bool isEquality = op == BinaryOperator::Equal || op == BinaryOperator::NotEqual;
-        const bool isInteger = isIntegral(type);
-        const bool isNumber = isNumeric(type);
+        const Type* lane = laneOf(type);
+        const bool isInteger = isIntegral(lane);
+        const bool isNumber = isNumeric(lane);
+        if (type->is(TypeKind::Vector) && isComparison(op) && !isEquality) {
+            errorWithHint(range, std::format("'{}' gives one bool, and a vector has several elements", spelling(op)),
+                          "'std.vectors' compares each of them");
+            return errorExpr(range);
+        }
         const bool valid = isNullTest                ? true
                            : isEquality              ? isComparable(type)
                            : isComparison(op)        ? isNumber || type->is(TypeKind::Character)
-                           : isBitwise(op)           ? isInteger || type->is(TypeKind::Bool)
+                           : isBitwise(op)           ? isInteger || lane->is(TypeKind::Bool)
                            : isWrapping(op)          ? isInteger
                            : op == BinaryOperator::Subtract
                                ? isNumber || type->is(TypeKind::Character)
@@ -6645,8 +6725,9 @@ private:
         if (left->kind == ExprKind::Integer && right->kind == ExprKind::Integer) {
             return foldIntegers(op, *left->integer, *right->integer, resultType, range);
         }
+        const Expr* divisor = right->kind == ExprKind::Fill ? right->a : right;
         if ((op == BinaryOperator::Divide || op == BinaryOperator::Remainder) &&
-            right->kind == ExprKind::Integer && right->integer->isZero()) {
+            divisor->kind == ExprKind::Integer && divisor->integer->isZero()) {
             error(right->range, "this divides by zero");
             return errorExpr(range);
         }
@@ -6664,11 +6745,17 @@ private:
         if (left->kind == ExprKind::Error || right->kind == ExprKind::Error) {
             return errorExpr(range);
         }
-        if (!isIntegral(left->type) || left->kind == ExprKind::Float || !isIntegral(right->type)) {
+        const Type* lane = laneOf(left->type);
+        const Type* count = laneOf(right->type);
+        if (right->type->is(TypeKind::Vector) && (!left->type->is(TypeKind::Vector) || left->type->length != right->type->length)) {
+            error(range, "{} and {} do not mix", quoted(left->type), quoted(right->type));
+            return errorExpr(range);
+        }
+        if (!isIntegral(lane) || left->kind == ExprKind::Float || !isIntegral(count)) {
             error(range, "'{}' works on integers", spelling(op));
             return errorExpr(range);
         }
-        const unsigned width = isLiteral ? 128 : isAbstract(left->type) ? 8 : left->type->bits;
+        const unsigned width = isLiteral ? 128 : isAbstract(lane) ? 8 : lane->bits;
         if (right->kind == ExprKind::Integer) {
             if (right->integer->isNegative() || right->integer->getActiveBits() > 32 ||
                 right->integer->getZExtValue() >= width) {
@@ -6815,6 +6902,7 @@ private:
         case TypeKind::Parameter: return hasInterface(*type->info, "Equatable");
         case TypeKind::Slice:
         case TypeKind::Array:
+        case TypeKind::Vector:
         case TypeKind::Optional: return isComparable(type->element, visited);
         case TypeKind::Struct:
             resolveStruct(*type->structure);
@@ -6935,7 +7023,7 @@ private:
 
     Expr* checkArray(const ArrayLiteral& node, const Type* wanted) {
         const SourceRange range = rangeOf(&node);
-        const Type* element = wanted != nullptr && (wanted->is(TypeKind::Array) || wanted->is(TypeKind::Slice))
+        const Type* element = wanted != nullptr && (wanted->isRow() || wanted->is(TypeKind::Slice))
                                   ? wanted->element
                                   : nullptr;
         if (wanted != nullptr && wanted->isError() && node.elements.empty()) {
@@ -6973,14 +7061,15 @@ private:
             error(range, "an array holds values");
             return errorExpr(range);
         }
-        Expr* array = make(ExprKind::Array, types.array(element, items.size()), range);
+        const bool isVector = wanted != nullptr && wanted->is(TypeKind::Vector) && wanted->length == items.size();
+        Expr* array = make(ExprKind::Array, isVector ? wanted : types.array(element, items.size()), range);
         array->items = program.arena.copy(items);
         return array;
     }
 
     Expr* checkFill(const ArrayFill& node, const Type* wanted) {
         const SourceRange range = rangeOf(&node);
-        const Type* element = wanted != nullptr && wanted->is(TypeKind::Array) ? wanted->element : nullptr;
+        const Type* element = wanted != nullptr && wanted->isRow() ? wanted->element : nullptr;
         Expr* value = checkValue(node.value, element);
         value = element != nullptr ? coerce(value, element) : settle(value);
         const std::optional<uint64_t> length = arrayLength(node.count);
@@ -6995,7 +7084,8 @@ private:
             error(value->range, "an array holds values");
             return errorExpr(range);
         }
-        const Type* type = types.array(value->type, *length);
+        const bool isVector = wanted != nullptr && wanted->is(TypeKind::Vector) && wanted->length == *length;
+        const Type* type = isVector ? wanted : types.array(value->type, *length);
         if (!checkArraySize(type, range)) {
             return errorExpr(range);
         }

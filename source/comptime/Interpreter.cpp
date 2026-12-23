@@ -219,6 +219,7 @@ private:
             }
             return {};
         case TypeKind::Optional: return type->isNullable() ? Value{} : whole({});
+        case TypeKind::Vector:
         case TypeKind::Array: {
             if (!step(range, type->length)) {
                 return {};
@@ -436,7 +437,7 @@ private:
         case ExprKind::Binary: {
             const Value left = eval(expr->a);
             const Value right = isRunning() ? eval(expr->b) : Value{};
-            return isRunning() ? binary(expr->binary, expr->a->type, left, right, expr->range) : Value{};
+            return isRunning() ? binary(expr->binary, expr->a->type, left, expr->b->type, right, expr->range) : Value{};
         }
         case ExprKind::And: {
             Value left = eval(expr->a);
@@ -629,17 +630,34 @@ private:
 
     std::string misfit(const Type* type) { return std::format("the result does not fit in {}", toString(type)); }
 
+    /// Does something with each element of a vector, or with any other value itself.
+    template <typename Action>
+    Value forEachLane(const Type* type, SourceRange range, Action action) {
+        if (!type->is(TypeKind::Vector)) {
+            return action([](const Value& value, const Type*) -> const Value& { return value; });
+        }
+        Value::Parts parts;
+        for (size_t i = 0; i < type->length && step(range); ++i) {
+            parts.push_back(action([i](const Value& value, const Type* whole) -> const Value& {
+                return whole->is(TypeKind::Vector) ? value.parts()[i] : value;
+            }));
+        }
+        return isRunning() ? whole(std::move(parts)) : Value{};
+    }
+
     Value unary(const Expr* expr) {
         const Value value = eval(expr->a);
-        if (!isRunning()) {
-            return {};
-        }
+        return isRunning() ? forEachLane(expr->type, expr->range, [&](auto lane) { return unary(expr, lane(value, expr->type)); })
+                           : Value{};
+    }
+    Value unary(const Expr* expr, const Value& value) {
+        const Type* const type = laneOf(expr->type);
         switch (expr->unary) {
         case UnaryOperator::Not: return boolean(!value.isTrue());
         case UnaryOperator::Complement: return integer(~value.number());
         default: break;
         }
-        if (expr->type->is(TypeKind::Float)) {
+        if (type->is(TypeKind::Float)) {
             APFloat real = value.real();
             real.changeSign();
             return {.data = std::move(real)};
@@ -649,13 +667,19 @@ private:
         return require(fits, expr->range, misfit(expr->type)) ? integer(-number) : Value{};
     }
 
+    Value binary(BinaryOperator op, const Type* leftType, const Value& left, const Type* rightType, const Value& right,
+                 SourceRange range) {
+        if (op == BinaryOperator::Equal || op == BinaryOperator::NotEqual) {
+            const bool same = equal(leftType, left, right, range);
+            return isRunning() ? boolean(same == (op == BinaryOperator::Equal)) : Value{};
+        }
+        return forEachLane(leftType, range, [&](auto lane) {
+            return binary(op, laneOf(leftType), lane(left, leftType), lane(right, rightType), range);
+        });
+    }
     /// `type` is that of the left side.
     Value binary(BinaryOperator op, const Type* type, const Value& left, const Value& right, SourceRange range) {
         using enum BinaryOperator;
-        if (op == Equal || op == NotEqual) {
-            const bool same = equal(type, left, right, range);
-            return isRunning() ? boolean(same == (op == Equal)) : Value{};
-        }
         if (type->is(TypeKind::Float)) {
             return realBinary(op, left.real(), right.real());
         }
@@ -773,6 +797,7 @@ private:
             return !isThere || (type->isNullable() ? equal(type->element, left, right, range)
                                                    : equal(type->element, left.parts()[0], right.parts()[0], range));
         }
+        case TypeKind::Vector:
         case TypeKind::Array: return allEqual(type->element, left.parts().data(), right.parts().data(), type->length);
         case TypeKind::Enum: {
             if (!type->enumeration->hasPayload) {
@@ -831,7 +856,7 @@ private:
         case Conversion::Reinterpret: {
             const auto isPlain = [](const Type* type) { return type->isNumber() || type->is(TypeKind::Character); };
             if (!isPlain(from) || !isPlain(to)) {
-                fail(expr->range, "a pointer cannot be read as another type while compiling");
+                fail(expr->range, "this cannot be read as another type while compiling");
                 return {};
             }
             const APInt bits = from->is(TypeKind::Float) ? value.real().bitcastToAPInt() : APInt(value.number());
@@ -844,7 +869,10 @@ private:
         case Conversion::Cast:
         case Conversion::Truncate: break;
         }
-        return convertNumber(value, from, to, expr);
+        if (from->is(TypeKind::Array) || to->is(TypeKind::Array)) {
+            return value; // From or to a vector with the same elements.
+        }
+        return forEachLane(to, expr->range, [&](auto lane) { return convertNumber(lane(value, from), laneOf(from), laneOf(to), expr); });
     }
     static Value::Parts single(Value value) {
         Value::Parts parts;
@@ -1028,6 +1056,7 @@ private:
         case TypeKind::InterfacePointer: return {.data = InterfaceValue{}};
         case TypeKind::Function: return {.data = static_cast<const Function*>(nullptr)};
         case TypeKind::Capturing: return {.data = CapturingValue{}};
+        case TypeKind::Vector:
         case TypeKind::Array: return whole(Value::Parts(static_cast<size_t>(type->length), garbage(type->element)));
         case TypeKind::Struct: {
             Value::Parts parts;
@@ -1346,7 +1375,7 @@ private:
         const Value old = stmt->isCompound ? *to.place : Value{};
         Value value = eval(stmt->value);
         if (isRunning() && stmt->isCompound) {
-            value = binary(stmt->binary, stmt->target->type, old, value, stmt->range);
+            value = binary(stmt->binary, stmt->target->type, old, stmt->value->type, value, stmt->range);
         }
         if (!isRunning()) {
             return;
@@ -1516,6 +1545,7 @@ private:
             }
             return list(make(ExprKind::Struct, type, range), [&](size_t i) { return fields[i].type; });
         }
+        case TypeKind::Vector:
         case TypeKind::Array: return list(make(ExprKind::Array, type, range), [&](size_t) { return type->element; });
         case TypeKind::Slice: return sliceExpr(value.slice(), type, range);
         case TypeKind::Pointer: return addressOf(value.reference(), type, range);
@@ -1604,7 +1634,7 @@ private:
         }
         auto* parts = std::get_if<Value::Parts>(&value.data);
         const Type* type = path->type;
-        if (parts == nullptr || !(type->is(TypeKind::Struct) || type->is(TypeKind::Array))) {
+        if (parts == nullptr || !(type->is(TypeKind::Struct) || type->isRow())) {
             return nullptr;
         }
         const auto child = [&](size_t i) {
@@ -1622,7 +1652,7 @@ private:
         const Value* first = parts->data();
         const std::less_equal<const Value*> isBefore;
         // An empty slice may start at the end of an array.
-        if (isBefore(first, wanted) && isBefore(wanted, first + parts->size()) && type->is(TypeKind::Array)) {
+        if (isBefore(first, wanted) && isBefore(wanted, first + parts->size()) && type->isRow()) {
             return child(static_cast<size_t>(wanted - first));
         }
         for (size_t i = 0; i < parts->size(); ++i) {

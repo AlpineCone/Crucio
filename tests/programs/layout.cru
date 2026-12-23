@@ -4,6 +4,10 @@ enum Plain { A, B }
 enum Big { A(int8 x, int128 y), B([5]int16 z), C }
 enum Data { A(int32 x), B(string text, bool flag), C(uint8 x) }
 struct Mixed { int8 a; int64 b; bool c; float16 d; Plain e; Data f; }
+struct Vectors { int8 a; vector<int16, 5> b; vector<bool, 3> c; ?vector<float32, 8> d; }
+enum VectorData { A(vector<float64, 4> x), B }
+@packed struct Tight { int8 a; vector<int16, 5> b; int32 c; }
+@align(128) struct Wide { int8 a; Vectors b; }
 struct Nested { ?Big a; Mixed b; int8 c; }
 
 void check(usize size, *void first, *void second, int32 number) {
@@ -58,5 +62,27 @@ void main() {
     check(sizeOf<??int8>(), unsafe bitCast<*void>(&a22[0]), unsafe bitCast<*void>(&a22[1]), 22);
     val a23 = unsafe sliceFrom(unsafe bitCast<*Nested>(cast<usize>(4096)), 2);
     check(sizeOf<Nested>(), unsafe bitCast<*void>(&a23[0]), unsafe bitCast<*void>(&a23[1]), 23);
+    val a24 = unsafe sliceFrom(unsafe bitCast<*vector<int8, 3>>(cast<usize>(4096)), 2);
+    check(sizeOf<vector<int8, 3>>(), unsafe bitCast<*void>(&a24[0]), unsafe bitCast<*void>(&a24[1]), 24);
+    val a25 = unsafe sliceFrom(unsafe bitCast<*vector<float16, 5>>(cast<usize>(4096)), 2);
+    check(sizeOf<vector<float16, 5>>(), unsafe bitCast<*void>(&a25[0]), unsafe bitCast<*void>(&a25[1]), 25);
+    val a26 = unsafe sliceFrom(unsafe bitCast<*vector<bool, 7>>(cast<usize>(4096)), 2);
+    check(sizeOf<vector<bool, 7>>(), unsafe bitCast<*void>(&a26[0]), unsafe bitCast<*void>(&a26[1]), 26);
+    val a27 = unsafe sliceFrom(unsafe bitCast<*vector<uint128, 3>>(cast<usize>(4096)), 2);
+    check(sizeOf<vector<uint128, 3>>(), unsafe bitCast<*void>(&a27[0]), unsafe bitCast<*void>(&a27[1]), 27);
+    val a28 = unsafe sliceFrom(unsafe bitCast<*vector<float64, 256>>(cast<usize>(4096)), 2);
+    check(sizeOf<vector<float64, 256>>(), unsafe bitCast<*void>(&a28[0]), unsafe bitCast<*void>(&a28[1]), 28);
+    val a29 = unsafe sliceFrom(unsafe bitCast<*?vector<int32, 3>>(cast<usize>(4096)), 2);
+    check(sizeOf<?vector<int32, 3>>(), unsafe bitCast<*void>(&a29[0]), unsafe bitCast<*void>(&a29[1]), 29);
+    val a30 = unsafe sliceFrom(unsafe bitCast<*Vectors>(cast<usize>(4096)), 2);
+    check(sizeOf<Vectors>(), unsafe bitCast<*void>(&a30[0]), unsafe bitCast<*void>(&a30[1]), 30);
+    val a31 = unsafe sliceFrom(unsafe bitCast<*VectorData>(cast<usize>(4096)), 2);
+    check(sizeOf<VectorData>(), unsafe bitCast<*void>(&a31[0]), unsafe bitCast<*void>(&a31[1]), 31);
+    val a32 = unsafe sliceFrom(unsafe bitCast<*Tight>(cast<usize>(4096)), 2);
+    check(sizeOf<Tight>(), unsafe bitCast<*void>(&a32[0]), unsafe bitCast<*void>(&a32[1]), 32);
+    val a33 = unsafe sliceFrom(unsafe bitCast<*Wide>(cast<usize>(4096)), 2);
+    check(sizeOf<Wide>(), unsafe bitCast<*void>(&a33[0]), unsafe bitCast<*void>(&a33[1]), 33);
+    val a34 = unsafe sliceFrom(unsafe bitCast<*?Wide>(cast<usize>(4096)), 2);
+    check(sizeOf<?Wide>(), unsafe bitCast<*void>(&a34[0]), unsafe bitCast<*void>(&a34[1]), 34);
     _ = unsafe printf("done\n");                  // output: done
 }

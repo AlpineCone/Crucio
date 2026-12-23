@@ -73,6 +73,9 @@ const Type* TypeTable::slice(const Type* element, bool isMutable) {
 const Type* TypeTable::array(const Type* element, uint64_t length) {
     return unique(TypeKind::Array, false, element, length);
 }
+const Type* TypeTable::vector(const Type* element, uint64_t length) {
+    return unique(TypeKind::Vector, false, element, length);
+}
 const Type* TypeTable::optional(const Type* value) {
     return unique(TypeKind::Optional, false, value, 0);
 }
@@ -142,6 +145,8 @@ std::string toString(const Type* type) {
         return (type->isMutable ? "[]var " : "[]") + inner();
     case TypeKind::Array: 
         return type->length >= unknownLength ? "[?]" + inner() : std::format("[{}]{}", type->length, inner());
+    case TypeKind::Vector:
+        return std::format("vector<{}, {}>", toString(type->element), type->length >= unknownLength ? "?" : std::to_string(type->length));
     case TypeKind::Optional: return "?" + inner();
     case TypeKind::Result: return std::format("{}!{}", type->failure->name, inner());
     case TypeKind::Function:

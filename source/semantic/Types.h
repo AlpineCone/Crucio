@@ -27,6 +27,7 @@ enum class TypeKind : uint8_t {
     Pointer,
     Slice,
     Array,
+    Vector,    ///< Numbers or bools that are computed with all at once.
     Optional,
     Function,
     Capturing, ///< A function that can use variables of the function that made it.
@@ -49,8 +50,8 @@ struct Type {
     bool isSigned = false;        ///< Integer.
     bool isPointerSized = false;  ///< usize and isize.
     bool isMutable = false;       ///< Pointer, InterfacePointer and Slice: whether it can be written through.
-    const Type* element = nullptr; ///< Pointer, Slice, Array, Optional and Result; result of Function and Capturing.
-    uint64_t length = 0;          ///< Array.
+    const Type* element = nullptr; ///< Pointer, Slice, Array, Vector, Optional and Result; result of Function and Capturing.
+    uint64_t length = 0;          ///< Array and Vector.
     std::span<const Type* const> parameters{}; ///< Function and Capturing.
     StructInfo* structure = nullptr;         ///< Struct.
     EnumInfo* enumeration = nullptr;         ///< Enum.
@@ -59,6 +60,8 @@ struct Type {
     std::string_view name{};      ///< Built-in types and those with a declaration.
 
     bool is(TypeKind wanted) const { return kind == wanted; }
+    /// Has elements in a row, in its own memory.
+    bool isRow() const { return kind == TypeKind::Array || kind == TypeKind::Vector; }
     bool isCallable() const { return kind == TypeKind::Function || kind == TypeKind::Capturing; }
     bool isError() const { return kind == TypeKind::Error; }
     bool isNumber() const { return kind == TypeKind::Integer || kind == TypeKind::Float; }
@@ -95,6 +98,7 @@ public:
     const Type* pointer(const Type* target, bool isMutable);
     const Type* slice(const Type* element, bool isMutable);
     const Type* array(const Type* element, uint64_t length);
+    const Type* vector(const Type* element, uint64_t length);
     const Type* optional(const Type* value);
     const Type* function(const Type* result, const std::vector<const Type*>& parameters, bool isCapturing = false);
     const Type* result(const Type* value, const Type* failure);
@@ -116,6 +120,9 @@ private:
     const Type* builtin(std::string_view name, Type type);
     const Type* unique(TypeKind kind, bool isMutable, const Type* element, uint64_t length);
 };
+
+/// What an operator works on: the element of a vector, or any other type itself.
+inline const Type* laneOf(const Type* type) { return type->is(TypeKind::Vector) ? type->element : type; }
 
 /// The type as it is written in code.
 std::string toString(const Type* type);

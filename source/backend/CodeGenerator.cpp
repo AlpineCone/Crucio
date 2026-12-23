@@ -189,6 +189,10 @@ private:
         case TypeKind::Parameter: return nullptr;
         case TypeKind::Slice: return sliceType;
         case TypeKind::Array: return llvm::ArrayType::get(lower(type->element), type->length);
+        case TypeKind::Vector:
+            // Each bool is a byte, so that it has an address.
+            return llvm::FixedVectorType::get(type->element->is(TypeKind::Bool) ? builder.getInt8Ty() : lower(type->element),
+                                              static_cast<unsigned>(type->length));
         case TypeKind::Optional:
             return type->isNullable()
                        ? static_cast<llvm::Type*>(pointerType)
@@ -508,8 +512,8 @@ private:
             captured->setMetadata(llvm::LLVMContext::MD_nonnull, llvm::MDNode::get(context, {}));
             locals[function.captures[i]] = captured;
         }
-        if (function.module != nullptr && function.module->isLibrary && function.module->name == "std.atomics" &&
-            defineAtomic(function)) {
+        const std::string library = function.module != nullptr && function.module->isLibrary ? function.module->name : "";
+        if ((library == "std.atomics" && defineAtomic(function)) || (library == "std.vectors" && defineVector(function))) {
             finish();
             return;
         }
@@ -568,6 +572,37 @@ private:
                                              alignment, order);
         }
         builder.CreateRet(unit != whole ? builder.CreateTrunc(result, whole) : result);
+        return true;
+    }
+
+    /// The functions of `std.vectors` that LLVM does not turn into instructions
+    /// for vectors by itself. They do the same as their code. Returns false for
+    /// all others.
+    bool defineVector(const Function& function) {
+        const std::string_view name = function.declaration->name.text;
+        const auto given = [&](size_t i) {
+            const Local* const parameter = function.parameters[i];
+            return load(parameter->type, locals[parameter]);
+        };
+        if (name == "chooseElements") {
+            Value* const conditions = builder.CreateIsNotNull(given(0));
+            builder.CreateRet(builder.CreateSelect(conditions, given(1), given(2)));
+            return true;
+        }
+        if (name == "isAnyTrue") {
+            builder.CreateRet(builder.CreateOrReduce(builder.CreateIsNotNull(given(0))));
+            return true;
+        }
+        if (name != "areEqual" && name != "areLess" && name != "areLessOrEqual") {
+            return false;
+        }
+        const Type* const type = function.parameters[0]->type->element;
+        Value* const first = given(0);
+        Value* const second = given(1);
+        Value* const result = name == "areEqual"  ? equal(type, first, second)
+                              : name == "areLess" ? order(BinaryOperator::Less, type, first, second)
+                                                  : order(BinaryOperator::LessEqual, type, first, second);
+        builder.CreateRet(builder.CreateZExt(result, lower(function.result)));
         return true;
     }
 
@@ -925,7 +960,13 @@ private:
             bool isUniform = true;
             for (const Expr* item : expr->items) {
                 elements.push_back(constant(item));
+                if (expr->type->is(TypeKind::Vector)) {
+                    elements.back() = llvm::cast<llvm::Constant>(builder.CreateZExtOrBitCast(elements.back(), type->getScalarType()));
+                }
                 isUniform &= elements.back()->getType() == elements[0]->getType();
+            }
+            if (expr->type->is(TypeKind::Vector)) {
+                return llvm::ConstantVector::get(elements);
             }
             if (isUniform) {
                 llvm::Type* item = elements.empty() ? lower(expr->type->element) : elements[0]->getType();
@@ -939,6 +980,10 @@ private:
         }
         case ExprKind::Fill: {
             llvm::Constant* value = constant(expr->a);
+            if (expr->type->is(TypeKind::Vector)) {
+                return llvm::ConstantVector::getSplat(llvm::ElementCount::getFixed(static_cast<unsigned>(expr->type->length)),
+                                                      llvm::cast<llvm::Constant>(builder.CreateZExtOrBitCast(value, type->getScalarType())));
+            }
             llvm::ArrayType* array = llvm::ArrayType::get(value->getType(), expr->type->length);
             if (value->isNullValue()) {
                 return llvm::Constant::getNullValue(array);
@@ -966,6 +1011,9 @@ private:
     void require(Value* good, SourceRange range, std::string_view message) {
         if (!isChecked()) {
             return;
+        }
+        if (good->getType()->isVectorTy()) {
+            good = builder.CreateAndReduce(good); // Of a vector, all must be.
         }
         if (const auto* known = llvm::dyn_cast<llvm::ConstantInt>(good); known != nullptr && known->isOne()) {
             return;
@@ -1136,6 +1184,8 @@ private:
             } else if (expr->conversion == Conversion::Succeed) {
                 into(expr->a, member(type, to, 0));
                 builder.CreateStore(builder.getFalse(), member(type, to, 2));
+            } else if (expr->a->type->is(TypeKind::Vector)) {
+                builder.CreateAlignedStore(value(expr->a), to, alignmentAt(to, type));
             } else {
                 copy(to, address(expr), type);
             }
@@ -1385,12 +1435,29 @@ private:
             // Its code already ended in a block that nothing reaches.
             value(expr->a);
             return hasValue(type) && !isAggregate(type) ? llvm::PoisonValue::get(lower(type)) : nullptr;
-        case ExprKind::Struct:
-        case ExprKind::Array:
+        case ExprKind::Array: {
+            Value* vector = llvm::PoisonValue::get(lower(type));
+            for (size_t i = 0; i < expr->items.size(); ++i) {
+                vector = builder.CreateInsertElement(vector, laneValue(value(expr->items[i]), type), i);
+            }
+            return vector;
+        }
         case ExprKind::Fill:
+            return builder.CreateVectorSplat(static_cast<unsigned>(type->length), laneValue(value(expr->a), type));
+        case ExprKind::Struct:
         case ExprKind::Error: break;
         }
         return nullptr;
+    }
+
+    /// An element as it is in a vector, where a bool is a byte.
+    Value* laneValue(Value* element, const Type* vector) {
+        return builder.CreateZExtOrBitCast(element, lower(vector)->getScalarType());
+    }
+    /// The type with as many elements as `value` has, if that is a vector.
+    static llvm::Type* withLanes(llvm::Type* type, const Value* value) {
+        const auto* vector = llvm::dyn_cast<llvm::FixedVectorType>(value->getType());
+        return vector != nullptr ? llvm::FixedVectorType::get(type, vector->getNumElements()) : type;
     }
 
     // ------------------------------------------------------------ results
@@ -1722,10 +1789,13 @@ private:
     Value* unary(const Expr* expr) {
         Value* value = this->value(expr->a);
         setLocation(expr->range);
+        if (expr->unary == UnaryOperator::Not && expr->type->is(TypeKind::Vector)) {
+            return builder.CreateXor(value, llvm::ConstantInt::get(value->getType(), 1));
+        }
         if (expr->unary != UnaryOperator::Negate) {
             return builder.CreateNot(value);
         }
-        if (expr->type->is(TypeKind::Float)) {
+        if (laneOf(expr->type)->is(TypeKind::Float)) {
             return builder.CreateFNeg(value);
         }
         return arithmetic(BinaryOperator::Subtract, expr->type, llvm::ConstantInt::get(value->getType(), 0),
@@ -1734,7 +1804,7 @@ private:
 
     /// `+`, `-` and `*` on integers.
     Value* arithmetic(BinaryOperator op, const Type* type, Value* left, Value* right, SourceRange range) {
-        const bool isSigned = type->isSigned;
+        const bool isSigned = laneOf(type)->isSigned;
         if (!isChecked()) {
             const bool noUnsigned = !isSigned;
             switch (op) {
@@ -1759,7 +1829,7 @@ private:
         Value* zero = llvm::ConstantInt::get(lowType, 0);
         require(builder.CreateICmpNE(right, zero), range, "division by zero");
         const bool isDivide = op == BinaryOperator::Divide;
-        if (!type->isSigned) {
+        if (!laneOf(type)->isSigned) {
             return isDivide ? builder.CreateUDiv(left, right) : builder.CreateURem(left, right);
         }
         Value* minusOne = llvm::ConstantInt::getSigned(lowType, -1);
@@ -1769,7 +1839,7 @@ private:
             Value* one = llvm::ConstantInt::get(lowType, 1);
             return builder.CreateSRem(left, builder.CreateSelect(builder.CreateICmpEQ(right, minusOne), one, right));
         }
-        Value* smallest = llvm::ConstantInt::get(lowType, APInt::getSignedMinValue(type->bits));
+        Value* smallest = llvm::ConstantInt::get(lowType, APInt::getSignedMinValue(laneOf(type)->bits));
         require(builder.CreateNot(builder.CreateAnd(builder.CreateICmpEQ(left, smallest),
                                                     builder.CreateICmpEQ(right, minusOne))),
                 range, std::format("result does not fit in {}", toString(type)));
@@ -1796,18 +1866,23 @@ private:
         case ShiftLeft:
         case ShiftRight: {
             // As in position, a negative count turns into a large one.
-            const unsigned width = std::max<unsigned>(type->bits, rightExpr->type->bits);
-            Value* count = builder.CreateIntCast(right, builder.getIntNTy(width), rightExpr->type->isSigned);
-            require(builder.CreateICmpULT(count, llvm::ConstantInt::get(count->getType(), type->bits)), range,
+            const Type* lane = laneOf(type);
+            const Type* countType = laneOf(rightExpr->type);
+            const unsigned width = std::max<unsigned>(lane->bits, countType->bits);
+            Value* count = builder.CreateIntCast(right, withLanes(builder.getIntNTy(width), right), countType->isSigned);
+            require(builder.CreateICmpULT(count, llvm::ConstantInt::get(count->getType(), lane->bits)), range,
                     std::format("shift of {} by its width or more", withArticle(type)));
-            count = builder.CreateTrunc(count, left->getType());
+            count = builder.CreateTrunc(count, withLanes(lower(lane), count));
+            if (type->is(TypeKind::Vector) && !count->getType()->isVectorTy()) {
+                count = builder.CreateVectorSplat(static_cast<unsigned>(type->length), count);
+            }
             return op == ShiftLeft    ? builder.CreateShl(left, count)
-                   : type->isSigned ? builder.CreateAShr(left, count)
+                   : lane->isSigned ? builder.CreateAShr(left, count)
                                       : builder.CreateLShr(left, count);
         }
         default: break;
         }
-        if (type->is(TypeKind::Float)) {
+        if (laneOf(type)->is(TypeKind::Float)) {
             switch (op) {
             case Add: return builder.CreateFAdd(left, right);
             case Subtract: return builder.CreateFSub(left, right);
@@ -1855,6 +1930,7 @@ private:
             }
             break;
         case TypeKind::Float: return builder.CreateFCmpOEQ(left, right);
+        case TypeKind::Vector: return builder.CreateAndReduce(equal(type->element, left, right));
         case TypeKind::Optional:
             if (type->isNullable()) {
                 return builder.CreateICmpEQ(left, right);
@@ -1996,6 +2072,10 @@ private:
         if (expr->conversion == Conversion::Unwrap && isAggregate(from)) {
             return load(to, address(expr));
         }
+        if (from->is(TypeKind::Array)) { // To a vector with the same elements.
+            Value* place = address(expr->a);
+            return builder.CreateAlignedLoad(lower(to), place, alignmentAt(place, from));
+        }
         Value* value = this->value(expr->a);
         llvm::Type* type = lower(to);
         setLocation(expr->range);
@@ -2031,16 +2111,16 @@ private:
         if (expr->type->is(TypeKind::Enum)) {
             return integerToEnum(value, from, expr);
         }
-        if (from->is(TypeKind::Float)) {
-            return to->is(TypeKind::Float) ? builder.CreateFPCast(value, type) : realToInteger(value, from, expr);
+        if (laneOf(from)->is(TypeKind::Float)) {
+            return laneOf(to)->is(TypeKind::Float) ? builder.CreateFPCast(value, type) : realToInteger(value, laneOf(from), expr);
         }
-        if (to->is(TypeKind::Float)) {
-            return from->isSigned ? builder.CreateSIToFP(value, type) : builder.CreateUIToFP(value, type);
+        if (laneOf(to)->is(TypeKind::Float)) {
+            return laneOf(from)->isSigned ? builder.CreateSIToFP(value, type) : builder.CreateUIToFP(value, type);
         }
         if (!from->is(TypeKind::Bool)) {
-            checkRange(value, from, expr);
+            checkRange(value, laneOf(from), expr);
         }
-        return builder.CreateIntCast(value, type, from->isSigned);
+        return builder.CreateIntCast(value, type, laneOf(from)->isSigned);
     }
 
     Value* integerToEnum(Value* value, const Type* from, const Expr* expr) {
@@ -2064,7 +2144,7 @@ private:
     void checkRange(Value* value, const Type* from, const Expr* expr) {
         // Every variant of a known enum may fit, but this is checked as for the
         // integer that holds it.
-        const Type* to = expr->type;
+        const Type* to = laneOf(expr->type);
         // One more bit than either type has, to compare all numbers as signed.
         const unsigned width = std::max(from->bits, to->bits) + 1u;
         const auto smallest = [&](const Type* type) {
@@ -2080,7 +2160,7 @@ private:
         const auto limit = [&](const APInt& number) {
             return llvm::ConstantInt::get(value->getType(), number.trunc(from->bits));
         };
-        Value* good = builder.getTrue();
+        Value* good = llvm::ConstantInt::get(withLanes(builder.getInt1Ty(), value), 1);
         if (largest(to).slt(largest(from))) {
             Value* high = limit(largest(to));
             good = from->isSigned ? builder.CreateICmpSLE(value, high) : builder.CreateICmpULE(value, high);
@@ -2093,7 +2173,7 @@ private:
         } else if (to->is(TypeKind::Character) && to->bits == 32 && from->bits == 16) {
             good = isNotSurrogate(value);
         }
-        require(good, expr->range, castMessage(to));
+        require(good, expr->range, castMessage(expr->type));
     }
 
     /// Surrogates are halves of characters in UTF-16, and no characters.
@@ -2106,9 +2186,9 @@ private:
     }
 
     Value* realToInteger(Value* value, const Type* from, const Expr* expr) {
-        const Type* to = expr->type;
+        const Type* to = laneOf(expr->type);
         const llvm::fltSemantics& format = semantics(from);
-        const auto real = [&](const APFloat& number) { return llvm::ConstantFP::get(context, number); };
+        const auto real = [&](const APFloat& number) { return llvm::ConstantFP::get(value->getType(), number); };
         // The fraction is dropped, so every value above `smallest - 1` and below
         // `largest + 1` fits. Comparing with NaN is false, which is right too.
         const unsigned width = to->bits + 2u;
@@ -2128,8 +2208,8 @@ private:
         APFloat high(format);
         high.convertFromAPInt(pastEnd, true, APFloat::rmTowardPositive);
         good = builder.CreateAnd(good, builder.CreateFCmpOLT(value, real(high)));
-        require(good, expr->range, castMessage(to));
-        llvm::Type* type = lower(to);
+        require(good, expr->range, castMessage(expr->type));
+        llvm::Type* type = lower(expr->type);
         return to->isSigned ? builder.CreateFPToSI(value, type) : builder.CreateFPToUI(value, type);
     }
 

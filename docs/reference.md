@@ -54,7 +54,7 @@ A literal that does not fit its type is an error. A leading zero is an error, so
 | `void` | No value |
 | `never` | The type of code that does not finish |
 | `string` | Alias of `[]char8` |
-| `vector<T, n>` | `n` numbers of type `T`, mapped to SIMD |
+| `vector<T, n>` | `n` numbers or bools that are computed with all at once, see [Vectors](#23-vectors) |
 
 Lengths, sizes and positions are `usize`, and the distance between two pointers is `isize`. Both are types of their own, not aliases of `uint64` and `int64`. The first version targets 64-bit systems only.
 
@@ -86,7 +86,23 @@ A function type is a declaration with its names removed. `*Node(int32)` therefor
 
 `*T` promises only that you cannot write through it. Somebody else may hold a `*var T` to the same value.
 
-### 2.3 Conversions
+### 2.3 Vectors
+
+```crucio-statements
+vector<float32, 3> position = [1, 2, 3];
+var speed = position * 2;
+speed.x += position.y;
+val isSame = speed == position;
+```
+
+- A vector has 1 to 256 elements, which are numbers or bools. Array literals make one where the type is known.
+- The arithmetic, bit and shift operators work on each element. In debug and safe builds they trap if one element does not fit. A single number on one side goes with every element. The two vectors must have the same type otherwise.
+- `==` and `!=` compare all elements and give one `bool`, as for arrays. `std.vectors` compares each of them, and has sums, products, choosing between elements, and geometry.
+- Elements are used like those of an array: `v[i]`, `v.length`, `v[..]`, and `for (x in v)`. The first four are also called `x`, `y`, `z` and `w`.
+- `cast` turns an array into a vector with the same elements and back, and changes the type of every element: `cast<vector<int32, 4>>(v)`.
+- The size is the next power of two, and so is the alignment. A `vector<float32, 3>` therefore takes 16 bytes. Each bool takes a byte.
+
+### 2.4 Conversions
 
 These happen without being written:
 
@@ -347,7 +363,7 @@ pub struct Point {
 ```
 
 - A literal names its fields. A field may be left out only if it has a default.
-- Fields are laid out in order, as in C. `@packed` removes padding and `@align(16)` raises alignment.
+- Fields are laid out in order, as in C. `@packed` removes the space between them, and `@align(16)` raises the alignment, to at most 4096. No pointer can lead to a field of a packed struct that is not aligned, so copy such a field into a variable first.
 - A method takes `*self` to read, `*var self` to change, and `self` to take the value. `p.scale(2)` passes the address of `p`, and it is an error if `p` is immutable.
 - A function without `self` is called on the type: `Point.zero()`.
 - `Self` names the type being declared.
@@ -384,7 +400,7 @@ union Bits {
 }
 ```
 
-A `union` stores its fields in the same memory, as in C. Reading a field is unsafe. Use an enum with data for everything else.
+A `union` stores its fields in the same memory, as in C. A literal gives one of the fields a value, and the rest of the memory is zero. Setting a field is safe, and reading one is unsafe. A union has no methods, and cannot hold resources. Use an enum with data for everything else.
 
 ### 7.4 Interfaces
 
@@ -898,6 +914,21 @@ collections.sortItemsBy(people.mutableItems(), bool(*Person a, *Person b) { retu
 ```
 
 - When there is no more memory, the program stops. `tryMakeRoomFor(count)` of a list returns `false` instead, and after it returned `true` that many values can be added.
+
+### Vectors in the library
+
+`std.vectors` has functions for vectors.
+
+| Function | Gives |
+| --- | --- |
+| `sumOfElements(v)`, `productOfElements(v)`, `smallestElement(v)`, `largestElement(v)` | One number |
+| `areEqual(a, b)`, `areLess(a, b)`, `areLessOrEqual(a, b)` | A vector of bools |
+| `isAnyTrue(b)`, `areAllTrue(b)`, `countTrue(b)` | What a vector of bools holds |
+| `chooseElements(b, x, y)` | Elements of `x` where `b` is true, and of `y` elsewhere |
+| `smallerElements(a, b)`, `largerElements(a, b)` | The smaller or larger one of each two elements |
+| `elementsAt(v, [2, 0])` | The elements at these positions |
+| `readVector(items, start)`, `writeVector(v, items, start)` | Elements of a slice |
+| `dotProduct(a, b)`, `crossProduct(a, b)`, `vectorLength(v)`, `withLengthOne(v)` | Geometry |
 
 ### Memory
 

@@ -87,6 +87,20 @@ def cases(random):
                 yield f"cast<{name}>(cast<{real}>(b))", name, a, "int32", max(min(int(x), 2**20), -2**20), name, fits(max(min(int(x), 2**20), -2**20))
 
 
+def in_vector(random, case):
+    """The same case as one element of a vector, where the others are all 1."""
+    code, first, a, second, b, result, value = case
+    if code.startswith("if"):
+        return case
+    length = random.choice([1, 2, 3, 4, 7, 16])
+    place = random.randrange(length)
+    code = re.sub(r"<(\w+)>", rf"<vector<\1, {length}>>", code)
+    for name, kind in ("a", first), ("b", second):
+        items = ", ".join(name if i == place else "1" for i in range(length))
+        code = re.sub(rf"\b{name}\b", f"cast<vector<{kind}, {length}>>([{items}])", code, count=1)
+    return f"({code})[{place}]", first, a, second, b, result, value
+
+
 on_windows = os.name == "nt"
 TRAPS = """
 extern "C" {
@@ -174,7 +188,8 @@ def compute(found):
 
 
 def main():
-    found = list(cases(random.Random(seed)))
+    pick = random.Random(seed)
+    found = [case if pick.random() < 0.6 else in_vector(pick, case) for case in cases(pick)]
     parts = [found[i:i + 1500] for i in range(0, len(found), 1500)]
     jobs = [(part, mode) for part in parts for mode in ("debug", "release-safe", "release-fast")]
     with concurrent.futures.ThreadPoolExecutor(os.cpu_count()) as pool:

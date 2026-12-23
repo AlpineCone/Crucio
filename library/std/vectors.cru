@@ -1,0 +1,214 @@
+// Work with vectors such as 'vector<float32, 4>', which the processor computes
+// with all at once. Operators such as '+' work on them without this module.
+//
+// What compares two vectors gives a vector of bools, one for each element. The
+// compiler has instructions for that, and uses the code here only for what runs
+// while compiling.
+
+import std.mathematics;
+
+// ------------------------------------------------------------ one result
+
+/// The sum of all elements.
+pub T sumOfElements<T : Number, usize count>(vector<T, count> values)
+{
+    var T sum = values[0];
+    for (index in 1..count)
+    {
+        sum += values[index];
+    }
+    return sum;
+}
+
+/// The product of all elements.
+pub T productOfElements<T : Number, usize count>(vector<T, count> values)
+{
+    var T product = values[0];
+    for (index in 1..count)
+    {
+        product *= values[index];
+    }
+    return product;
+}
+
+/// The smallest element.
+pub T smallestElement<T : Number, usize count>(vector<T, count> values)
+{
+    var T smallest = values[0];
+    for (index in 1..count)
+    {
+        if (values[index] < smallest)
+        {
+            smallest = values[index];
+        }
+    }
+    return smallest;
+}
+
+/// The largest element.
+pub T largestElement<T : Number, usize count>(vector<T, count> values)
+{
+    var T largest = values[0];
+    for (index in 1..count)
+    {
+        if (values[index] > largest)
+        {
+            largest = values[index];
+        }
+    }
+    return largest;
+}
+
+/// Whether at least one element is true.
+pub bool isAnyTrue<usize count>(vector<bool, count> values)
+{
+    var bool result = false;
+    for (index in 0..count)
+    {
+        result = result | values[index];
+    }
+    return result;
+}
+
+/// Whether all elements are true.
+pub bool areAllTrue<usize count>(vector<bool, count> values)
+{
+    return !isAnyTrue(!values);
+}
+
+/// How many elements are true.
+pub usize countTrue<usize count>(vector<bool, count> values)
+{
+    var usize result = 0;
+    for (index in 0..count)
+    {
+        result += if (values[index]) 1 else 0;
+    }
+    return result;
+}
+
+// ------------------------------------------------------------ element by element
+
+/// Which elements of the first vector are equal to those of the second.
+pub vector<bool, count> areEqual<T : Number, usize count>(vector<T, count> first, vector<T, count> second)
+{
+    var vector<bool, count> result = [false; count];
+    for (index in 0..count)
+    {
+        result[index] = first[index] == second[index];
+    }
+    return result;
+}
+
+/// Which elements of the first vector are less than those of the second.
+pub vector<bool, count> areLess<T : Number, usize count>(vector<T, count> first, vector<T, count> second)
+{
+    var vector<bool, count> result = [false; count];
+    for (index in 0..count)
+    {
+        result[index] = first[index] < second[index];
+    }
+    return result;
+}
+
+/// Which elements of the first vector are less than or equal to those of the second.
+pub vector<bool, count> areLessOrEqual<T : Number, usize count>(vector<T, count> first, vector<T, count> second)
+{
+    var vector<bool, count> result = [false; count];
+    for (index in 0..count)
+    {
+        result[index] = first[index] <= second[index];
+    }
+    return result;
+}
+
+/// Takes each element from the first vector where the condition is true, and
+/// from the second one where it is false.
+pub vector<T, count> chooseElements<T : Number, usize count>(vector<bool, count> conditions, vector<T, count> first,
+                                                             vector<T, count> second)
+{
+    var vector<T, count> result = second;
+    for (index in 0..count)
+    {
+        result[index] = if (conditions[index]) first[index] else second[index];
+    }
+    return result;
+}
+
+/// The smaller one of each two elements.
+pub vector<T, count> smallerElements<T : Number, usize count>(vector<T, count> first, vector<T, count> second)
+{
+    return chooseElements(areLess(second, first), second, first);
+}
+
+/// The larger one of each two elements.
+pub vector<T, count> largerElements<T : Number, usize count>(vector<T, count> first, vector<T, count> second)
+{
+    return chooseElements(areLess(first, second), second, first);
+}
+
+/// The elements at these positions, in this order. A position that is too
+/// large stops the program.
+pub vector<T, newCount> elementsAt<T : Number, usize count, usize newCount>(vector<T, count> values, [newCount]usize positions)
+{
+    var vector<T, newCount> result = [values[0]; newCount];
+    for (index in 0..newCount)
+    {
+        result[index] = values[positions[index]];
+    }
+    return result;
+}
+
+/// Reads elements from a list, starting at a position. The list must have
+/// enough of them.
+pub vector<T, count> readVector<T : Number, usize count>([]T items, usize start)
+{
+    val part = items[start..start + count];
+    var vector<T, count> result = [part[0]; count];
+    for (index in 0..count)
+    {
+        result[index] = part[index];
+    }
+    return result;
+}
+
+/// Writes all elements to a list, starting at a position.
+pub void writeVector<T : Number, usize count>(vector<T, count> values, []var T items, usize start)
+{
+    val part = &var items[start..start + count];
+    for (index in 0..count)
+    {
+        part[index] = values[index];
+    }
+}
+
+// ------------------------------------------------------------ geometry
+
+/// The sum of the products of each two elements.
+pub T dotProduct<T : Number, usize count>(vector<T, count> first, vector<T, count> second)
+{
+    return sumOfElements(first * second);
+}
+
+/// A vector at a right angle to both.
+pub vector<T, 3> crossProduct<T : Number>(vector<T, 3> first, vector<T, 3> second)
+{
+    return [
+        first.y * second.z - first.z * second.y,
+        first.z * second.x - first.x * second.z,
+        first.x * second.y - first.y * second.x,
+    ];
+}
+
+/// How long the vector is.
+pub T vectorLength<T : Real, usize count>(vector<T, count> values)
+{
+    return mathematics.squareRootOf(dotProduct(values, values));
+}
+
+/// The vector with the same direction and a length of 1. A vector of zeros has
+/// no direction, and gives elements that are not numbers.
+pub vector<T, count> withLengthOne<T : Real, usize count>(vector<T, count> values)
+{
+    return values / vectorLength(values);
+}

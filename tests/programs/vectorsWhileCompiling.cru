@@ -1,0 +1,29 @@
+// The functions of std.vectors do the same while compiling, where their code
+// runs, as in the program, where the compiler replaces some of them.
+import std.console;
+import std.vectors;
+
+usize check<T : Number, usize n>(vector<T, n> a, vector<T, n> b) {
+    var usize sum = 0;
+    val results = [vectors.areEqual(a, b), vectors.areLess(a, b), vectors.areLessOrEqual(a, b)];
+    for (result in results) {
+        sum = sum * 3 + (if (vectors.isAnyTrue(result)) 1 else 0) + (if (vectors.areAllTrue(result)) 1 else 0);
+        for (i in 0..n) { sum = sum *% 2 +% (if (result[i]) 1 else 0); }
+        val chosen = vectors.chooseElements(result, a, b);
+        for (i in 0..n) { sum = sum *% 2 +% (if (chosen[i] == a[i]) 1 else 0); }
+    }
+    return sum;
+}
+val computed = comptime [
+    check<int32, 4>([1, -2, 3, 4], [1, 2, -3, 4]), check<uint8, 3>([1, 200, 3], [200, 1, 3]),
+    check<float64, 2>([1.5, -0.0], [1.25, 0]), check<uint128, 5>([1, 2, 3, 4, 5], [1, 2, 3, 4, 5]),
+];
+void main() {
+    // The optimizer must not know the values.
+    val zero = cast<int32>(computed.length) - 4;
+    val same = [
+        check<int32, 4>(cast<vector<int32, 4>>([1, -2, 3, 4]) + zero, [1, 2, -3, 4]), check<uint8, 3>([1, 200, 3], [200, 1, 3]),
+        check<float64, 2>([1.5, -0.0], [1.25, 0]), check<uint128, 5>([1, 2, 3, 4, 5], [1, 2, 3, 4, 5]),
+    ];
+    console.printLine("{same == computed}");           // output: true
+}

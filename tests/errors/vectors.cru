@@ -1,0 +1,41 @@
+// Vectors.
+import std.vectors;
+vector<int32> one() { return [1]; }                  // error: a vector needs a type and a length
+vector<string, 4> texts = [""; 4];                   // error: a vector holds numbers or bools, not 'string'
+vector<int32, 0> none = [1; 0];                      // error: a vector has 1 to 256 elements
+vector<int32, 1000> many = [1; 1000];                // error: a vector has 1 to 256 elements
+void any<T>(vector<T, 2> v) { _ = v; }               // error: a vector holds numbers or bools, not 'T'
+vector<T, 2> negated<T : Number>(vector<T, 2> v) { return -v; } // error: may have no negative numbers
+val zero = comptime divided(0);                      // error: division by zero
+vector<int32, 2> divided(int32 by) { return cast<vector<int32, 2>>([1, 2]) / [1, by]; }
+
+void main() {
+    var vector<int32, 4> v = [1, 2, 3, 4];
+    vector<int32, 3> three = [1, 2, 3];
+    vector<uint8, 4> small = [1, 2, 3, 4];
+    vector<bool, 4> flags = [true; 4];
+    vector<int32, 2> wrong = [1, 2, 3];              // error: expected a vector<int32, 2>, found a [3]int32
+    _ = v + three;                                   // error: do not mix
+    _ = v + small;                                   // error: do not mix
+    _ = v < v;                                       // error: '<' gives one bool
+    _ = v / 0;                                       // error: this divides by zero
+    _ = v + 1.5;                                     // error: expected an int32, found a number with a fraction
+    _ = v + true;                                    // error: expected an int32, found a bool
+    _ = v << three;                                  // error: do not mix
+    _ = v << 32;                                     // error: must be less than 32
+    _ = 1 << v;                                      // error: do not mix
+    _ = flags + flags;                               // error: '+' does not work on 'vector<bool, 4>'
+    _ = !v;                                          // error: '!' does not work on
+    _ = ~flags;                                      // error: '~' does not work on
+    _ = v[4];                                        // error: this index is outside the vector, which has 4 elements
+    _ = three.w;                                     // error: has no 'w'
+    _ = v.xy;                                        // error: has no 'xy'
+    _ = cast<vector<int32, 3>>(v);                   // error: there is no conversion
+    _ = cast<[4]int64>(v);                           // error: there is no conversion
+    _ = unsafe bitCast<vector<int32, 4>>(small);     // error: have different sizes
+    _ = (v + v)[..];                                 // error: this vector is a temporary value
+    if (v == v) { v.x = 1; }
+    small.x = 1;                                     // error: 'small' is immutable
+    _ = vectors.readVector([1][..], 0);              // error: this array is a temporary
+    if (v) { }                                       // error: a condition is a bool
+}
