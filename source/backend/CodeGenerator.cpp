@@ -2053,10 +2053,37 @@ private:
                       : op == BinaryOperator::Subtract ? isSigned ? ssub_with_overflow : usub_with_overflow
                       : isSigned                       ? smul_with_overflow
                                                        : umul_with_overflow;
+        if (op == BinaryOperator::Multiply && type->is(TypeKind::Vector)) {
+            return multiplyLanes(type, id, left, right, range);
+        }
         Value* pair = builder.CreateBinaryIntrinsic(id, left, right);
         require(builder.CreateNot(builder.CreateExtractValue(pair, 1)), range,
                 std::format("result does not fit in {}", toString(type)));
         return builder.CreateExtractValue(pair, 0);
+    }
+
+    /// LLVM 23 gets a multiplication of long vectors that watches for overflow
+    /// wrong on ARM, when it does not optimize.
+    Value* multiplyLanes(const Type* type, llvm::Intrinsic::ID id, Value* left, Value* right, SourceRange range) {
+        const std::string message = std::format("result does not fit in {}", toString(type));
+        const Type* lane = type->element;
+        if (lane->bits <= 32) {
+            llvm::Type* wide = withLanes(builder.getIntNTy(lane->bits * 2), left);
+            Value* exact = builder.CreateMul(builder.CreateIntCast(left, wide, lane->isSigned),
+                                             builder.CreateIntCast(right, wide, lane->isSigned));
+            Value* result = builder.CreateTrunc(exact, left->getType());
+            require(builder.CreateICmpEQ(builder.CreateIntCast(result, wide, lane->isSigned), exact), range, message);
+            return result;
+        }
+        Value* result = llvm::PoisonValue::get(left->getType());
+        Value* isWrong = builder.getFalse();
+        for (uint64_t i = 0; i < type->length; ++i) {
+            Value* pair = builder.CreateBinaryIntrinsic(id, builder.CreateExtractElement(left, i), builder.CreateExtractElement(right, i));
+            result = builder.CreateInsertElement(result, builder.CreateExtractValue(pair, 0), i);
+            isWrong = builder.CreateOr(isWrong, builder.CreateExtractValue(pair, 1));
+        }
+        require(builder.CreateNot(isWrong), range, message);
+        return result;
     }
 
     Value* division(BinaryOperator op, const Type* type, Value* left, Value* right, SourceRange range) {

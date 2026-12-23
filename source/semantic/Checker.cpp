@@ -6983,9 +6983,9 @@ private:
                 return errorExpr(range);
             }
             if (left->kind == ExprKind::Integer) {
-                const auto count = static_cast<unsigned>(right->integer->getZExtValue());
+                const auto places = static_cast<unsigned>(right->integer->getZExtValue());
                 const APSInt& value = *left->integer;
-                const APSInt result = op == BinaryOperator::ShiftLeft ? value << count : value >> count;
+                const APSInt result = op == BinaryOperator::ShiftLeft ? value << places : value >> places;
                 Expr* expr = integerExpr(result, left->type, range);
                 expr->isUntyped = isLiteral;
                 if (isLiteral && result.getSignificantBits() > 129) {
