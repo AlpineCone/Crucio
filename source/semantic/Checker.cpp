@@ -963,26 +963,36 @@ private:
         return key;
     }
 
-    static int depthOf(const GenericArguments& arguments) {
-        int depth = 0;
-        for (const GenericArgument& argument : arguments) {
-            depth = std::max(depth, argument.type != nullptr ? depthOf(argument.type) : 0);
-        }
-        return depth;
+    /// Whether types are nested deeper than this, or have more parts than are left.
+    static bool isLarge(const GenericArguments& arguments, int depth, int& parts) {
+        return std::ranges::any_of(arguments, [&](const GenericArgument& argument) {
+            return argument.type != nullptr && isLarge(argument.type, depth, parts);
+        });
     }
-    static int depthOf(const Type* type) {
-        int depth = 0;
-        for (; type->element != nullptr; type = type->element) {
-            ++depth;
+    static bool isLarge(const Type* type, int depth, int& parts) {
+        for (; type != nullptr; type = type->element, --depth) {
+            if (depth <= 0 || --parts <= 0) {
+                return true;
+            }
+            const TypeInfo* info = type->is(TypeKind::Struct) ? static_cast<const TypeInfo*>(type->structure)
+                                   : type->is(TypeKind::Enum) ? type->enumeration
+                                                              : type->info;
+            if (info != nullptr && isLarge(info->arguments, depth - 1, parts)) {
+                return true;
+            }
+            if (std::ranges::any_of(type->parameters, [&](const Type* parameter) {
+                    return isLarge(parameter, depth - 1, parts);
+                })) {
+                return true;
+            }
         }
-        const TypeInfo* info = type->is(TypeKind::Struct) ? static_cast<const TypeInfo*>(type->structure)
-                               : type->is(TypeKind::Enum) ? type->enumeration
-                                                          : type->info;
-        return depth + 1 + (info != nullptr ? depthOf(info->arguments) : 0);
+        return false;
     }
-    /// Stops generic code that needs itself with ever larger arguments.
+    /// Stops generic code that needs itself with ever larger arguments. They can
+    /// double each time, as in `T(T)`, and then only their size tells soon enough.
     bool isDeep(const GenericArguments& arguments, SourceRange range, std::string_view name) {
-        if (depthOf(arguments) <= 40) {
+        int parts = 4096;
+        if (!isLarge(arguments, 40, parts)) {
             return false;
         }
         error(range, "'{}' needs itself with ever larger arguments", name);

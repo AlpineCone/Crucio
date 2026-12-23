@@ -24,6 +24,13 @@ struct Endless<T> { ?*Endless<Holder<T>> next; }  // error: 'Endless' needs itse
 void forever<T : Copyable>(T a, int32 n) {
     if (n > 0) { forever(Holder<T> { item = a }, n - 1); } // error: 'forever' needs itself with ever larger arguments
 }
+void wider<T : Copyable>(T a, int32 n) { // These double each time.
+    if (n > 0) { wider(Both<T, T> { a = a, b = a }, n - 1); } // error: 'Both' needs itself with ever larger arguments
+}
+void applied<T>() {
+    applied<T(T)>();                              // error: 'applied' needs itself with ever larger arguments
+}
+struct Both<A, B> { A a; B b; }
 struct Inside<T> { Inside<T> self_; }             // error: 'Inside<T>' would contain itself
 int32 mix<T : Copyable>(T a) { return "x"; }      // error: expected an int32, found a string
 [m]T swapSizes<T : Copyable, usize n, usize m>([n]T a, [m]T b) { return a; } // error: expected a [?]T, found a [?]T
@@ -43,5 +50,7 @@ int32 main() {
     val e = main<int32>();                        // error: 'main' takes no type arguments
     int8 f = good(1000);                          // error: 1000 does not fit
     forever(1, 3);
+    wider(1, 3);
+    applied<int32>();
     return 0;
 }
