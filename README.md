@@ -186,3 +186,19 @@ python tools/compare_parsers.py build/parserTests     # the parser against the g
 - `float128` works on Linux only, because other systems lack the functions that it needs.
 - `--find-races` works on Linux only.
 - Programs for macOS that use its frameworks have to be built on a Mac.
+
+## License
+
+Crucio is under the [Apache License 2.0 with LLVM Exceptions](LICENSE), the license of LLVM and Clang. You may use, change and share it, also in commercial products. Programs that you build with Crucio are yours: the parts of the standard library in them do not ask for a notice. A program for Linux or Windows that was built without the libraries of the system also contains parts of musl or mingw-w64, whose licenses want their notice to come along.
+
+What other people made keeps its own license:
+
+| Part | License |
+| --- | --- |
+| LLVM, Clang and LLD, inside of the compiler | Apache 2.0 with LLVM Exceptions |
+| zlib, zstd and libxml2, inside of the compiler | zlib, BSD and MIT |
+| musl and mingw-w64, for programs that use nothing of the system | MIT, and the licenses in the archives in `runtime` |
+| SDL, in the IDE | zlib |
+| The fonts Inter and JetBrains Mono, in the IDE | SIL Open Font License |
+
+The downloads have the texts of all these licenses in the folder `licenses`.

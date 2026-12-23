@@ -32,6 +32,16 @@ def main():
         licenses.mkdir(parents=True)
         for path in [*(IDE / "source" / "assets").glob("*-license.txt"), IDE / "external" / "SDL-license.txt"]:
             shutil.copy(path, licenses)
+        shutil.copy(IDE.parent / "LICENSE", folder / "LICENSE.txt")
+        # Those of the C libraries that the compiler brings for other systems.
+        for system in ("linux", "windows"):
+            unpacked = pathlib.Path(temporary) / system
+            unpacked.mkdir()
+            subprocess.run(["cmake", "-E", "tar", "xf", IDE.parent / "runtime" / f"{system}.tar.zst"], cwd=unpacked, check=True)
+            for path in [*unpacked.rglob("COPYING*"), *unpacked.rglob("COPYRIGHT*"), *unpacked.rglob("LICENSE*")]:
+                if path.is_file():
+                    name = "-".join(path.relative_to(unpacked).parts)
+                    shutil.copy(path, licenses / f"{system}-{name}")
         # Those of the libraries in the compiler, if the build of CMake said where they are.
         for path in pathlib.Path(os.environ.get("CMAKE_PREFIX_PATH", "nowhere")).glob("LICENSES/*"):
             shutil.copy(path, licenses)
