@@ -79,7 +79,9 @@ def behavior(path, mode):
             return None
         return "does not link: " + built.stderr
     try:
-        result = subprocess.run([path + mode], capture_output=True, timeout=2)
+        # Programs that write files must not meet those of others, or of an earlier run.
+        with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as empty:
+            result = subprocess.run([path + mode], capture_output=True, timeout=2, cwd=empty)
     except subprocess.TimeoutExpired:
         return None
     # The sign of NaN is not defined, and too much recursion depends on the size of the stack frames.
