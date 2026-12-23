@@ -130,6 +130,10 @@ pub char8 toAsciiUppercase(char8 letter)
 // ------------------------------------------------------------ taking apart
 
 /// The text without spaces and ends of lines around it.
+///
+/// ```crucio
+/// expect(texts.trimSpaces("  two words ") == "two words");
+/// ```
 pub string trimSpaces(string text)
 {
     return trimSpacesAtStart(trimSpacesAtEnd(text));
@@ -163,6 +167,15 @@ pub struct SplitText
 }
 
 /// Splits at the first separator, or gives null if there is none.
+///
+/// ```crucio
+/// val parts = texts.splitAtFirst("name=value=more", "=");
+/// if (parts != null)
+/// {
+///     expect(parts.before == "name");
+///     expect(parts.after == "value=more");
+/// }
+/// ```
 pub ?SplitText splitAtFirst(string text, string separator)
 {
     val position = positionOf(text, separator) ?? return null;
@@ -178,6 +191,15 @@ pub ?SplitText splitAtLast(string text, string separator)
 
 /// Gives what is between the separators, for a loop. There is one part more
 /// than there are separators, and parts can be empty.
+///
+/// ```crucio
+/// var total = 0;
+/// for (part in texts.split("1,2,3", ","))
+/// {
+///     total += try texts.readInteger<int32>(part);
+/// }
+/// expect(total == 6);
+/// ```
 pub TextParts split(string text, string separator)
 {
     if (separator.length == 0)
@@ -269,6 +291,16 @@ pub struct TextWords : Iterable<string>
 
 /// Gives each code point. Bytes that are not UTF-8 give the replacement
 /// character U+FFFD.
+///
+/// ```crucio
+/// var count = 0;
+/// for (_ in texts.charactersOf("größer"))
+/// {
+///     count += 1;
+/// }
+/// expect(count == 6);
+/// expect("größer".length == 8);
+/// ```
 pub TextCharacters charactersOf(string text)
 {
     return TextCharacters { remaining = text };
@@ -412,6 +444,12 @@ pub enum NumberError
 }
 
 /// Reads a whole number, such as "-12". All of the text must belong to it.
+///
+/// ```crucio
+/// expect(try texts.readInteger<int32>("-17") == -17);
+/// val small = texts.readInteger<uint8>("300") catch (_) 0;
+/// expect(small == 0);
+/// ```
 pub NumberError!I readInteger<I : Integer>(string text)
 {
     return try readIntegerWithBase<I>(text, 10);
@@ -479,6 +517,10 @@ uint32 valueOfDigit(char8 letter)
 /// Reads a number such as "-1.5", "2" or "6.02e23", and rounds it to the
 /// nearest one that the type holds. It also reads "inf" and "nan", which is how
 /// such values are written.
+///
+/// ```crucio
+/// expect(try texts.readReal<float64>("2.5e3") == 2500.0);
+/// ```
 pub NumberError!R readReal<R : Real>(string text)
 {
     comptime if (sizeOf<R>() > 8)
@@ -823,6 +865,17 @@ struct LongInteger
 // ------------------------------------------------------------ putting together
 
 /// A text that grows. It owns its memory and must be released.
+///
+/// ```crucio
+/// var builder = texts.TextBuilder.create();
+/// defer builder.release();
+/// for (number in 1..4)
+/// {
+///     builder.append("{number}, ");
+/// }
+/// builder.writeText("done");
+/// expect(builder.text() == "1, 2, 3, done");
+/// ```
 pub resource struct TextBuilder : TextWriter
 {
     collections.List<char8> letters;
@@ -923,6 +976,13 @@ pub resource struct TextBuilder : TextWriter
 }
 
 /// Copies of any number of texts. It must be released.
+///
+/// ```crucio
+/// var names = texts.TextList.create();
+/// defer names.release();
+/// names.append("Ada");
+/// expect(names.items()[0] == "Ada");
+/// ```
 pub resource struct TextList
 {
     collections.List<string> copies;

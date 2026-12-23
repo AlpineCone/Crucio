@@ -15,6 +15,7 @@ set(CMAKE_MSVC_RUNTIME_LIBRARY MultiThreaded)
 option(CRUCIO_SANITIZE "Build with the address and undefined-behavior sanitizers" OFF)
 
 add_library(crucioCompiler STATIC
+  source/syntax/Comments.cpp
   source/syntax/Dump.cpp
   source/syntax/Lexer.cpp
   source/syntax/Parser.cpp
@@ -22,6 +23,7 @@ add_library(crucioCompiler STATIC
   source/syntax/Format.cpp
   source/syntax/Walk.cpp
   source/text/Diagnostics.cpp
+  source/text/Markdown.cpp
   source/text/SourceFile.cpp)
 target_include_directories(crucioCompiler PUBLIC source)
 if(MSVC)
@@ -80,6 +82,7 @@ if(LLVMClangStatic_FOUND)
     source/comptime/Interpreter.cpp
     source/driver/Analysis.cpp
     source/driver/Build.cpp
+    source/driver/Documentation.cpp
     source/driver/Packages.cpp
     source/driver/Project.cpp
     source/semantic/Checker.cpp

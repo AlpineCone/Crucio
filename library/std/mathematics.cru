@@ -46,6 +46,10 @@ pub N maximumOf<N : Number>(N first, N second)
 }
 
 /// The number, or the end of the range that it lies outside of.
+///
+/// ```crucio
+/// expect(mathematics.limitToRange(12, 0, 10) == 10);
+/// ```
 pub N limitToRange<N : Number>(N value, N lowest, N highest)
 {
     return if (value < lowest) lowest else if (highest < value) highest else value;
@@ -79,6 +83,11 @@ pub bool isSigned<I : Integer>()
 }
 
 /// Converts to another type, or gives null if the number does not fit there.
+///
+/// ```crucio
+/// expect((mathematics.tryCast<uint8, int32>(200) ?? 0) == 200);
+/// expect(mathematics.tryCast<uint8, int32>(-1) == null);
+/// ```
 pub ?To tryCast<To : Integer, From : Integer>(From value)
 {
     if (value < 0)
@@ -96,6 +105,10 @@ pub ?To tryCast<To : Integer, From : Integer>(From value)
 }
 
 /// The sum, or null if it does not fit.
+///
+/// ```crucio
+/// expect(mathematics.tryAdd<uint8>(200, 100) == null);
+/// ```
 pub ?I tryAdd<I : Integer>(I first, I second)
 {
     val sum = first +% second;
@@ -145,6 +158,11 @@ bool isLowestProduct<I : Integer>(I first, I second)
 }
 
 /// The quotient, rounded down. '/' rounds toward zero.
+///
+/// ```crucio
+/// expect(mathematics.divideRoundingDown(-7, 2) == -4);
+/// expect(-7 / 2 == -3);
+/// ```
 pub I divideRoundingDown<I : Integer>(I dividend, I divisor)
 {
     val quotient = dividend / divisor;

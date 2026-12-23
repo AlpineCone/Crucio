@@ -51,4 +51,6 @@ void main() {
     console.printLine("{level}"); // output: 1
     ?int32 maybe = 5;
     console.printLine("{unsafe bitCast<Pair>(maybe).first}"); // output: 5
+    val real = unsafe bitCast<*void>(4096.0);
+    console.printLine("{unsafe bitCast<float64>(real)}"); // output: 4096.0
 }

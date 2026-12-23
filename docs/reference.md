@@ -1173,7 +1173,30 @@ Project project = Project {
 
 ### 17.5 Documentation
 
-`crucio doc` turns `///` comments into pages. They are written in Markdown, and names in backticks become links. Code samples in them are compiled by `crucio test`. The editor shows the same text on hover.
+`crucio doc` turns the comments of a project into web pages. They have a search, and need no server.
+
+````crucio
+// Everything about plants.
+
+import std.console;
+
+/// Something that grows. See `tallest`.
+///
+/// ```crucio
+/// var plant = plants.Plant { height = 3 };
+/// plant.grow(2);
+/// expect(plant.height == 5);
+/// ```
+pub struct Plant {
+    ...
+}
+````
+
+- `///` comments are written in Markdown and belong to what comes after them. The `//` comment at the start of a file describes the file.
+- Only what is `pub` is on the pages. Names in backticks become links, such as `tallest`, `Plant.height` or `std.console.printLine`.
+- `crucio test` also runs the code samples, which start with ```` ```crucio ````, so they stay correct. `expect` works in them, and the file they are in is imported already. A sample with declarations of its own is only compiled. Samples with any other word, or none, are left alone.
+- The pages go to `build/documentation`, or to the folder after `-o`. The first page shows the `README.md` of the project.
+- `crucio doc plants.cru` does the same for one file and what it imports, and `crucio doc --library` for the standard library. `crucio test --library` runs the samples of the standard library.
 
 ### 17.6 Formatting
 

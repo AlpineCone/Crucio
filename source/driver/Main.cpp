@@ -5,6 +5,7 @@
 
 #ifdef CRUCIO_HAS_BACKEND
 #include "driver/Build.h"
+#include "driver/Documentation.h"
 #endif
 
 #include <iostream>
@@ -25,6 +26,7 @@ constexpr std::string_view usage =
     "  run [name] ...   build a program of the project and run it with the arguments\n"
     "  test [x]         run the tests of the project, or only those with x in their name\n"
     "  check            report errors without building\n"
+    "  doc              write pages with the documentation of the project\n"
     "  create <folder>  make a new project\n"
     "\n"
     "with files:\n"
@@ -32,6 +34,8 @@ constexpr std::string_view usage =
     "  run <files> ...  build a program and run it with the arguments after the Crucio file\n"
     "  test <file> [x]  run the tests in a program, or only those with x in their name\n"
     "  check <files>    report errors without building\n"
+    "  doc <file>       write pages with the documentation of a file and what it imports.\n"
+    "                   With --library, that of the standard library. -o names the folder\n"
 #else
     "  check <files>    report syntax errors\n"
 #endif
@@ -77,6 +81,9 @@ int run(const std::vector<std::string>& arguments) {
         return formatFiles({arguments.begin() + 1, arguments.end()});
     }
 #ifdef CRUCIO_HAS_BACKEND
+    if (command == "doc") {
+        return writeDocumentation({arguments.begin() + 1, arguments.end()});
+    }
     if (command == "create") {
         return createProject({arguments.begin() + 1, arguments.end()});
     }

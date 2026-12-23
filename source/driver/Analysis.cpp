@@ -54,9 +54,17 @@ COptions cOptions(const Options& options) {
 }
 
 bool analyze(const Options& options, Analysis& analysis) {
-    if (!loadModules(options.source, readSource, analysis.set, options.package)) {
+    const FileReader read = [&](const std::string& path, std::string& text) {
+        if (options.testsLibrary && path == options.source) {
+            text = importWholeLibrary();
+            return true;
+        }
+        return readSource(path, text);
+    };
+    if (!loadModules(options.source, read, analysis.set, options.package, options.samples)) {
         return fail("cannot read '" + options.source + "'");
     }
+    analysis.set.modules.front().isSample |= options.testsLibrary; // It uses nothing of what it imports.
     const llvm::Triple triple(tripleOf(options));
     analysis.program.hasFloat128 = triple.isOSLinux();
     analysis.program.target = {.operatingSystem = triple.isOSDarwin() ? "MacOs" : triple.isOSWindows() ? "Windows"

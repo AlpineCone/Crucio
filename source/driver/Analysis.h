@@ -32,7 +32,9 @@ struct Options {
     bool hasFileOptions = false; ///< Whether there is an option that a project has no use for.
     const Package* package = nullptr; ///< Knows where the imports lead. Null without a project.
     TargetOptions target;
-    std::set<std::string> testedFiles; ///< Files whose tests ran already, as a part of another output.
+    SampleSource samples = SampleSource::None; ///< Which code in documentation is a part of the tests.
+    std::set<std::string> testedModules; ///< Modules whose tests ran already, as a part of another output.
+    bool testsLibrary = false; ///< Runs the code in the documentation of the standard library.
     bool hasTests = true; ///< Set by a build with tests.
     bool writesLlvm = false; ///< Instead of code for the machine.
 

@@ -165,6 +165,15 @@ void runShared(*var SharedWork shared)
 /// threads as there are processors, and returns when all calls are done. The
 /// function may use the variables around it, but the calls run at the same
 /// time: each should change only what belongs to its index.
+///
+/// ```crucio
+/// var [100]usize squares = [0; 100];
+/// threads.runForEachIndex(squares.length, void(usize index)
+/// {
+///     squares[index] = index * index;
+/// });
+/// expect(squares[9] == 81);
+/// ```
 pub void runForEachIndex(usize count, capturing void(usize) work)
 {
     val allocator = memory.defaultAllocator();
@@ -330,6 +339,16 @@ pub resource struct Signal
 
 /// A value that only one thread can use at a time. It must stay in its place
 /// like a 'Lock'.
+///
+/// ```crucio
+/// var total = threads.Guarded<usize>.create(0);
+/// defer total.release();
+/// threads.runForEachIndex(10, void(usize index)
+/// {
+///     total.use(void(*var usize sum) { *sum += index; });
+/// });
+/// total.use(void(*var usize sum) { expect(*sum == 45); });
+/// ```
 pub resource struct Guarded<T : Copyable>
 {
     Lock lock;

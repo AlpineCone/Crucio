@@ -2839,7 +2839,7 @@ private:
                 return;
             }
             for (const auto& [name, symbol] : symbolsOf[&item]) {
-                if (symbol.import != nullptr && !symbol.isUsed && !symbol.isPublic) {
+                if (symbol.import != nullptr && !symbol.isUsed && !symbol.isPublic && !item.isSample) {
                     item.diagnostics.warning(symbol.range, std::format("the import '{}' is not used", name),
                                              "remove it");
                 }

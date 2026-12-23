@@ -7,6 +7,15 @@ import std.memory;
 ///
 /// A slice or pointer from a list must not be used after something was added,
 /// because the values may have moved.
+///
+/// ```crucio
+/// var numbers = collections.List<int32>.create();
+/// defer numbers.release();
+/// numbers.append(3);
+/// numbers.appendAll([1, 2]);
+/// collections.sortItems(numbers.mutableItems());
+/// expect(numbers.items() == [1, 2, 3]);
+/// ```
 pub resource struct List<T>
 {
     @escapes []var T storage;
@@ -340,6 +349,19 @@ uint64 hashOfText(string text)
 ///
 /// The keys and values have the order in which they were added, until one is
 /// removed: then the last one takes its place.
+///
+/// ```crucio
+/// var ages = collections.Map<string, int32>.create();
+/// defer ages.release();
+/// ages.set("Ada", 36);
+/// *ages.getOrAdd("Ada", 0) += 1;
+/// val age = ages.pointerTo("Ada");
+/// if (age != null)
+/// {
+///     expect(*age == 37);
+/// }
+/// expect(ages.pointerTo("Grace") == null);
+/// ```
 pub resource struct Map<K : Equatable + Copyable, V>
 {
     List<K> keyList;
@@ -653,6 +675,14 @@ struct Nothing
 ///
 /// The values have the order in which they were added, until one is removed:
 /// then the last one takes its place.
+///
+/// ```crucio
+/// var seen = collections.Set<string>.create();
+/// defer seen.release();
+/// expect(seen.add("apple"));
+/// expect(!seen.add("apple"));
+/// expect(seen.count() == 1);
+/// ```
 pub resource struct Set<T : Equatable + Copyable>
 {
     Map<T, Nothing> map;
@@ -715,6 +745,12 @@ pub resource struct Set<T : Equatable + Copyable>
 // ------------------------------------------------------------ slices
 
 /// Sorts from the lowest to the highest.
+///
+/// ```crucio
+/// var [3]int32 numbers = [3, 1, 2];
+/// collections.sortItems(&var numbers[..]);
+/// expect(numbers[..] == [1, 2, 3]);
+/// ```
 pub void sortItems<T : Ordered>([]var T items)
 {
     sortItemsBy(items, bool(*T first, *T second) { return first.isLessThan(second); });
@@ -722,6 +758,15 @@ pub void sortItems<T : Ordered>([]var T items)
 
 /// Sorts so that no item comes before an earlier one. Items of which neither
 /// comes first keep their order.
+///
+/// ```crucio
+/// var [3]string words = ["pear", "apple", "fig"];
+/// collections.sortItemsBy(&var words[..], bool(*string first, *string second)
+/// {
+///     return first.length < second.length;
+/// });
+/// expect(words[0] == "fig");
+/// ```
 pub void sortItemsBy<T>([]var T items, capturing bool(*T, *T) comesBefore)
 {
     unsafe
@@ -819,6 +864,10 @@ pub ?usize positionOfItem<T : Equatable + Copyable>([]T items, T wanted)
 
 /// Where the wanted item is or would have to be put in sorted items, which
 /// is behind all that come before it.
+///
+/// ```crucio
+/// expect(collections.positionInSortedItems<int32>([10, 20, 30], 25) == 2);
+/// ```
 pub usize positionInSortedItems<T : Ordered>([]T items, T wanted)
 {
     var usize start = 0;

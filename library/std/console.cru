@@ -47,6 +47,11 @@ bool writeFormatted(int32 fileNumber, Format text, string ending)
 }
 
 /// Writes a line to the output of the program.
+///
+/// ```crucio
+/// val name = "Ada";
+/// console.printLine("Hello, {name}! 2 + 2 is {2 + 2}.");
+/// ```
 pub void printLine(Format text)
 {
     _ = writeFormatted(operatingSystem.standardOutput, text, "\n");

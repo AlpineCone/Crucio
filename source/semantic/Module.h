@@ -35,6 +35,7 @@ struct Module {
     Module* testing = nullptr; ///< `std.testing` if it has tests.
     const Package* package = nullptr;
     Module* projects = nullptr; ///< `std.projects` if this is a project file.
+    bool isSample = false; ///< Code in the documentation of another module.
 };
 
 /// Reads a file. Returns false if that is not possible.
@@ -53,9 +54,16 @@ struct ModuleSet {
     std::string render() const;
 };
 
+/// Which modules bring along the code in their documentation, as modules of their own.
+enum class SampleSource { None, Project, Library };
+
 /// Parses a file and everything it imports. The names in an import are folders
 /// and a file below the folder of the first file, or of its package. Returns false if the first
 /// file cannot be read. Errors in the files are in their diagnostics.
-bool loadModules(const std::string& path, const FileReader& read, ModuleSet& set, const Package* package = nullptr);
+bool loadModules(const std::string& path, const FileReader& read, ModuleSet& set, const Package* package = nullptr,
+                 SampleSource samples = SampleSource::None);
+
+/// The text of a file that imports the whole standard library.
+std::string importWholeLibrary();
 
 } // namespace crucio

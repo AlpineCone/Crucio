@@ -410,6 +410,17 @@ void checkAtEnd()
 }
 
 /// Memory that is released all at once. Allocating is very fast.
+///
+/// ```crucio
+/// import std.collections;
+///
+/// var arena = memory.ArenaAllocator.create();
+/// defer arena.release();
+/// var numbers = collections.List<int32>.createWithAllocator(&var arena);
+/// numbers.append(1);
+/// expect(numbers.count() == 1);
+/// numbers.release();
+/// ```
 pub resource struct ArenaAllocator : Allocator
 {
     *var Allocator source;

@@ -470,6 +470,14 @@ pub FileError!void writeBinaryFile(string path, []uint8 bytes)
 }
 
 /// The same for a text.
+///
+/// ```crucio
+/// try files.writeTextFile("greeting.txt", "Hello");
+/// defer files.deleteFile("greeting.txt") catch (_) {};
+/// val greeting = try files.readTextFile("greeting.txt");
+/// defer greeting.release();
+/// expect(greeting.text() == "Hello");
+/// ```
 pub FileError!void writeTextFile(string path, string text)
 {
     try writeBinaryFile(path, texts.bytesOf(text));
@@ -916,6 +924,10 @@ usize startOfName(string path)
 }
 
 /// The last part of a path, such as "c.txt" of "a/b/c.txt".
+///
+/// ```crucio
+/// expect(files.fileNameOf("photos/2026/sea.jpg") == "sea.jpg");
+/// ```
 pub string fileNameOf(string path)
 {
     return path[startOfName(path)..];
@@ -936,6 +948,10 @@ pub string folderOf(string path)
 
 /// What follows the last point in the name, such as "txt". It is empty if
 /// there is none, and for names such as ".settings".
+///
+/// ```crucio
+/// expect(files.extensionOf("photos/2026/sea.jpg") == "jpg");
+/// ```
 pub string extensionOf(string path)
 {
     val name = fileNameOf(path);
@@ -961,6 +977,16 @@ pub bool isAbsolutePath(string path)
 }
 
 /// Adds another part to a path, with a separator where one is missing.
+///
+/// ```crucio
+/// import std.texts;
+///
+/// var path = texts.TextBuilder.create();
+/// defer path.release();
+/// files.appendPath(&var path, "photos");
+/// files.appendPath(&var path, "sea.jpg");
+/// expect(files.fileNameOf(path.text()) == "sea.jpg");
+/// ```
 pub void appendPath(*var texts.TextBuilder path, string part)
 {
     val soFar = path.text();

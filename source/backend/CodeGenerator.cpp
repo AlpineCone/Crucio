@@ -2691,7 +2691,13 @@ private:
             Value* pointer = builder.CreateInsertValue(llvm::PoisonValue::get(type), value, 0);
             return builder.CreateInsertValue(pointer, defineTable(*expr->table), 1);
         }
-        case Conversion::Reinterpret: return builder.CreateBitOrPointerCast(value, type);
+        case Conversion::Reinterpret:
+            if (value->getType()->isPointerTy() != type->isPointerTy()) {
+                // LLVM only knows this step for whole numbers.
+                llvm::Type* number = builder.getIntNTy(static_cast<unsigned>(module->getDataLayout().getPointerSizeInBits()));
+                value = value->getType()->isPointerTy() ? builder.CreatePtrToInt(value, number) : builder.CreateBitCast(value, number);
+            }
+            return builder.CreateBitOrPointerCast(value, type);
         case Conversion::Unwrap: return unwrap(value, from);
         case Conversion::Wrap: {
             if (to->isNullable()) {

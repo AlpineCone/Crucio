@@ -74,6 +74,10 @@ bool parseOptions(const std::vector<std::string>& arguments, bool runs, Options&
             options.isSelfContained = true;
             continue;
         }
+        if (argument == "--library" && options.target.runsTests) {
+            options.testsLibrary = true;
+            continue;
+        }
         if (argument == "--emit-llvm" && !runs) {
             options.writesLlvm = true;
             options.hasFileOptions = true;
@@ -135,6 +139,12 @@ bool parseOptions(const std::vector<std::string>& arguments, bool runs, Options&
         } else if (value != "executable") {
             return fail("the kind is executable, static-library, shared-library or object, not '" + value + "'");
         }
+    }
+    if (options.testsLibrary) {
+        if (!options.source.empty() || !options.projectFolder.empty()) {
+            return fail("'--library' is for the standard library alone");
+        }
+        options.source = "library.cru";
     }
     if (options.source.empty()) {
         if (options.hasFileOptions || !options.cSources.empty() || !options.objects.empty()) {
@@ -209,6 +219,9 @@ std::string defaultHeader(const std::string& output, const llvm::Triple& triple)
     return std::string(path);
 }
 
+/// A name for the module of a test that is the same in all outputs.
+std::string testedName(const Function* test) { return test->file->path() + " " + test->module->name; }
+
 /// Builds one program. `options.output` must be set.
 bool compile(Options& options) {
     Analysis analysis;
@@ -217,9 +230,9 @@ bool compile(Options& options) {
     }
     if (options.target.runsTests) {
         std::vector<Function*>& tests = analysis.program.tests;
-        std::erase_if(tests, [&](const Function* one) { return options.testedFiles.contains(one->file->path()); });
+        std::erase_if(tests, [&](const Function* one) { return options.testedModules.contains(testedName(one)); });
         for (const Function* one : tests) {
-            options.testedFiles.insert(one->file->path());
+            options.testedModules.insert(testedName(one));
         }
         options.hasTests = !tests.empty();
         if (!options.hasTests) {
@@ -579,6 +592,7 @@ std::optional<TestCount> runTests(Options& options) {
 
 int test(const std::vector<std::string>& arguments) {
     Options options;
+    options.target.runsTests = true;
     if (!parseOptions(arguments, true, options)) {
         return 2;
     }
@@ -586,10 +600,10 @@ int test(const std::vector<std::string>& arguments) {
         fail("there can be only one part of the names of the tests to run");
         return 2;
     }
-    options.target.runsTests = true;
+    options.samples = options.testsLibrary ? SampleSource::Library : SampleSource::Project;
     std::vector<Options> programs = {options};
     ProjectGraph graph;
-    if (options.source.empty()) {
+    if (options.source.empty() && !options.testsLibrary) {
         if (!openProject(options, options.target, graph)) {
             return 1;
         }
@@ -601,12 +615,12 @@ int test(const std::vector<std::string>& arguments) {
     TestCount all;
     std::set<std::string> done;
     for (Options& program : programs) {
-        program.testedFiles = std::move(done);
+        program.testedModules = std::move(done);
         const std::optional<TestCount> count = runTests(program);
         if (!count) {
             return 1;
         }
-        done = std::move(program.testedFiles);
+        done = std::move(program.testedModules);
         all.good += count->good;
         all.bad += count->bad;
     }

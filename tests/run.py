@@ -333,6 +333,11 @@ def header():
 
 def main():
     jobs = {}
+    if options:
+        # Makes the libraries for all others, which would all do that at once.
+        with tempfile.TemporaryDirectory() as folder:
+            subprocess.run([compiler, "build", *options, "-o", os.path.join(folder, "first"), str(TESTS / "programs/basics.cru")],
+                           capture_output=True, timeout=600)
     with concurrent.futures.ThreadPoolExecutor(os.cpu_count()) as pool:
         for path in sorted((TESTS / "programs").glob("*.cru")):
             text = path.read_text()

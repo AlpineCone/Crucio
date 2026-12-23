@@ -1,6 +1,7 @@
 #include "semantic/Module.h"
 
 #include "Library.h"
+#include "syntax/Comments.h"
 
 #include <algorithm>
 #include <filesystem>
@@ -54,7 +55,7 @@ public:
     void loadProjects(Module& module) { module.projects = library("std.projects"); }
 
     /// Goes on until the imports of every module are loaded.
-    void loadImports() {
+    void loadImports(SampleSource samples, const Package* project) {
         for (size_t i = 0; i < set.modules.size(); ++i) {
             Module& module = set.modules[i];
             for (const Node* item : module.tree.items) {
@@ -64,6 +65,15 @@ public:
                     module.imports[header] = findHeader(module, *header);
                 } else if (as<TestDecl>(item) != nullptr) {
                     module.testing = library("std.testing");
+                }
+            }
+            const bool hasSamples = samples == SampleSource::Library   ? module.isLibrary && module.name.starts_with("std.")
+                                    : samples == SampleSource::Project ? !module.isLibrary && module.package == project
+                                                                       : false;
+            if (hasSamples && !module.isSample && !module.hasSyntaxErrors) {
+                for (Sample& sample : findSamples(module.tree, module.name)) {
+                    const std::string name = std::format("{}.sample{}", module.name, sample.line);
+                    add(name, module.file->path(), std::move(sample.text), module.package).isSample = true;
                 }
             }
         }
@@ -166,7 +176,7 @@ private:
 
 } // namespace
 
-bool loadModules(const std::string& path, const FileReader& read, ModuleSet& set, const Package* package) {
+bool loadModules(const std::string& path, const FileReader& read, ModuleSet& set, const Package* package, SampleSource samples) {
     const std::filesystem::path file(path);
     if (package == nullptr) {
         package = &set.own;
@@ -188,8 +198,18 @@ bool loadModules(const std::string& path, const FileReader& read, ModuleSet& set
     if (file.filename() == "project.cru") {
         loader.loadProjects(*main);
     }
-    loader.loadImports();
+    loader.loadImports(samples, package);
     return true;
+}
+
+std::string importWholeLibrary() {
+    std::string text;
+    for (const LibraryModule* each = libraryModules; each->name != nullptr; ++each) {
+        if (std::string_view(each->name).starts_with("std.")) {
+            text += std::format("import {};\n", each->name);
+        }
+    }
+    return text;
 }
 
 } // namespace crucio
