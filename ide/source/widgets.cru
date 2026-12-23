@@ -243,7 +243,7 @@ pub resource struct Interface
         var fill = look.fill;
         if (touch.isOver && look.isEnabled)
         {
-            fill = if (look.isStrong) theme.accentHovered else if (touch.isHeld) theme.selected else theme.hovered;
+            fill = if (look.isStrong) (if (look.fill == theme.accent) theme.accentHovered else look.fill) else if (touch.isHeld) theme.selected else theme.hovered;
             self.mouseShape = .Hand;
         }
         if (!look.isEnabled && look.isStrong)

@@ -722,6 +722,42 @@ pub FileError!void deleteEmptyFolder(string path)
     }
 }
 
+/// Deletes a folder and everything in it, for good. A link to another place is
+/// deleted, but not what it leads to. If something cannot be deleted, this
+/// stops there, and what is gone by then stays gone.
+pub FileError!void deleteFolderWithContents(string path)
+{
+    val contents = try readFolder(path);
+    defer contents.release();
+    for (*entry in contents.entries())
+    {
+        var inner = texts.TextBuilder.create();
+        defer inner.release();
+        inner.writeText(path);
+        appendPath(&var inner, entry.name);
+        // In this order, links are gone before anybody follows them.
+        if (!canDelete(inner.text()))
+        {
+            if (entry.kind != .Folder)
+            {
+                try deleteFile(inner.text()); // Says what is wrong.
+            }
+            try deleteFolderWithContents(inner.text());
+        }
+    }
+    try deleteEmptyFolder(path);
+}
+
+/// Deletes a file, a link or an empty folder, if that works.
+bool canDelete(string path)
+{
+    deleteFile(path) catch (_)
+    {
+        deleteEmptyFolder(path) catch (_) return false;
+    };
+    return true;
+}
+
 /// The folder that paths start from if they do not say otherwise. The text
 /// must be released.
 pub FileError!texts.TextBuilder currentFolder()

@@ -106,6 +106,16 @@ pub resource struct FileTree
         }
     }
 
+    /// Opens a folder in the list, so that people see what is new in it.
+    pub void showInside(*var self, string path)
+    {
+        if (path != self.folder.text() && files.isFolder(path) && !self.isOpenFolder(path))
+        {
+            self.openFolders.append(path);
+        }
+        self.refresh();
+    }
+
     pub void toggle(*var self, string path)
     {
         var remaining = texts.TextList.create();

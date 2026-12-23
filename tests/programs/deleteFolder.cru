@@ -1,0 +1,14 @@
+// A folder with everything in it.
+import std.console;
+import std.files;
+
+!void main()
+{
+    try files.createFolders("crucioDeleted/a/b");
+    try files.writeTextFile("crucioDeleted/a/b/c.txt", "text");
+    try files.writeTextFile("crucioDeleted/d.txt", "text");
+    try files.deleteFolderWithContents("crucioDeleted");
+    val isThere = files.exists("crucioDeleted");
+    console.printLine("{isThere}"); // prints: false
+    files.deleteFolderWithContents("crucioDeleted") catch (problem) { console.printLine("{problem}"); }; // prints: it does not exist
+}

@@ -9,4 +9,4 @@ Project project = Project
     frameworks = ["Cocoa", "Carbon", "CoreVideo", "IOKit", "Metal", "QuartzCore", "UniformTypeIdentifiers"],
 };
 
-[]string windowsLibraries = ["gdi32", "winmm", "imm32", "ole32", "oleaut32", "version", "uuid", "setupapi", "cfgmgr32"];
+[]string windowsLibraries = ["shell32", "gdi32", "winmm", "imm32", "ole32", "oleaut32", "version", "uuid", "setupapi", "cfgmgr32"];

@@ -1,0 +1,384 @@
+// Where people choose a folder, and put things in order on the way.
+
+import std.files;
+import std.mathematics;
+import std.texts;
+import areas;
+import documents;
+import icons;
+import theme;
+import widgets;
+import workbench;
+import c "SDL3/SDL.h" as sdl;
+
+/// What happens to one of the files and folders.
+enum Work
+{
+    None,
+    NewFolder,
+    NewFile,
+    Rename,
+    Delete,
+    DeleteForGood, // The trash did not take it.
+}
+
+/// What was clicked in a frame.
+enum Choice
+{
+    Nothing,
+    Enter,
+    Rename,
+    Delete,
+}
+
+float32 rowHeight = 28;
+
+pub resource struct FolderBrowser
+{
+    float32 scroll = 0;
+    Work work = .None;
+    /// The name of what is renamed or deleted.
+    texts.TextBuilder subject;
+    documents.Document newName;
+    bool wantsFocus = false;
+
+    pub Self create()
+    {
+        return Self { subject = texts.TextBuilder.create(), newName = documents.Document.create("", "") };
+    }
+
+    pub void release(self)
+    {
+        self.subject.release();
+        self.newName.release();
+    }
+
+    /// Whether the keys belong to a name in the list.
+    pub bool isTyping(*self, *widgets.Interface ui)
+    {
+        return ui.focused == widgets.widgetNumber("browsedName") && self.work != .None;
+    }
+
+    void start(*var self, Work work, string subject, string name)
+    {
+        self.work = work;
+        self.subject.clear();
+        self.subject.writeText(subject);
+        self.newName.selectAll();
+        self.newName.insert(name);
+        // Only the part before the ending is chosen, because that is what people change.
+        self.newName.moveTo(0, false);
+        self.newName.moveTo(if (work == .Rename) files.withoutExtension(name).length else name.length, true);
+        self.wantsFocus = true;
+        if (work == .NewFolder || work == .NewFile)
+        {
+            self.scroll = 0;
+        }
+    }
+
+    void stop(*var self, *var widgets.Interface ui)
+    {
+        self.work = .None;
+        ui.focused = 0;
+    }
+
+    /// Shows the folders and files in 'bench.browsedFolder'. A click on a folder leads into it.
+    pub void show(*var self, *var widgets.Interface ui, *var workbench.Workbench bench, areas.Area area)
+    {
+        var rest = area;
+        var chosen = texts.TextBuilder.create();
+        defer chosen.release();
+        self.showHead(ui, bench, rest.cutTop(32), &var chosen);
+        _ = rest.cutTop(4);
+        val foot = rest.cutBottom(22);
+        ui.canvas.outline(rest, 6, theme.border, theme.background);
+        rest = rest.inside(4);
+        if (self.work != .None && ui.takeKey(sdl.SDLK_ESCAPE))
+        {
+            self.stop(ui);
+        }
+        self.showRows(ui, bench, rest, &var chosen);
+        showMessage(ui, bench, foot);
+        if (chosen.length() > 0)
+        {
+            bench.browsedFolder.clear();
+            bench.browsedFolder.writeText(chosen.text());
+            self.scroll = 0;
+            self.stop(ui);
+        }
+    }
+
+    void showHead(*var self, *var widgets.Interface ui, *var workbench.Workbench bench, areas.Area area, *var texts.TextBuilder chosen)
+    {
+        var head = area;
+        if (ui.button(widgets.widgetNumber("browserNewFile"), areas.inMiddle(head.cutRight(ui.buttonWidth("New file", true)), 26), .NewFile, "New file", widgets.ButtonLook.solid()))
+        {
+            self.start(.NewFile, "", "");
+        }
+        _ = head.cutRight(6);
+        if (ui.button(widgets.widgetNumber("browserNewFolder"), areas.inMiddle(head.cutRight(ui.buttonWidth("New folder", true)), 26), .NewFolder, "New folder", widgets.ButtonLook.solid()))
+        {
+            self.start(.NewFolder, "", "");
+        }
+        _ = head.cutRight(6);
+        val parent = files.folderOf(bench.browsedFolder.text());
+        if (ui.button(widgets.widgetNumber("folderUp"), areas.inMiddle(head.cutLeft(64), 26), .Undo, "Up", widgets.ButtonLook.solid()))
+        {
+            chosen.writeText(parent);
+            if (texts.endsWith(parent, ":"))
+            {
+                chosen.writeText("/");
+            }
+        }
+        _ = head.cutLeft(6);
+        var letters = ['\0'; 26];
+        val drives = workbench.drives(&var letters);
+        for (i in 0..drives.length)
+        {
+            val drive = [drives[i], ':'];
+            if (ui.button(widgets.widgetNumber("drive", i), areas.inMiddle(head.cutLeft(34), 26), null, drive[..], widgets.ButtonLook.solid()))
+            {
+                chosen.append("{drive[..]}/");
+            }
+            _ = head.cutLeft(4);
+        }
+        // The end of a long path says more than its start.
+        var path = bench.browsedFolder.text();
+        var isCut = false;
+        while (ui.canvas.widthOf(path, .Text, theme.textSize) > head.width - 16)
+        {
+            val next = texts.positionOf(path[1..], "/") ?? break;
+            path = path[next + 1..];
+            isCut = true;
+        }
+        if (isCut)
+        {
+            _ = ui.canvas.write(head.cutLeft(14), "…", .Text, theme.textSize, theme.weakText);
+        }
+        _ = ui.canvas.write(head, path, .Text, theme.textSize, theme.text);
+    }
+
+    void showRows(*var self, *var widgets.Interface ui, *var workbench.Workbench bench, areas.Area area, *var texts.TextBuilder chosen)
+    {
+        var rest = area;
+        val contents = files.readFolder(bench.browsedFolder.text()) catch (_)
+        {
+            _ = ui.canvas.write(rest.cutTop(rowHeight), "  This folder cannot be read.", .Text, theme.textSize, theme.weakText);
+            return;
+        };
+        defer contents.release();
+        val isNew = self.work == .NewFolder || self.work == .NewFile;
+        var usize count = if (isNew) 1 else 0;
+        for (*entry in contents.entries())
+        {
+            count += if (isShown(entry)) 1 else 0;
+        }
+        val whole = cast<float32>(count) * rowHeight;
+        if (ui.isOver(rest))
+        {
+            self.scroll -= ui.wheel * 3 * rowHeight;
+        }
+        self.scroll = mathematics.limitToRange(self.scroll, 0, areas.positive(whole - rest.height));
+        val bar = rest.cutRight(12);
+        self.scroll = ui.scrollBar(widgets.widgetNumber("browseScroll"), bar, self.scroll, rest.height, whole);
+        if (count == 0)
+        {
+            _ = ui.canvas.write(areas.Area { x = rest.x + 10, y = rest.y + 2, width = rest.width, height = rowHeight }, "This folder is empty.", .Text, theme.textSize, theme.weakText);
+        }
+        ui.canvas.limitTo(rest);
+        defer ui.canvas.limitTo(null);
+        var usize index = 0;
+        if (isNew)
+        {
+            self.showNameField(ui, bench, self.rowAt(rest, 0), if (self.work == .NewFolder) .Folder else .File);
+            index = 1;
+        }
+        // Folders come first, as in the list of the project.
+        for (wantsFolders in [true, false])
+        {
+            for (*entry in contents.entries())
+            {
+                val isFolder = entry.kind == .Folder;
+                if (!isShown(entry) || isFolder != wantsFolders)
+                {
+                    continue;
+                }
+                val row = self.rowAt(rest, index);
+                index += 1;
+                if (row.bottom() < rest.y || row.y > rest.bottom())
+                {
+                    continue;
+                }
+                val isSubject = entry.name == self.subject.text();
+                if (isSubject && self.work == .Rename)
+                {
+                    self.showNameField(ui, bench, row, if (isFolder) .Folder else .File);
+                }
+                else if (isSubject && (self.work == .Delete || self.work == .DeleteForGood))
+                {
+                    self.showQuestion(ui, bench, row, entry.name);
+                }
+                else
+                {
+                    switch (showRow(ui, index, row, rest, entry.name, isFolder))
+                    {
+                        .Nothing => {},
+                        .Enter =>
+                        {
+                            chosen.writeText(bench.browsedFolder.text());
+                            files.appendPath(chosen, entry.name);
+                        }
+                        .Rename => self.start(.Rename, entry.name, entry.name),
+                        .Delete => self.start(.Delete, entry.name, ""),
+                    }
+                }
+            }
+        }
+    }
+
+    areas.Area rowAt(*self, areas.Area area, usize index)
+    {
+        return areas.Area { x = area.x, y = area.y + cast<float32>(index) * rowHeight - self.scroll, width = area.width, height = rowHeight };
+    }
+
+    /// The name of something new, or a new name.
+    void showNameField(*var self, *var widgets.Interface ui, *var workbench.Workbench bench, areas.Area area, icons.Icon icon)
+    {
+        var row = area;
+        ui.canvas.drawIcon(row.cutLeft(30), icon, 15, theme.accent);
+        val number = widgets.widgetNumber("browsedName");
+        if (self.wantsFocus)
+        {
+            ui.focused = number;
+            self.wantsFocus = false;
+        }
+        val isCanceled = ui.button(widgets.widgetNumber("browsedCancel"), areas.inMiddle(row.cutRight(28), 24), .Close, "", widgets.ButtonLook { iconSize = 13, color = theme.weakText, hint = "Cancel" });
+        val isAccepted = ui.button(widgets.widgetNumber("browsedAccept"), areas.inMiddle(row.cutRight(28), 24), .Check, "", widgets.ButtonLook { iconSize = 14, color = theme.good, hint = "Done" });
+        _ = row.cutRight(4);
+        val placeholder = if (self.work == .NewFolder) "Name of the folder" else if (self.work == .NewFile) "Name of the file" else "New name";
+        val isDone = ui.textField(number, areas.inMiddle(row, 24), &var self.newName, placeholder);
+        if (isCanceled)
+        {
+            self.stop(ui);
+        }
+        else if (isDone || isAccepted)
+        {
+            self.finish(ui, bench);
+        }
+    }
+
+    void finish(*var self, *var widgets.Interface ui, *var workbench.Workbench bench)
+    {
+        val name = texts.trimSpaces(self.newName.text());
+        var path = texts.TextBuilder.create();
+        defer path.release();
+        path.writeText(bench.browsedFolder.text());
+        files.appendPath(&var path, if (self.work == .Rename) self.subject.text() else name);
+        if (name.length == 0)
+        {
+            self.stop(ui);
+        }
+        else if (!workbench.isGoodName(name))
+        {
+            bench.say("This name is not possible.");
+        }
+        else if (if (self.work == .Rename) bench.renamePath(path.text(), name) else bench.createPath(path.text(), self.work == .NewFolder))
+        {
+            self.stop(ui);
+        }
+    }
+
+    /// Asks before something is deleted, right where it is.
+    void showQuestion(*var self, *var widgets.Interface ui, *var workbench.Workbench bench, areas.Area area, string name)
+    {
+        var row = area;
+        val isForGood = self.work == .DeleteForGood;
+        ui.canvas.fillRound(row, 4, theme.raised);
+        _ = row.cutRight(4);
+        var strong = widgets.ButtonLook.strong();
+        strong.fill = theme.bad;
+        val action = if (isForGood) "Delete for good" else "Move to the trash";
+        val isAccepted = ui.button(widgets.widgetNumber("browsedDelete"), areas.inMiddle(row.cutRight(ui.buttonWidth(action, false)), 23), null, action, strong);
+        _ = row.cutRight(6);
+        val isCanceled = ui.button(widgets.widgetNumber("browsedKeep"), areas.inMiddle(row.cutRight(ui.buttonWidth("Keep", false)), 23), null, "Keep", widgets.ButtonLook.solid());
+        ui.canvas.drawIcon(row.cutLeft(30), .Trash, 15, theme.bad);
+        var text = texts.TextBuilder.create();
+        defer text.release();
+        text.writeText(name);
+        text.writeText(if (isForGood) ": the trash cannot take it" else "");
+        _ = ui.canvas.write(row, text.text(), .Text, theme.textSize, theme.text);
+        if (isCanceled)
+        {
+            self.stop(ui);
+        }
+        else if (isAccepted)
+        {
+            var path = texts.TextBuilder.create();
+            defer path.release();
+            path.writeText(bench.browsedFolder.text());
+            files.appendPath(&var path, name);
+            if (bench.deletePath(path.text(), isForGood))
+            {
+                self.stop(ui);
+            }
+            else if (isForGood)
+            {
+                bench.say("Not everything in there can be deleted. Is another program using it?");
+                self.stop(ui);
+            }
+            else
+            {
+                self.work = .DeleteForGood;
+            }
+        }
+    }
+}
+
+bool isShown(*files.FolderEntry entry)
+{
+    return !texts.startsWith(entry.name, ".");
+}
+
+Choice showRow(*var widgets.Interface ui, usize index, areas.Area area, areas.Area limit, string name, bool isFolder)
+{
+    var row = area;
+    var choice = Choice.Nothing;
+    if (ui.isOver(row.sharedWith(limit)))
+    {
+        ui.canvas.fillRound(row, 4, theme.bar);
+        // The buttons are only there where the mouse is, so the list stays calm.
+        if (ui.button(widgets.widgetNumber("browsedTrash", index), areas.inMiddle(row.cutRight(28), 24), .Trash, "", widgets.ButtonLook { iconSize = 14, color = theme.weakText, hint = "Delete" }))
+        {
+            choice = .Delete;
+        }
+        if (ui.button(widgets.widgetNumber("browsedRename", index), areas.inMiddle(row.cutRight(28), 24), .Rename, "", widgets.ButtonLook { iconSize = 14, color = theme.weakText, hint = "Rename" }))
+        {
+            choice = .Rename;
+        }
+        if (isFolder)
+        {
+            val touch = ui.touch(widgets.widgetNumber("folder", index), row.sharedWith(limit));
+            if (touch.isOver)
+            {
+                ui.mouseShape = .Hand;
+            }
+            if (touch.isClicked)
+            {
+                choice = .Enter;
+            }
+        }
+    }
+    ui.canvas.drawIcon(row.cutLeft(30), if (isFolder) .Folder else .File, 15, if (isFolder) theme.accent else theme.faintText);
+    _ = ui.canvas.write(row, name, .Text, theme.textSize, if (isFolder) theme.text else theme.weakText);
+    return choice;
+}
+
+/// Says below the list what did not work.
+void showMessage(*var widgets.Interface ui, *workbench.Workbench bench, areas.Area area)
+{
+    val text = bench.status.text();
+    if (text.length > 0 && ui.now < bench.statusEnd || bench.statusEnd == 0 && text.length > 0)
+    {
+        _ = ui.canvas.write(areas.Area { x = area.x + 4, y = area.y + 2, width = area.width - 8, height = area.height }, text, .Text, theme.smallSize, theme.warning);
+    }
+}

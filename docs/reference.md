@@ -874,7 +874,7 @@ files.FileError!usize countLines(string path)
 | `FileWriter.forFile(&var file)` | Collects small pieces of text. `append("{x}")` adds one, and `finish()` at the end tells whether writing worked |
 | `informationAbout(path)`, `exists`, `isFile`, `isFolder` | The `kind`, the `size`, and when it was `changedAt` |
 | `readFolder(path)` | What is in a folder, sorted, with a `name` and `kind` for each of the `entries()` |
-| `createFolder`, `createFolders`, `deleteEmptyFolder`, `deleteFile`, `move`, `copyFile`, `currentFolder` | |
+| `createFolder`, `createFolders`, `deleteEmptyFolder`, `deleteFolderWithContents`, `deleteFile`, `move`, `copyFile`, `currentFolder` | |
 | `fileNameOf`, `folderOf`, `extensionOf`, `withoutExtension`, `isAbsolutePath`, `appendPath` | Work with paths as text |
 
 - Paths are UTF-8 on every system, `/` separates their parts, and they have less than 4096 bytes.

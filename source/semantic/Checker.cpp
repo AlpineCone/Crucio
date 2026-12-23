@@ -3112,6 +3112,19 @@ private:
         }
     }
 
+    /// Whether a name stands before a dot anywhere, also in code for other systems that was left out.
+    static bool isMentioned(const Module& module, std::string_view name) {
+        const auto& tokens = module.tree.source.tokens;
+        for (size_t i = 1; i < tokens.size(); ++i) {
+            // The end of 'import std.name.other;' does not count.
+            if (tokens[i].kind == TokenKind::Dot && module.file->text(tokens[i - 1].range) == name &&
+                (i < 2 || (tokens[i - 2].kind != TokenKind::Dot && tokens[i - 2].kind != TokenKind::Import))) {
+                return true;
+            }
+        }
+        return false;
+    }
+
     void reportUnusedImports() {
         for (Module& item : set.modules) {
             // With an error somewhere, the use may just not have been reached.
@@ -3119,7 +3132,7 @@ private:
                 return;
             }
             for (const auto& [name, symbol] : symbolsOf[&item]) {
-                if (symbol.import != nullptr && !symbol.isUsed && !symbol.isPublic && !item.isSample) {
+                if (symbol.import != nullptr && !symbol.isUsed && !symbol.isPublic && !item.isSample && !isMentioned(item, name)) {
                     item.diagnostics.warning(symbol.range, std::format("the import '{}' is not used", name),
                                              "remove it");
                 }

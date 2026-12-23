@@ -11,6 +11,7 @@ import commands;
 import documents;
 import editor;
 import explanations;
+import folderBrowser;
 import goToPage;
 import options;
 import search;
@@ -27,7 +28,6 @@ pub resource struct Window
 {
     float32 filesScroll = 0;
     float32 bottomScroll = 0;
-    float32 browseScroll = 0;
     usize seenOutput = 0;
     ?commands.MenuKind menu = null;
     float32 menuX = 0;
@@ -48,6 +48,7 @@ pub resource struct Window
     explanations.Explanation problem; // What is wrong with what the mouse rests on.
     settingsPage.SettingsPage settings;
     goToPage.GoToPage goTo;
+    folderBrowser.FolderBrowser browser;
     int64 searchedVersion = 0;
     // Where the call was asked about the last time.
     usize callCursor = 0;
@@ -55,7 +56,7 @@ pub resource struct Window
 
     pub Self create()
     {
-        return Self { input = documents.Document.create("", ""), problem = explanations.Explanation.create(), settings = settingsPage.SettingsPage.create(), goTo = goToPage.GoToPage.create() };
+        return Self { input = documents.Document.create("", ""), problem = explanations.Explanation.create(), settings = settingsPage.SettingsPage.create(), goTo = goToPage.GoToPage.create(), browser = folderBrowser.FolderBrowser.create() };
     }
 
     pub void release(self)
@@ -64,6 +65,7 @@ pub resource struct Window
         self.problem.release();
         self.settings.release();
         self.goTo.release();
+        self.browser.release();
     }
 }
 
@@ -84,7 +86,7 @@ pub void showWindow(*var Window window, *var widgets.Interface ui, *var workbenc
         {
             ui.focused = widgets.widgetNumber("goTo");
         }
-        else if (bench.dialog != .Settings || ui.focused == 0)
+        else if (bench.dialog != .Settings && !window.browser.isTyping(ui) || ui.focused == 0)
         {
             ui.focused = widgets.widgetNumber("dialog");
         }
@@ -243,7 +245,7 @@ void showTopBar(*var Window window, *var widgets.Interface ui, *var workbench.Wo
     for (kind in [commands.MenuKind.File, .Edit, .Code, .View, .Run, .Help])
     {
         val title = commands.titleOf(kind);
-        val place = inMiddle(bar.cutLeft(ui.canvas.widthOf(title, .Text, theme.textSize) + 20), 28);
+        val place = areas.inMiddle(bar.cutLeft(ui.canvas.widthOf(title, .Text, theme.textSize) + 20), 28);
         val number = widgets.widgetNumber(title);
         val isOpen = window.menu == kind;
         var look = widgets.ButtonLook {};
@@ -253,7 +255,7 @@ void showTopBar(*var Window window, *var widgets.Interface ui, *var workbench.Wo
         }
         val isClicked = ui.button(number, place, null, title, look);
         // With one menu open, the mouse only has to move to the next one.
-        val isBar = window.menu != null && window.menu != .InCode && window.menu != .InFiles;
+        val isBar = window.menu != null && window.menu != .InCode && window.menu != .InFiles && window.menu != .InFolder;
         if (isClicked && !isOpen || isBar && !isOpen && place.contains(ui.mouseX, ui.mouseY))
         {
             window.menu = kind;
@@ -273,7 +275,7 @@ void showTopBar(*var Window window, *var widgets.Interface ui, *var workbench.Wo
         var look = widgets.ButtonLook.solid();
         look.iconColor = theme.bad;
         look.hint = "Stop the program";
-        if (ui.button(widgets.widgetNumber("stop"), inMiddle(bar.cutRight(ui.buttonWidth("Stop", true)), 28), .Stop, "Stop", look))
+        if (ui.button(widgets.widgetNumber("stop"), areas.inMiddle(bar.cutRight(ui.buttonWidth("Stop", true)), 28), .Stop, "Stop", look))
         {
             bench.execute(.Stop);
         }
@@ -283,7 +285,7 @@ void showTopBar(*var Window window, *var widgets.Interface ui, *var workbench.Wo
         var look = widgets.ButtonLook.strong();
         look.isEnabled = bench.canDo(.Run);
         look.hint = "Save everything, build the program and start it";
-        if (ui.button(widgets.widgetNumber("run"), inMiddle(bar.cutRight(ui.buttonWidth("Run", true)), 28), .Run, "Run", look))
+        if (ui.button(widgets.widgetNumber("run"), areas.inMiddle(bar.cutRight(ui.buttonWidth("Run", true)), 28), .Run, "Run", look))
         {
             bench.execute(.Run);
         }
@@ -292,12 +294,12 @@ void showTopBar(*var Window window, *var widgets.Interface ui, *var workbench.Wo
     var look = widgets.ButtonLook.solid();
     look.isEnabled = bench.canDo(.Test);
     look.hint = "Run all tests";
-    if (ui.button(widgets.widgetNumber("test"), inMiddle(bar.cutRight(ui.buttonWidth("Test", true)), 28), .Test, "Test", look))
+    if (ui.button(widgets.widgetNumber("test"), areas.inMiddle(bar.cutRight(ui.buttonWidth("Test", true)), 28), .Test, "Test", look))
     {
         bench.execute(.Test);
     }
     _ = bar.cutRight(6);
-    var modeArea = inMiddle(bar.cutRight(134), 28);
+    var modeArea = areas.inMiddle(bar.cutRight(134), 28);
     look.isEnabled = true;
     look.hint = "Debug finds mistakes, and release is fast";
     if (ui.button(widgets.widgetNumber("mode"), modeArea, .ChevronDown, bench.mode.title(), look))
@@ -310,7 +312,7 @@ void showTopBar(*var Window window, *var widgets.Interface ui, *var workbench.Wo
     _ = bar.cutRight(14);
     for (command in [commands.Command.Settings, .Redo, .Undo, .Save, .NewFile, .OpenFolder])
     {
-        val place = inMiddle(bar.cutRight(32), 28);
+        val place = areas.inMiddle(bar.cutRight(32), 28);
         if (place.width < 32)
         {
             return;
@@ -332,7 +334,7 @@ void showGoToButton(*var widgets.Interface ui, *var workbench.Workbench bench, a
     {
         return;
     }
-    val place = inMiddle(areas.Area { x = bar.x + (bar.width - width) / 2, y = bar.y, width = width, height = bar.height }, 28);
+    val place = areas.inMiddle(areas.Area { x = bar.x + (bar.width - width) / 2, y = bar.y, width = width, height = bar.height }, 28);
     val number = widgets.widgetNumber("goToButton");
     val touch = ui.touch(number, place);
     if (touch.isOver)
@@ -351,11 +353,6 @@ void showGoToButton(*var widgets.Interface ui, *var workbench.Workbench bench, a
 }
 
 /// An area of this height in the middle of another one.
-areas.Area inMiddle(areas.Area area, float32 height)
-{
-    return areas.Area { x = area.x, y = area.y + (area.height - height) / 2, width = area.width, height = height };
-}
-
 void showStatus(*var widgets.Interface ui, *var workbench.Workbench bench, areas.Area area)
 {
     ui.canvas.fill(area, theme.bar);
@@ -478,7 +475,7 @@ void showProjects(*var widgets.Interface ui, *var workbench.Workbench bench, are
         {
             ui.canvas.fillRound(row, 6, theme.raised);
         }
-        val closeArea = inMiddle(row.cutRight(32), 24);
+        val closeArea = areas.inMiddle(row.cutRight(32), 24);
         if (isOver && ui.button(widgets.widgetNumber("forgetProject", index), closeArea, .Close, "", widgets.ButtonLook { iconSize = 12, color = theme.weakText, hint = "Take it off this list" }))
         {
             forgotten = index;
@@ -539,13 +536,13 @@ void showFiles(*var Window window, *var widgets.Interface ui, *var workbench.Wor
     _ = head.cutRight(4);
     for (command in [commands.Command.NewFolder, .NewFile])
     {
-        if (ui.button(widgets.widgetNumber("files", cast<usize>(command)), inMiddle(head.cutRight(28), 26), command.icon(), "", widgets.ButtonLook { iconSize = 15, color = theme.weakText, hint = command.title() }))
+        if (ui.button(widgets.widgetNumber("files", cast<usize>(command)), areas.inMiddle(head.cutRight(28), 26), command.icon(), "", widgets.ButtonLook { iconSize = 15, color = theme.weakText, hint = command.title() }))
         {
             bench.dialogPath.clear();
             bench.execute(command);
         }
     }
-    if (ui.button(widgets.widgetNumber("filesRefresh"), inMiddle(head.cutRight(28), 26), .Refresh, "", widgets.ButtonLook { iconSize = 14, color = theme.weakText, hint = "Look for new files" }))
+    if (ui.button(widgets.widgetNumber("filesRefresh"), areas.inMiddle(head.cutRight(28), 26), .Refresh, "", widgets.ButtonLook { iconSize = 14, color = theme.weakText, hint = "Look for new files" }))
     {
         bench.tree.refresh();
     }
@@ -607,6 +604,14 @@ void showFiles(*var Window window, *var widgets.Interface ui, *var workbench.Wor
         }
     }
     ui.canvas.limitTo(null);
+    // The free space below belongs to the project itself.
+    val used = mathematics.minimumOf(whole - window.filesScroll, rest.height);
+    if (ui.touch(widgets.widgetNumber("filesSpace"), areas.Area { x = rest.x, y = rest.y + used, width = rest.width - 12, height = rest.height - used }).isRightClicked)
+    {
+        bench.dialogPath.clear();
+        bench.dialogPath.writeText(bench.folder());
+        openMenuAtMouse(window, ui, .InFolder);
+    }
     window.filesScroll = ui.scrollBar(widgets.widgetNumber("filesScroll"), scrollArea, window.filesScroll, rest.height, whole);
     if (clicked.length() > 0)
     {
@@ -763,7 +768,7 @@ void showTabs(*var widgets.Interface ui, *var workbench.Workbench bench, areas.A
             break;
         }
         val isCurrent = i == bench.current;
-        val closeArea = inMiddle(areas.Area { x = place.right() - 28, y = place.y, width = 20, height = place.height }, 20);
+        val closeArea = areas.inMiddle(areas.Area { x = place.right() - 28, y = place.y, width = 20, height = place.height }, 20);
         val touch = ui.touch(widgets.widgetNumber("tab", i), areas.Area { x = place.x, y = place.y, width = place.width - 30, height = place.height });
         val isOver = ui.isOver(place);
         ui.canvas.fill(place, if (isCurrent) theme.background else if (isOver) theme.bar else theme.panel);
@@ -817,7 +822,7 @@ void showFind(*var widgets.Interface ui, *var workbench.Workbench bench, areas.A
         bench.wantsFindFocus = false;
     }
     val versionBefore = bench.findText.version;
-    if (ui.textField(findNumber, inMiddle(row.cutLeft(260), 27), &var bench.findText, "Find"))
+    if (ui.textField(findNumber, areas.inMiddle(row.cutLeft(260), 27), &var bench.findText, "Find"))
     {
         bench.findNext(false);
     }
@@ -827,17 +832,17 @@ void showFind(*var widgets.Interface ui, *var workbench.Workbench bench, areas.A
     }
     _ = row.cutLeft(6);
     val look = widgets.ButtonLook.solid();
-    if (ui.button(widgets.widgetNumber("findNext"), inMiddle(row.cutLeft(ui.buttonWidth("Next", false)), 27), null, "Next", look))
+    if (ui.button(widgets.widgetNumber("findNext"), areas.inMiddle(row.cutLeft(ui.buttonWidth("Next", false)), 27), null, "Next", look))
     {
         bench.findNext(false);
     }
     _ = row.cutLeft(6);
-    if (ui.button(widgets.widgetNumber("findBefore"), inMiddle(row.cutLeft(ui.buttonWidth("Previous", false)), 27), null, "Previous", look))
+    if (ui.button(widgets.widgetNumber("findBefore"), areas.inMiddle(row.cutLeft(ui.buttonWidth("Previous", false)), 27), null, "Previous", look))
     {
         bench.findNext(true);
     }
     _ = row.cutLeft(6);
-    if (ui.button(widgets.widgetNumber("findInAll"), inMiddle(row.cutLeft(ui.buttonWidth("In all files", false)), 27), null, "In all files", look))
+    if (ui.button(widgets.widgetNumber("findInAll"), areas.inMiddle(row.cutLeft(ui.buttonWidth("In all files", false)), 27), null, "In all files", look))
     {
         val wanted = assistant.copyOf(bench.findText.text());
         defer wanted.release();
@@ -867,7 +872,7 @@ void showFind(*var widgets.Interface ui, *var workbench.Workbench bench, areas.A
         _ = ui.canvas.write(row, label.text(), .Text, theme.smallSize, if (found.count == 0) theme.warning else theme.weakText);
     }
     _ = row.cutRight(8);
-    if (ui.button(widgets.widgetNumber("findClose"), inMiddle(row.cutRight(26), 26), .Close, "", widgets.ButtonLook { iconSize = 13, hint = "Close" }))
+    if (ui.button(widgets.widgetNumber("findClose"), areas.inMiddle(row.cutRight(26), 26), .Close, "", widgets.ButtonLook { iconSize = 13, hint = "Close" }))
     {
         bench.showsFind = false;
         ui.focused = 0;
@@ -905,7 +910,7 @@ void showBottom(*var Window window, *var widgets.Interface ui, *var workbench.Wo
     var head = rest.cutTop(32);
     _ = head.cutLeft(6);
     _ = head.cutRight(6);
-    if (ui.button(widgets.widgetNumber("bottomClose"), inMiddle(head.cutRight(26), 24), .Close, "", widgets.ButtonLook { iconSize = 12, color = theme.weakText, hint = "Hide this" }))
+    if (ui.button(widgets.widgetNumber("bottomClose"), areas.inMiddle(head.cutRight(26), 24), .Close, "", widgets.ButtonLook { iconSize = 12, color = theme.weakText, hint = "Hide this" }))
     {
         bench.showsBottom = false;
     }
@@ -914,7 +919,7 @@ void showBottom(*var Window window, *var widgets.Interface ui, *var workbench.Wo
         val title = switch (page) { .Problems => "Problems", .Output => "Output", .Uses => "Uses", .Search => "Search" };
         val place = head.cutLeft(ui.canvas.widthOf(title, .Text, theme.textSize) + 24);
         val isCurrent = bench.bottomPage == page;
-        if (ui.button(widgets.widgetNumber("page", cast<usize>(page)), inMiddle(place, 24), null, title, widgets.ButtonLook { color = if (isCurrent) theme.text else theme.weakText }))
+        if (ui.button(widgets.widgetNumber("page", cast<usize>(page)), areas.inMiddle(place, 24), null, title, widgets.ButtonLook { color = if (isCurrent) theme.text else theme.weakText }))
         {
             bench.bottomPage = page;
             window.bottomScroll = 0;
@@ -1069,7 +1074,7 @@ void showSearch(*var Window window, *var widgets.Interface ui, *var workbench.Wo
     }
     val finder = &var bench.search;
     // Enter searches again, because files can change.
-    val isAsked = ui.textField(field, inMiddle(head.cutLeft(mathematics.minimumOf<float32>(head.width, 320)), 27), &var finder.wanted, "Find in all files");
+    val isAsked = ui.textField(field, areas.inMiddle(head.cutLeft(mathematics.minimumOf<float32>(head.width, 320)), 27), &var finder.wanted, "Find in all files");
     if (isAsked || window.searchedVersion != finder.wanted.version)
     {
         window.searchedVersion = finder.wanted.version;
@@ -1163,7 +1168,7 @@ void showOutput(*var Window window, *var widgets.Interface ui, *var workbench.Wo
         var row = inner.cutBottom(34);
         _ = row.cutLeft(10);
         _ = row.cutRight(10);
-        if (ui.textField(widgets.widgetNumber("input"), inMiddle(row, 26), &var window.input, "Type something for the program, and press Enter"))
+        if (ui.textField(widgets.widgetNumber("input"), areas.inMiddle(row, 26), &var window.input, "Type something for the program, and press Enter"))
         {
             var line = assistant.copyOf(window.input.text());
             defer line.release();
@@ -1265,7 +1270,7 @@ void showMenu(*var Window window, *var widgets.Interface ui, *var workbench.Work
         }
     }
     val screen = areas.Area { x = 0, y = 0, width = window.codeArea.right(), height = window.codeArea.bottom() };
-    val isAtMouse = menu == .InCode || menu == .InFiles;
+    val isAtMouse = menu == .InCode || menu == .InFiles || menu == .InFolder;
     val area = areas.Area
     {
         x = window.menuX,
@@ -1828,7 +1833,7 @@ void showCard(*var Window window, *var widgets.Interface ui, *var workbench.Work
     if (headHeight > 0)
     {
         var head = inner.cutTop(headHeight);
-        if (ui.button(widgets.widgetNumber("cardBack"), inMiddle(head.cutLeft(74), 24), .Undo, "Back", widgets.ButtonLook.solid()))
+        if (ui.button(widgets.widgetNumber("cardBack"), areas.inMiddle(head.cutLeft(74), 24), .Undo, "Back", widgets.ButtonLook.solid()))
         {
             helper.goBack();
             return;
@@ -1887,7 +1892,8 @@ void showDialog(*var Window window, *var widgets.Interface ui, *var workbench.Wo
         .NewFile => "New file",
         .NewFolder => "New folder",
         .RenameFile => "Rename",
-        .DeleteFile => "Delete this for good?",
+        .DeleteFile => "Move this to the trash?",
+        .DeleteForGood => "Delete this for good?",
         .RenameSymbol => "Rename everywhere",
         .OpenFolder => "Open a folder",
         .NewProject => "New project",
@@ -1898,7 +1904,8 @@ void showDialog(*var Window window, *var widgets.Interface ui, *var workbench.Wo
     {
         .NewFile, .NewFolder, .NewProject => "Create",
         .RenameFile, .RenameSymbol => "Rename",
-        .DeleteFile => "Delete",
+        .DeleteFile => "Move to the trash",
+        .DeleteForGood => "Delete for good",
         .OpenFolder => "Open this folder",
         .CloseChanged, .QuitChanged, .LeaveChanged => "Save",
         .About, .Settings, .GoTo, .None => "Close",
@@ -1907,6 +1914,7 @@ void showDialog(*var Window window, *var widgets.Interface ui, *var workbench.Wo
     {
         .NewFile => "Without an ending, it becomes a Crucio file.",
         .RenameFile, .DeleteFile => files.fileNameOf(bench.dialogPath.text()),
+        .DeleteForGood => "The trash cannot take it, so nobody can bring it back.",
         .RenameSymbol => "Changes the name in all files of the project.",
         .NewProject => "It gets a folder of its own in the one below.",
         .CloseChanged => "This file has changes that are not on the disk.",
@@ -1914,11 +1922,11 @@ void showDialog(*var Window window, *var widgets.Interface ui, *var workbench.Wo
         .About => "A small, modern systems language, and a place to write it.",
         else => "",
     };
-    float32 dialogWidth = if (isBrowser) 560 else 430;
+    float32 dialogWidth = if (isBrowser) 620 else 430;
     var float32 dialogHeight = 60 + 56;
     dialogHeight += if (about.length > 0) 26 else 0;
     dialogHeight += if (hasField) 42 else 0;
-    dialogHeight += if (isBrowser) 300 else 0;
+    dialogHeight += if (isBrowser) 350 else 0;
     val area = areas.Area { x = mathematics.roundDown((width - dialogWidth) / 2), y = mathematics.roundDown(areas.positive(height - dialogHeight) / 2.5), width = dialogWidth, height = dialogHeight };
     ui.drawShadow(area, 10);
     ui.canvas.outline(area, 10, theme.border, theme.panel);
@@ -1946,14 +1954,14 @@ void showDialog(*var Window window, *var widgets.Interface ui, *var workbench.Wo
     if (isBrowser)
     {
         _ = rest.cutBottom(14);
-        showFolders(window, ui, bench, rest);
+        window.browser.show(ui, bench, rest);
     }
     var strong = widgets.ButtonLook.strong();
-    if (dialog == .DeleteFile)
+    if (dialog == .DeleteFile || dialog == .DeleteForGood)
     {
         strong.fill = theme.bad;
     }
-    if (ui.button(widgets.widgetNumber("dialogDo"), buttons.cutRight(ui.buttonWidth(action, false) + 16), null, action, strong) || isDone || !hasField && dialog != .DeleteFile && ui.takeKey(sdl.SDLK_RETURN))
+    if (ui.button(widgets.widgetNumber("dialogDo"), buttons.cutRight(ui.buttonWidth(action, false) + 16), null, action, strong) || isDone || !hasField && dialog != .DeleteForGood && ui.takeKey(sdl.SDLK_RETURN))
     {
         ui.focused = 0;
         bench.answer();
@@ -1993,102 +2001,6 @@ void showDialog(*var Window window, *var widgets.Interface ui, *var workbench.Wo
     // Nothing of this reaches the code.
     ui.keys.clear();
     ui.typedText.clear();
-}
-
-/// Lets people walk through folders by clicking them.
-void showFolders(*var Window window, *var widgets.Interface ui, *var workbench.Workbench bench, areas.Area area)
-{
-    var rest = area;
-    var head = rest.cutTop(32);
-    var ?string next = null;
-    val parent = files.folderOf(bench.browsedFolder.text());
-    var chosen = texts.TextBuilder.create();
-    defer chosen.release();
-    var letters = ['\0'; 26];
-    val drives = workbench.drives(&var letters);
-    for (i in 0..drives.length)
-    {
-        // The last one is furthest to the right.
-        val drive = [drives[drives.length - 1 - i], ':'];
-        if (ui.button(widgets.widgetNumber("drive", i), inMiddle(head.cutRight(34), 26), null, drive[..], widgets.ButtonLook.solid()))
-        {
-            chosen.writeText(drive[..]);
-            chosen.writeText("/");
-        }
-        _ = head.cutRight(4);
-    }
-    if (ui.button(widgets.widgetNumber("folderUp"), inMiddle(head.cutLeft(64), 26), .Undo, "Up", widgets.ButtonLook.solid()))
-    {
-        chosen.writeText(parent);
-        if (texts.endsWith(parent, ":"))
-        {
-            chosen.writeText("/");
-        }
-    }
-    _ = head.cutLeft(10);
-    _ = ui.canvas.write(head, bench.browsedFolder.text(), .Text, theme.textSize, theme.text);
-    _ = rest.cutTop(4);
-    ui.canvas.outline(rest, 6, theme.border, theme.background);
-    rest = rest.inside(4);
-    val contents = files.readFolder(bench.browsedFolder.text()) catch (_)
-    {
-        showNothing(ui, rest, "This folder cannot be read.");
-        return;
-    };
-    defer contents.release();
-    var usize count = 0;
-    for (*entry in contents.entries())
-    {
-        if (entry.kind == .Folder && !texts.startsWith(entry.name, "."))
-        {
-            count += 1;
-        }
-    }
-    val whole = cast<float32>(count) * 26;
-    if (ui.isOver(rest))
-    {
-        window.browseScroll -= ui.wheel * 78;
-    }
-    window.browseScroll = mathematics.limitToRange(window.browseScroll, 0, areas.positive(whole - rest.height));
-    val bar = rest.cutRight(12);
-    window.browseScroll = ui.scrollBar(widgets.widgetNumber("browseScroll"), bar, window.browseScroll, rest.height, whole);
-    if (count == 0)
-    {
-        showNothing(ui, rest, "There are no other folders in here.");
-    }
-    ui.canvas.limitTo(rest);
-    var usize index = 0;
-    for (*entry in contents.entries())
-    {
-        if (entry.kind != .Folder || texts.startsWith(entry.name, "."))
-        {
-            continue;
-        }
-        var row = areas.Area { x = rest.x, y = rest.y + cast<float32>(index) * 26 - window.browseScroll, width = rest.width, height = 26 };
-        index += 1;
-        if (row.bottom() < rest.y || row.y > rest.bottom())
-        {
-            continue;
-        }
-        if (listRow(ui, widgets.widgetNumber("folder", index), row, rest))
-        {
-            chosen.writeText(bench.browsedFolder.text());
-            if (!texts.endsWith(chosen.text(), "/"))
-            {
-                chosen.writeText("/");
-            }
-            chosen.writeText(entry.name);
-        }
-        ui.canvas.drawIcon(row.cutLeft(30), .Folder, 15, theme.accent);
-        _ = ui.canvas.write(row, entry.name, .Text, theme.textSize, theme.text);
-    }
-    ui.canvas.limitTo(null);
-    if (chosen.length() > 0)
-    {
-        bench.browsedFolder.clear();
-        bench.browsedFolder.writeText(chosen.text());
-        window.browseScroll = 0;
-    }
 }
 
 test "places in what the compiler writes"

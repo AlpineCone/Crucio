@@ -16,6 +16,7 @@ import settings;
 import snippets;
 import options;
 import theme;
+import trash;
 import c "SDL3/SDL.h" as sdl;
 
 extern "C"
@@ -39,6 +40,7 @@ pub enum Dialog
     NewFolder,
     RenameFile,
     DeleteFile,
+    DeleteForGood, // The trash did not take it.
     RenameSymbol,
     OpenFolder,
     NewProject,
@@ -1068,71 +1070,37 @@ pub resource struct Workbench
                 {
                     return;
                 }
+                // The name may have folders in front of it, which are made as well.
                 newPath.writeText("/");
                 newPath.writeText(name);
-                if (dialog == .NewFolder)
+                if (dialog == .NewFile && !texts.contains(files.fileNameOf(name), "."))
                 {
-                    files.createFolders(newPath.text()) catch (_) { self.say("This folder cannot be made."); };
+                    newPath.writeText(".cru");
                 }
-                else
+                val isMade = self.createPath(newPath.text(), dialog == .NewFolder);
+                self.tree.showInside(files.folderOf(newPath.text()));
+                if (dialog == .NewFile && (isMade || files.isFile(newPath.text())))
                 {
-                    if (!texts.contains(files.fileNameOf(name), "."))
-                    {
-                        newPath.writeText(".cru");
-                    }
-                    if (!files.exists(newPath.text()))
-                    {
-                        files.writeTextFile(newPath.text(), "") catch (_) { self.say("This file cannot be made."); };
-                    }
                     self.openFile(newPath.text());
                 }
-                self.tree.refresh();
             }
             .RenameFile =>
             {
-                newPath.clear();
-                newPath.writeText(files.folderOf(path.text()));
-                newPath.writeText("/");
-                newPath.writeText(name);
-                if (name.length == 0 || files.exists(newPath.text()))
-                {
-                    self.say("There is a file with this name already.");
-                    return;
-                }
-                files.move(path.text(), newPath.text()) catch (_)
-                {
-                    self.say("This cannot be renamed.");
-                    return;
-                };
-                for (*var file in &var self.openFiles.mutableItems()[..])
-                {
-                    // Also what is inside of a folder that got another name.
-                    if (isInside(file.document.path(), path.text()))
-                    {
-                        self.moveOpenFile(file, path.text(), newPath.text());
-                    }
-                }
-                self.noticeFiles(path.text());
-                self.tree.refresh();
+                _ = self.renamePath(path.text(), name);
             }
             .DeleteFile =>
             {
-                val isDeleted = if (files.isFolder(path.text())) deletesFolder(path.text()) else deletesFile(path.text());
-                if (!isDeleted)
+                if (!self.deletePath(path.text(), false))
                 {
-                    self.say("This cannot be deleted. A folder has to be empty.");
-                    return;
+                    self.ask(.DeleteForGood, path.text(), "");
                 }
-                for (i, *file in self.openFiles.items())
+            }
+            .DeleteForGood =>
+            {
+                if (!self.deletePath(path.text(), true))
                 {
-                    if (file.document.path() == path.text())
-                    {
-                        self.closeFile(i);
-                        break;
-                    }
+                    self.say("Not everything in there can be deleted. Is another program using it?");
                 }
-                self.noticeFiles(path.text());
-                self.tree.refresh();
             }
             .RenameSymbol =>
             {
@@ -1164,12 +1132,109 @@ pub resource struct Workbench
         }
     }
 
+    /// Gives a file or folder another name. Returns whether that worked.
+    pub bool renamePath(*var self, string path, string name)
+    {
+        if (name == files.fileNameOf(path))
+        {
+            return true;
+        }
+        var newPath = assistant.copyOf(files.folderOf(path));
+        defer newPath.release();
+        files.appendPath(&var newPath, name);
+        if (!isGoodName(name))
+        {
+            self.say("This name is not possible.");
+            return false;
+        }
+        // On some disks, "a.cru" and "A.cru" are the same file, which can still get its new name.
+        if (files.exists(newPath.text()) && !texts.isEqualIgnoringAsciiCase(name, files.fileNameOf(path)))
+        {
+            self.say("There is something with this name already.");
+            return false;
+        }
+        val hasProject = isInside(self.folder(), path);
+        if (hasProject && self.hasChanges())
+        {
+            self.say("This is the open project, and it has changes. Save them first.");
+            return false;
+        }
+        files.move(path, newPath.text()) catch (_)
+        {
+            self.say("This cannot be renamed.");
+            return false;
+        };
+        if (hasProject)
+        {
+            newPath.writeText(self.folder()[path.length..]);
+            self.openFolder(newPath.text());
+            return true;
+        }
+        for (*var file in &var self.openFiles.mutableItems()[..])
+        {
+            // Also what is inside of a folder that got another name.
+            if (isInside(file.document.path(), path))
+            {
+                self.moveOpenFile(file, path, newPath.text());
+            }
+        }
+        self.noticeFiles(path);
+        self.tree.refresh();
+        return true;
+    }
+
+    /// Moves a file or folder to the trash, or deletes it for good. Returns whether that worked.
+    pub bool deletePath(*var self, string path, bool isForGood)
+    {
+        val isDeleted = if (!isForGood) trash.moveToTrash(path) else if (files.isFolder(path)) deletesFolder(path) else deletesFile(path);
+        if (isDeleted && self.folder().length > 0 && isInside(self.folder(), path))
+        {
+            self.openFolder(""); // The open project is gone.
+        }
+        else if (isDeleted)
+        {
+            var i = self.openFiles.count();
+            while (i > 0)
+            {
+                i -= 1;
+                if (isInside(self.openFiles.items()[i].document.path(), path))
+                {
+                    self.closeFile(i);
+                }
+            }
+            self.noticeFiles(path);
+        }
+        self.tree.refresh();
+        return isDeleted;
+    }
+
+    /// Makes an empty file or a folder. Returns whether that worked.
+    pub bool createPath(*var self, string path, bool isFolder)
+    {
+        if (files.exists(path))
+        {
+            self.say("There is something with this name already.");
+            return false;
+        }
+        val isMade = if (isFolder) makesFolder(path) else makesFile(path);
+        if (!isMade)
+        {
+            self.say(if (isFolder) "This folder cannot be made here." else "This file cannot be made here.");
+        }
+        self.tree.refresh();
+        return isMade;
+    }
+
     void createProject(*var self, string name)
     {
+        if (!isGoodName(name))
+        {
+            self.say("This name is not possible for a project.");
+            return;
+        }
         var path = assistant.copyOf(self.browsedFolder.text());
         defer path.release();
-        path.writeText("/");
-        path.writeText(name);
+        files.appendPath(&var path, name);
         val result = processes.runProgramForOutput([self.compiler.text(), "create", path.text()]) catch (_)
         {
             self.say("The compiler cannot be started.");
@@ -1193,7 +1258,37 @@ bool deletesFile(string path)
 
 bool deletesFolder(string path)
 {
-    files.deleteEmptyFolder(path) catch (_) return false;
+    files.deleteFolderWithContents(path) catch (_) return false;
+    return true;
+}
+
+bool makesFile(string path)
+{
+    files.createFolders(files.folderOf(path)) catch (_) return false;
+    files.writeTextFile(path, "") catch (_) return false;
+    return true;
+}
+
+bool makesFolder(string path)
+{
+    files.createFolders(path) catch (_) return false;
+    return true;
+}
+
+/// Whether every system takes this as the name of one file or folder.
+pub bool isGoodName(string name)
+{
+    if (name.length == 0 || name == "." || name == ".." || texts.endsWith(name, "."))
+    {
+        return false;
+    }
+    for (i, letter in name)
+    {
+        if (cast<uint8>(letter) < 32 || texts.contains("<>:\"/\\|?*", name[i..i + 1]))
+        {
+            return false;
+        }
+    }
     return true;
 }
 
@@ -1322,6 +1417,12 @@ usize sameLetter(string old, string new, usize position)
         result += 1;
     }
     return result;
+}
+
+test "names of files"
+{
+    expect(isGoodName("main.cru") && isGoodName(".hidden") && isGoodName("two words"));
+    expect(!isGoodName("") && !isGoodName("..") && !isGoodName("a/b") && !isGoodName("what?") && !isGoodName("a."));
 }
 
 test "a cursor in code that gets another style"

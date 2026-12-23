@@ -166,6 +166,12 @@ pub usize positiveDifference(usize first, usize second)
     return if (first > second) first - second else 0;
 }
 
+/// A lower part of an area, at half of its height.
+pub Area inMiddle(Area area, float32 height)
+{
+    return Area { x = area.x, y = area.y + (area.height - height) / 2, width = area.width, height = height };
+}
+
 test "hues"
 {
     for (number in [cast<uint32>(0xFF0000), 0x00FF00, 0x0000FF, 0xFFFFFF, 0x000000, 0x5B8DEF, 0xE5B454, 0x123456])

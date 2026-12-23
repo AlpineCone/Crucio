@@ -1,0 +1,236 @@
+// Where deleted files go, so that people can get them back.
+
+import std.files;
+import std.operatingSystem;
+import std.processes;
+import std.texts;
+import std.time;
+
+extern "C"
+{
+    // Windows.
+    int32 SHFileOperationW(*var ShellWork work);
+
+    // macOS.
+    ?*void objc_getClass(*char8 name);
+    ?*void sel_registerName(*char8 name);
+    ?*void objc_autoreleasePoolPush();
+    void objc_autoreleasePoolPop(?*void pool);
+    @name("objc_msgSend") ?*void sendMessage(?*void object, ?*void selector);
+    @name("objc_msgSend") ?*void sendMessageWithText(?*void object, ?*void selector, *char8 text);
+    @name("objc_msgSend") ?*void sendMessageWithObject(?*void object, ?*void selector, ?*void argument);
+    @name("objc_msgSend") bool sendTrashMessage(?*void object, ?*void selector, ?*void place, ?*void newPlace, ?*void problem);
+}
+
+/// What 'SHFILEOPSTRUCTW' is in C.
+struct ShellWork
+{
+    ?*void window = null;
+    uint32 kind;
+    *char16 from;
+    ?*char16 to = null;
+    uint16 options;
+    int32 wasStopped = 0;
+    ?*void names = null;
+    ?*char16 title = null;
+}
+
+/// Moves a file, or a folder with everything in it, to the trash. Returns whether that worked.
+pub bool moveToTrash(string path)
+{
+    if (!files.exists(path))
+    {
+        return false;
+    }
+    comptime if (target.operatingSystem == .Windows)
+    {
+        return moveToRecycleBin(path) && !files.exists(path);
+    }
+    else if (target.operatingSystem == .MacOs)
+    {
+        return moveToTrashOfMac(path);
+    }
+    else
+    {
+        return moveToTrashOfLinux(path);
+    }
+}
+
+bool moveToRecycleBin(string path)
+{
+    comptime if (target.operatingSystem == .Windows)
+    {
+        var text = texts.TextBuilder.create();
+        defer text.release();
+        text.appendReplaced(path, "/", "\\");
+        // The list of files ends with two zeros, and the space behind the text has only zeros.
+        val wide = operatingSystem.WideText.fromText(text.text()) catch (_) return false;
+        val delete = 3;
+        // Without questions and progress: silent, no confirmation, allow undo, no messages about errors.
+        val options = 0x0004 | 0x0010 | 0x0040 | 0x0400;
+        var work = ShellWork { kind = delete, from = wide.pointer(), options = options };
+        return unsafe SHFileOperationW(&var work) == 0 && work.wasStopped == 0;
+    }
+    else
+    {
+        _ = path;
+        return false;
+    }
+}
+
+bool moveToTrashOfMac(string path)
+{
+    comptime if (target.operatingSystem == .MacOs)
+    {
+        val text = operatingSystem.ZeroEndedText.fromText(path) catch (_) return false;
+        unsafe
+        {
+            val pool = objc_autoreleasePoolPush();
+            defer objc_autoreleasePoolPop(pool);
+            val name = sendMessageWithText(objc_getClass("NSString".pointer), sel_registerName("stringWithUTF8String:".pointer), text.pointer());
+            val place = sendMessageWithObject(objc_getClass("NSURL".pointer), sel_registerName("fileURLWithPath:".pointer), name);
+            val manager = sendMessage(objc_getClass("NSFileManager".pointer), sel_registerName("defaultManager".pointer));
+            return sendTrashMessage(manager, sel_registerName("trashItemAtURL:resultingItemURL:error:".pointer), place, null, null);
+        }
+    }
+    else
+    {
+        _ = path;
+        return false;
+    }
+}
+
+/// As the desktops of Linux agreed on: the file itself is in 'files', and where it was is in 'info'.
+bool moveToTrashOfLinux(string path)
+{
+    var trash = texts.TextBuilder.create();
+    defer trash.release();
+    val data = processes.environmentVariable("XDG_DATA_HOME");
+    if (data != null)
+    {
+        trash.writeText(data.text());
+        data.release();
+    }
+    else
+    {
+        val home = processes.environmentVariable("HOME") ?? return false;
+        defer home.release();
+        trash.append("{home.text()}/.local/share");
+    }
+    trash.writeText("/Trash");
+    return moveInto(trash.text(), path);
+}
+
+bool moveInto(string trash, string path)
+{
+    var place = texts.TextBuilder.create();
+    defer place.release();
+    var note = texts.TextBuilder.create();
+    defer note.release();
+    for (folder in ["files", "info"])
+    {
+        place.clear();
+        place.append("{trash}/{folder}");
+        files.createFolders(place.text()) catch (_) return false;
+    }
+    val name = files.fileNameOf(path);
+    for (number in 1..10_000)
+    {
+        place.clear();
+        note.clear();
+        place.append("{trash}/files/{name}");
+        note.append("{trash}/info/{name}");
+        if (number > 1)
+        {
+            place.append(" {number}");
+            note.append(" {number}");
+        }
+        note.writeText(".trashinfo");
+        if (!files.exists(place.text()) && !files.exists(note.text()))
+        {
+            break;
+        }
+    }
+    var about = texts.TextBuilder.create();
+    defer about.release();
+    about.writeText("[Trash Info]\nPath=");
+    writeEncoded(&var about, path);
+    val now = time.DateAndTime.fromTime(time.currentTime());
+    var date = texts.TextBuilder.create();
+    defer date.release();
+    date.append("{now}");
+    about.writeText("\nDeletionDate=");
+    about.appendReplaced(date.text(), " ", "T");
+    about.writeText("\n");
+    files.writeTextFile(note.text(), about.text()) catch (_) return false;
+    // This fails for another disk, whose files stay where they are.
+    files.move(path, place.text()) catch (_)
+    {
+        files.deleteFile(note.text()) catch (_) {};
+        return false;
+    };
+    return true;
+}
+
+/// Writes a path as in an address of the web.
+void writeEncoded(*var texts.TextBuilder text, string path)
+{
+    for (i, letter in path)
+    {
+        if (texts.isAsciiLetter(letter) || texts.isAsciiDigit(letter) || texts.contains("/-_.~", path[i..i + 1]))
+        {
+            text.writeText(path[i..i + 1]);
+        }
+        else
+        {
+            val number = cast<uint8>(letter);
+            text.append("%{number / 16:x}{number % 16:x}");
+        }
+    }
+}
+
+test "a folder that goes to the trash and keeps what is in it"
+{
+    comptime if (target.operatingSystem != .Windows)
+    {
+        val folder = "build/trashTest";
+        try files.createFolders("build/trashTest/old things");
+        try files.writeTextFile("build/trashTest/old things/a.txt", "one");
+        expect(moveInto("build/trashTest/Trash", "build/trashTest/old things"));
+        expect(!files.exists("build/trashTest/old things"));
+        val kept = try files.readTextFile("build/trashTest/Trash/files/old things/a.txt");
+        defer kept.release();
+        expect(kept.text() == "one");
+        val note = try files.readTextFile("build/trashTest/Trash/info/old things.trashinfo");
+        defer note.release();
+        expect(texts.startsWith(note.text(), "[Trash Info]\nPath=build/trashTest/old%20things\nDeletionDate=20"));
+        // The second one with the same name gets a number.
+        try files.createFolders("build/trashTest/old things");
+        expect(moveInto("build/trashTest/Trash", "build/trashTest/old things"));
+        expect(files.isFolder("build/trashTest/Trash/files/old things 2"));
+        for (path in ["files/old things/a.txt", "info/old things.trashinfo", "info/old things 2.trashinfo"])
+        {
+            var whole = texts.TextBuilder.create();
+            defer whole.release();
+            whole.append("{folder}/Trash/{path}");
+            try files.deleteFile(whole.text());
+        }
+        for (path in ["/Trash/files/old things", "/Trash/files/old things 2", "/Trash/files", "/Trash/info", "/Trash", ""])
+        {
+            var whole = texts.TextBuilder.create();
+            defer whole.release();
+            whole.append("{folder}{path}");
+            try files.deleteEmptyFolder(whole.text());
+        }
+    }
+}
+
+test "the trash of the system"
+{
+    comptime if (target.operatingSystem != .Linux)
+    {
+        try files.createFolders("build/crucio trash test/inner");
+        expect(moveToTrash("build/crucio trash test"));
+        expect(!files.exists("build/crucio trash test"));
+    }
+}

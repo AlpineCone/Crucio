@@ -100,7 +100,7 @@ pub enum Command
             .NewProject => .Module,
             .OpenFolder => .Open,
             .NewFile => .NewFile,
-            .NewFolder => .Folder,
+            .NewFolder => .NewFolder,
             .Save, .SaveAll => .Save,
             .CloseFile => .Close,
             .Undo => .Undo,
@@ -115,7 +115,8 @@ pub enum Command
             .Stop => .Stop,
             .Test => .Test,
             .Build => .Check,
-            .DeleteFile => .Close,
+            .RenameFile, .RenameSymbol => .Rename,
+            .DeleteFile => .Trash,
             .About => .Information,
             .Settings => .Settings,
             else => null,
@@ -189,6 +190,7 @@ pub enum MenuKind
     Help,
     InCode, // The ones at the mouse.
     InFiles,
+    InFolder, // Where there are no more files.
 }
 
 /// What a menu offers. A null is a line between two groups.
@@ -204,6 +206,7 @@ pub []?Command commandsOf(MenuKind menu)
         .Help => helpMenu,
         .InCode => inCodeMenu,
         .InFiles => inFilesMenu,
+        .InFolder => inFolderMenu,
     };
 }
 
@@ -214,6 +217,7 @@ pub []?Command commandsOf(MenuKind menu)
 []?Command runMenu = [.Run, .Stop, null, .Test, .Build];
 []?Command helpMenu = [.About];
 []?Command inCodeMenu = [.Cut, .Copy, .Paste, null, .GoToDefinition, .FindUses, .RenameSymbol, .ShowFixes, null, .ToggleComment, .FormatFile];
+[]?Command inFolderMenu = [.NewFile, .NewFolder];
 []?Command inFilesMenu = [.NewFile, .NewFolder, null, .RenameFile, .DeleteFile];
 
 pub string titleOf(MenuKind menu)
