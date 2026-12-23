@@ -165,6 +165,54 @@ def windows_and_frameworks(root):
         expect("a framework that is not there", wrong, 1, "NoSuchFramework")
 
 
+def kept_objects(root):
+    """The results of C files stay until something that went into them changes."""
+    folder = root / "kept"
+    write(folder, {
+        "project.cru": """Project project = Project {
+    name = "kept",
+    files = ["value.c", "broken.c", "objective.m", "assembly.s"],
+    includeFolders = ["headers", "more"],
+};
+""",
+        "value.c": '#include "outer.h"\n#warning remember this\nint value(void) { return VALUE; }\n',
+        "broken.c": "int other(void) { return 1; }\n",
+        # Apple's systems count references automatically.
+        "objective.m": """#if !defined(__OBJC__) || (defined(__APPLE__) && !__has_feature(objc_arc))
+#error "this is no Objective-C"
+#endif
+int objective(void) { return 5; }
+""",
+        "assembly.s": "// Nothing.\n",
+        "headers/outer.h": '#include "inner.h"\n',
+        "headers/inner.h": "#define VALUE 10\n",
+        "source/main.cru": """import std.console;
+extern "C" { int32 value(); int32 other(); int32 objective(); }
+void main() { console.printLine("got {unsafe (value() + other() + objective())}"); }
+""",
+    })
+    expect("C files", crucio(folder, "run"), 0, "got 16", "remember this")
+    # Warnings are still there when nothing is compiled.
+    expect("kept C files", crucio(folder, "run"), 0, "got 16", "remember this")
+    write(folder, {"headers/inner.h": "#define VALUE 20\n"})
+    expect("a header changed", crucio(folder, "run"), 0, "got 26")
+    write(folder, {"broken.c": "int other(void) { return nothing; }\n"})
+    expect("a broken C file", crucio(folder, "run"), 1, "nothing", "broken.c' could not be compiled")
+    write(folder, {"broken.c": "int other(void) { return 1; }\n", "headers/inner.h": "#define VALUE 10\n"})
+    expect("as it was", crucio(folder, "run"), 0, "got 16")
+    (folder / "headers" / "inner.h").unlink()
+    expect("a header is gone", crucio(folder, "run"), 1, "inner.h")
+    write(folder, {"more/inner.h": "#define VALUE 30\n"})
+    expect("a header moved", crucio(folder, "run"), 0, "got 36")
+    if sys.platform == "darwin":
+        write(folder, {
+            "objective.m": """#import <Foundation/Foundation.h>
+int objective(void) { return (int)[NSString stringWithFormat:@"%d", 12345].length; }
+""",
+        })
+        expect("Foundation", crucio(folder, "run", "--framework", "Foundation", "-lobjc"), 0, "got 36")
+
+
 def mistakes(root):
     cases = {
         "no value": ("int32 a = 3;", "a value with the name 'project'"),
@@ -272,7 +320,7 @@ def remove(function, path, _):
 
 root = pathlib.Path(tempfile.mkdtemp(prefix="crucio-projects-")).resolve()
 try:
-    for part in (new_project, outputs, windows_and_frameworks, mistakes, packages):
+    for part in (new_project, outputs, windows_and_frameworks, kept_objects, mistakes, packages):
         part(root)
 finally:
     shutil.rmtree(root, onerror=remove)

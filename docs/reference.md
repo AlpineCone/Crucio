@@ -1080,7 +1080,7 @@ pub extern "C" int32 crucioAdd(int32 a, int32 b)
 - Vector types such as `__m128` are the vectors of 2.3. The intrinsics that are functions can be called. Those that are macros cannot.
 - A bit-field is a field like others, except that it has no address. Storing a number that does not fit in its bits stops the program in the modes with checks.
 - Function-like macros, bit-field addresses and inline assembly are not imported. Using such a name gives an error that says why.
-- C++ headers are not read in the first version, except for what they declare as `extern "C"`. `.c` and `.cpp` files can be compiled into the same program.
+- C++ headers are not read in the first version, except for what they declare as `extern "C"`. `.c`, `.cpp` and `.m` files can be compiled into the same program.
 
 | C | Crucio |
 | --- | --- |
@@ -1187,7 +1187,9 @@ Project project = Project
 - Conditions on `target` are allowed. Calls and imports are not, so opening a project never runs its code.
 - Paths start at the folder of the project. A project without `outputs` builds one program that has its name. A program starts with `source/main.cru`, and everything else with a file that has the name of the output, unless `source` says otherwise.
 - With `targets`, one command builds the outputs for all of them. They go to `build/x86_64-linux/debug` and similar then.
-- `files` can be C and C++ files, object files and libraries.
+- `files` can be C, C++ and Objective-C files, object files and libraries.
+- C files are compiled on all processors at once. The results stay in the user's folder for such files, for all projects, until a file that went into them changes or nobody used them for 30 days.
+- Objective-C files (`.m`, and `.mm` together with C++) are compiled with automatic reference counting. They need Apple's headers, and `libraries = ["objc"]`.
 - `frameworks = ["Cocoa"]` links frameworks of macOS, for the project or for one output. Other systems skip them.
 - An output with `hasConsole = false` does not open a console on Windows. That is for programs with windows of their own.
 

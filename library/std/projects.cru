@@ -18,7 +18,7 @@ pub struct Output
     /// The file that the program starts with. Without it, that is `main.cru` for
     /// a program and a file with the name of the output for everything else.
     pub string source = "";
-    /// C and C++ files, object files and libraries that only this output needs.
+    /// C, C++ and Objective-C files, object files and libraries that only this output needs.
     pub []string files = [];
     /// Names of libraries of the system that only this output needs, such as `m`.
     pub []string libraries = [];
@@ -59,7 +59,7 @@ pub struct Project
     /// The systems to build for, such as `aarch64-linux`. Without any, that is
     /// the one that the compiler runs on.
     pub []string targets = [];
-    /// C and C++ files, object files and libraries that belong to the Crucio
+    /// C, C++ and Objective-C files, object files and libraries that belong to the Crucio
     /// code. Projects that use this one get them as well.
     pub []string files = [];
     /// Names of libraries of the system, for this project and those that use it.

@@ -69,6 +69,7 @@ if(LLVMClangStatic_FOUND)
     source/c/Archives.cpp
     source/c/Clang.cpp
     source/c/Compile.cpp
+    source/c/ObjectFiles.cpp
     source/c/Headers.cpp
     source/c/SystemLibrary.cpp)
   set_target_properties(crucioClang PROPERTIES CXX_STANDARD 20)

@@ -7,16 +7,22 @@
 
 namespace crucio {
 
-/// Whether a path names a C, C++ or assembly file, by its ending.
+/// Whether a path names a C, C++, Objective-C or assembly file, by its ending.
 bool isCSource(const std::string& path);
 bool isCppSource(const std::string& path);
+bool isObjectiveC(const std::string& path); ///< Also together with C++.
 bool isAssembly(const std::string& path);
 
-/// Compiles a C or C++ file to an object file inside this process. Returns false
-/// if that fails. `messages` gets errors and warnings. A shared library shows
-/// only the names that the file itself marks for that.
+/// Compiles a C, C++ or Objective-C file to an object file inside this process.
+/// Returns false if that fails. `messages` gets errors and warnings, and `readFiles`
+/// the paths of the file and all headers. A shared library shows only the names that
+/// the file itself marks for that.
 bool compileC(const std::string& source, const COptions& options, const TargetOptions& target,
-              const std::string& output, std::string& messages);
+              const std::string& output, std::string& messages, std::vector<std::string>& readFiles);
+
+/// What `compileC` tells Clang about every file. The same command and the same files
+/// give the same result.
+std::vector<std::string> commandForC(const COptions& options, const TargetOptions& target);
 
 /// The same for a file in the virtual folder, with these flags for Clang.
 bool compileInternal(const std::string& source, const COptions& options, const std::vector<std::string>& flags,

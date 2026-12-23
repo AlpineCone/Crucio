@@ -52,7 +52,7 @@ seahorses  1  (a long word)
 - **Safe by default.** Pointers cannot outlive what they point to, `null` has to be checked, resources have to be released, and errors cannot be overlooked. The compiler finds all of this. Indexes and arithmetic are checked while the program runs. What cannot be checked stands after the word `unsafe`.
 - **Nothing hidden.** There are no exceptions, no hidden allocations, no implicit copies of resources and no overloading. What a line costs is visible in the line.
 - **Modern where it counts.** Generics with interfaces, enums with data, `switch` that knows all cases, optionals, inline functions, values inside of texts, vectors, and ordinary functions that run while compiling.
-- **C without bindings.** `import c "SDL3/SDL.h" as sdl;` is all it takes. C and C++ files can be part of a project, and Crucio libraries come with a C header.
+- **C without bindings.** `import c "SDL3/SDL.h" as sdl;` is all it takes. C, C++ and Objective-C files can be part of a project, and Crucio libraries come with a C header.
 - **Everything in one file.** The compiler, linker, formatter, test runner, documentation generator, package manager and language server are one executable that needs nothing else.
 - **Builds for everywhere from anywhere.** Linux, Windows and macOS, on x86-64 and ARM64, as programs that are one file, and also machines without an operating system.
 - **An IDE of its own**, written in Crucio.
