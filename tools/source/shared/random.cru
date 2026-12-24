@@ -1,0 +1,35 @@
+// Random numbers that are the same each time for the same seed (SplitMix64).
+
+pub struct Random
+{
+    uint64 state;
+
+    pub Self fromSeed(uint64 seed)
+    {
+        return Self { state = seed };
+    }
+
+    /// A number from 0 on that is smaller than the limit.
+    pub usize below(*var self, usize limit)
+    {
+        self.state = self.state +% 0x9E37_79B9_7F4A_7C15;
+        var mixed = self.state;
+        mixed = (mixed ^ mixed >> 30) *% 0xBF58_476D_1CE4_E5B9;
+        mixed = (mixed ^ mixed >> 27) *% 0x94D0_49BB_1331_11EB;
+        return cast<usize>((mixed ^ mixed >> 31) % limit);
+    }
+}
+
+test "the same seed gives the same numbers"
+{
+    var first = Random.fromSeed(1);
+    var second = Random.fromSeed(1);
+    var [6]bool wasSeen = [false; 6];
+    for (_ in 0..200)
+    {
+        val number = first.below(6);
+        expect(number == second.below(6));
+        wasSeen[number] = true;
+    }
+    expect(wasSeen == [true; 6]);
+}

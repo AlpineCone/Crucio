@@ -1,4 +1,4 @@
-// What SDL can use on Linux. 'tools/update_sdl.py' wrote this with the help of CMake.
+// What SDL can use on Linux. 'update-sdl' in 'tools' wrote this with the help of CMake.
 #ifndef sdlSettingsForLinux
 #define sdlSettingsForLinux
 

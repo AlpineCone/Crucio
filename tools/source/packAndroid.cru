@@ -1,0 +1,133 @@
+// Makes 'runtime/android.tar.zst': what programs for Android are linked with. These are the headers of
+// its C library and of the other libraries that every phone has, and the names in them. Run this to use
+// newer versions of them.
+//
+// It gets them from the Android NDK. Programs then run on every phone with this version of the system or
+// a newer one. The licenses are in the archive.
+
+import std.texts;
+import shared.archives;
+import shared.packing;
+import shared.patterns;
+import shared.programs;
+import shared.storage;
+
+string usage = "usage: crucio run --project tools --mode release-safe pack-android <empty folder for downloads>\n\nNeeds 'curl' and 'zstd'.";
+
+/// Android 10, the first one with variables for each thread. The same as in 'fullTriple' of the compiler.
+uint32 level = 29;
+
+string archiveName = "android-ndk-r29-linux.zip";
+string archiveChecksum = "4abbbcdc842f3d4879206e9695d52709603e52dd68d3c1fff04b3b5e7a308ecf";
+string sysroot = "android-ndk-r29/toolchains/llvm/prebuilt/linux-x86_64/sysroot";
+
+/// What Android calls the processors in 'packing.processors'.
+[2]string processorFolders = ["x86_64-linux-android", "aarch64-linux-android"];
+
+[]string libraries = [
+    "c", "m", "dl", "log", "android", "EGL", "GLESv2", "GLESv3", "OpenSLES", "aaudio", "camera2ndk", "jnigraphics", "mediandk", "nativewindow",
+    "vulkan", "z",
+];
+
+/// C++, other processors, and what only tools for the system do.
+string leftOut = """(c\+\+|arm-linux-androideabi|i686-linux-android|riscv64-linux-android|rdma|scsi|mtd|xen|misc|sound|drm|video|unicode|OMXAL|linux/netfilter[^/]*)/|linux/netfilter""";
+
+void main()
+{
+    val folder = programs.argumentsOrUsage(usage, 1, 1)[0];
+    val address = storage.format("https://dl.google.com/android/repository/{archiveName}");
+    val archive = archives.ZipArchive.open(packing.downloadChecked(address, folder, archiveName, archiveChecksum));
+    defer archive.release();
+    var files = archives.Files.create();
+    defer files.release();
+    files.add("LICENSE", archive.read(storage.format("{sysroot}/NOTICE")));
+
+    var isLeftOut = patterns.Pattern.create(leftOut);
+    defer isLeftOut.release();
+    val headers = storage.format("{sysroot}/usr/include/");
+    for (path in archive.paths())
+    {
+        if (!texts.startsWith(path, headers) || texts.endsWith(path, "/"))
+        {
+            continue;
+        }
+        val name = path[headers.length..];
+        if (!isLeftOut.matchesStart(name))
+        {
+            files.add(targetOf(name), archive.read(path));
+        }
+    }
+    for (i, processor in packing.processors)
+    {
+        for (library in libraries)
+        {
+            val content = archive.read(storage.format("{sysroot}/usr/lib/{processorFolders[i]}/{level}/lib{library}.so"));
+            files.add(storage.format("names/{processor}/{library}"), namesIn(content));
+        }
+    }
+    packing.writeArchive(&files, "android");
+}
+
+/// Where a header goes. Those for one processor get a folder of their own.
+@escapes string targetOf(string name)
+{
+    for (i, folder in processorFolders)
+    {
+        if (texts.startsWith(name, folder) && texts.startsWith(name[folder.length..], "/"))
+        {
+            return storage.format("processors/{packing.processors[i]}{name[folder.length..]}");
+        }
+    }
+    return storage.format("include/{name}");
+}
+
+// ------------------------------------------------------------ names in a library
+
+/// A line with each name that a library has for others, and the size if it is a variable. The library is
+/// an ELF file for 64 bits.
+@escapes []uint8 namesIn([]uint8 library)
+{
+    // The last byte says 64 bits.
+    if (library.length < 64 || texts.textFromBytes(library[..5]) != "\x7FELF\x02")
+    {
+        programs.stop("a library has another format");
+    }
+    val sections = numberAt(library, 40, 8);
+    val sectionSize = numberAt(library, 58, 2);
+    var lines = storage.newSet<string>();
+    defer lines.release();
+    for (number in 0..numberAt(library, 60, 2))
+    {
+        val section = sections + number * sectionSize;
+        val isSymbolTable = numberAt(library, section + 4, 4) == 11;
+        if (!isSymbolTable)
+        {
+            continue;
+        }
+        val names = numberAt(library, sections + numberAt(library, section + 40, 4) * sectionSize + 24, 8);
+        val first = numberAt(library, section + 24, 8);
+        for (index in 0..numberAt(library, section + 32, 8) / 24)
+        {
+            val symbol = first + index * 24;
+            val kind = library[symbol + 4] & 15;
+            val place = numberAt(library, symbol + 6, 2);
+            // Without a type, a variable, a function, or one that is chosen when the program starts. Not
+            // those that come from elsewhere, or are only a number.
+            val isWanted = (kind <= 2 || kind == 10) && place != 0 && place != 0xFFF1;
+            val name = texts.textFromBytes(library[names + numberAt(library, symbol, 4)..]);
+            val length = texts.positionOf(name, "\0") ?? 0;
+            if (isWanted && length > 0)
+            {
+                val isVariable = kind == 1;
+                val size = numberAt(library, symbol + 16, 8);
+                _ = lines.add(if (isVariable) storage.format("{name[..length]} {size}") else storage.copyOf(name[..length]));
+            }
+        }
+    }
+    return packing.sortedLines(&lines);
+}
+
+usize numberAt([]uint8 bytes, usize position, usize size)
+{
+    return cast<usize>(archives.littleEndian(bytes, position, size));
+}

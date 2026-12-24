@@ -1,0 +1,227 @@
+// Checks that the parser of the compiler and 'docs/grammar.lark' accept the same code. It makes small
+// changes to the statements and declarations in 'tests/grammar', asks both about each, and prints
+// every disagreement.
+
+import std.collections;
+import std.console;
+import std.mathematics;
+import std.processes;
+import std.texts;
+import std.threads;
+import shared.grammarCases;
+import shared.parser;
+import shared.patterns;
+import shared.programs;
+import shared.random;
+import shared.storage;
+
+string usage = "usage: crucio run --project tools compare-parsers <path of parserTests> [count] [seed]";
+
+string token = """"{3}.*?"{3}|"(?:[^"\\]|\\.)*"|'(?:[^'\\]|\\.)*'|@\w+|\d[\w.]*|\w+|\.\.\.|\.\.=|<<=|[-+*]%=?|=>|&&|\|\||\?\?|<<|\.\.|[-+*/%&|^=!<>]=|\S""";
+
+/// The compiler gets this many lines at once, so that its answer is short.
+usize linesAtOnce = 1000;
+
+/// How many lines a thread takes at once. It needs a parser of its own for them.
+usize linesForThread = 250;
+
+@escapes []string tokensOf(*patterns.Pattern pattern, @escapes string line)
+{
+    var tokens = storage.newList<string>();
+    for (match in pattern.findAll(line))
+    {
+        tokens.append(line[match.start()..match.end()]);
+    }
+    return tokens.takeItems();
+}
+
+/// Changes a line in one or two places.
+@escapes string mutate(@escapes []string original, @escapes []string pool, *var random.Random numbers)
+{
+    var tokens = storage.newList<string>();
+    defer tokens.release();
+    for (one in original)
+    {
+        tokens.append(one);
+    }
+    val changes = if (numbers.below(4) == 0) 2 else 1;
+    for (_ in 0..changes)
+    {
+        if (tokens.isEmpty())
+        {
+            break;
+        }
+        val at = numbers.below(tokens.count());
+        switch (numbers.below(5))
+        {
+            0 =>
+            {
+                _ = tokens.removeAt(at);
+            }
+            1 => tokens.insertAt(at, pool[numbers.below(pool.length)]),
+            2 =>
+            {
+                tokens.mutableItems()[at] = pool[numbers.below(pool.length)];
+            }
+            3 => collections.swapItems(tokens.mutableItems(), at, numbers.below(tokens.count())),
+            else =>
+            {
+                // Repeats up to four of them.
+                val wanted = 1 + numbers.below(4);
+                val count = if (wanted < tokens.count() - at) wanted else tokens.count() - at;
+                for (i in 0..count)
+                {
+                    tokens.insertAt(at + i, storage.copyOf(tokens.items()[at + 2 * i]));
+                }
+            }
+        }
+    }
+    var line = storage.newText();
+    line.appendJoined(tokens.items(), " ");
+    return line.takeText();
+}
+
+/// Sorts texts, and leaves out those that are there twice.
+@escapes []string sortedWithoutDoubles(collections.List<string> list)
+{
+    val all = list.takeItems();
+    collections.sortItemsBy(all, bool(*string first, *string second) { return texts.comesBefore(*first, *second); });
+    var result = storage.newList<string>();
+    for (i, text in all)
+    {
+        if (i == 0 || text != all[i - 1])
+        {
+            result.append(text);
+        }
+    }
+    return result.takeItems();
+}
+
+struct Question
+{
+    @escapes string text;
+    bool grammarAccepts = false;
+    bool compilerAccepts = false;
+}
+
+/// Returns how many lines only one of the parsers accepts.
+usize compare(string rule, @escapes []string cases, string grammarText, string parserTests, usize count, *var random.Random numbers)
+{
+    var pattern = patterns.Pattern.create(token);
+    defer pattern.release();
+    var list = storage.newList<[]string>();
+    var allTokens = storage.newList<string>();
+    for (line in cases)
+    {
+        val tokens = tokensOf(&pattern, line);
+        list.append(tokens);
+        for (one in tokens)
+        {
+            allTokens.append(one);
+        }
+    }
+    val lines = list.takeItems();
+    val pool = sortedWithoutDoubles(allTokens);
+    var changed = storage.newList<string>();
+    for (_ in 0..count)
+    {
+        changed.append(mutate(lines[numbers.below(lines.length)], pool, numbers));
+    }
+
+    var asked = storage.newList<Question>();
+    for (line in sortedWithoutDoubles(changed))
+    {
+        asked.append(Question { text = line });
+    }
+    val questions = asked.takeItems();
+    threads.runForEachIndex((questions.length + linesForThread - 1) / linesForThread, void(usize i)
+    {
+        var grammarParser = parser.Parser.create(grammarText);
+        defer grammarParser.release();
+        for (*var question in partOf(questions, i, linesForThread))
+        {
+            question.grammarAccepts = switch (grammarParser.read(question.text, rule)) { .Wrong(_) => false, else => true };
+        }
+    });
+    for (i in 0..(questions.length + linesAtOnce - 1) / linesAtOnce)
+    {
+        askCompiler(parserTests, rule, partOf(questions, i, linesAtOnce));
+    }
+
+    var usize valid = 0;
+    var usize different = 0;
+    for (*question in questions)
+    {
+        valid += if (question.grammarAccepts) 1 else 0;
+        if (question.grammarAccepts != question.compilerAccepts)
+        {
+            different += 1;
+            val name = if (question.grammarAccepts) "grammar" else "compiler";
+            console.printLine("only the {name} accepts: {question.text}");
+        }
+    }
+    val kind = if (rule == "start") "declarations" else "statements";
+    console.printLine("{questions.length} {kind}, {valid} valid, {different} disagreements");
+    return different;
+}
+
+/// One of the parts that have this length, except for the last one.
+[]var Question partOf([]var Question questions, usize number, usize length)
+{
+    val start = number * length;
+    return &var questions[start..mathematics.minimumOf(start + length, questions.length)];
+}
+
+void askCompiler(string parserTests, string rule, []var Question questions)
+{
+    var input = storage.newText();
+    defer input.release();
+    for (*question in questions)
+    {
+        input.append("{question.text}\n");
+    }
+    val answer = programs.runForShortAnswer([parserTests, "--verdicts", rule], input.text());
+    var usize count = 0;
+    for (verdict in texts.splitWords(answer))
+    {
+        if (count < questions.length)
+        {
+            questions[count].compilerAccepts = verdict == "1";
+        }
+        count += 1;
+    }
+    if (count != questions.length)
+    {
+        programs.stop("'{parserTests}' gave {count} answers to {questions.length} questions");
+    }
+}
+
+uint64 numberFrom(string text)
+{
+    return texts.readInteger<uint64>(text) catch (_) programs.stop("'{text}' is not a number\n{usage}");
+}
+
+void main()
+{
+    val arguments = programs.argumentsOrUsage(usage, 1, 3);
+    val count = if (arguments.length > 1) cast<usize>(numberFrom(arguments[1])) else 4000;
+    var numbers = random.Random.fromSeed(if (arguments.length > 2) numberFrom(arguments[2]) else 1);
+    val root = programs.repositoryFolder();
+    val grammarText = programs.readText(storage.format("{root}/docs/grammar.lark"));
+
+    var statements = storage.newList<string>();
+    for (name in ["accept.txt", "reject.txt"])
+    {
+        for (line in grammarCases.readCases(root, name))
+        {
+            statements.append(line);
+        }
+    }
+    val declarations = grammarCases.readCases(root, "declarations.txt");
+    var different = compare("statements", statements.takeItems(), grammarText, arguments[0], count / 2, &var numbers);
+    different += compare("start", declarations, grammarText, arguments[0], count / 2, &var numbers);
+    if (different > 0)
+    {
+        processes.exitProgram(1);
+    }
+}

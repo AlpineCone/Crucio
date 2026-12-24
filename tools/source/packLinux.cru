@@ -1,0 +1,213 @@
+// Makes 'runtime/linux.tar.zst': the C library and the small functions of the compiler library that
+// `crucio` compiles for Linux programs which need nothing from the system. Run this to use newer
+// versions of them.
+//
+// It gets musl (MIT license) and parts of compiler-rt (Apache 2.0 with the LLVM exception), leaves out
+// what other processors need, and makes the headers that the makefile of musl makes. The licenses are
+// in the archive.
+
+import std.collections;
+import std.texts;
+import shared.archives;
+import shared.packing;
+import shared.patterns;
+import shared.programs;
+import shared.storage;
+
+string usage = "usage: crucio run --project tools --mode release-safe pack-linux <empty folder for downloads>\n\nNeeds 'curl' and 'zstd'.";
+
+string muslVersion = "1.2.6";
+string muslChecksum = "d585fd3b613c66151fc3249e8ed44f77020cb5e6c1e635a616d3f9f82460512a";
+string llvmVersion = "23.1.8";
+
+/// Files of compiler-rt that are only for other systems.
+[]string skippedFunctions = ["apple_versioning.c", "os_version_check.c", "trampoline_setup.c"];
+
+void main()
+{
+    val folder = programs.argumentsOrUsage(usage, 1, 1)[0];
+    var files = archives.Files.create();
+    defer files.release();
+    addMusl(&var files, folder);
+    addFunctions(&var files, folder);
+    packing.writeArchive(&files, "linux");
+}
+
+// ------------------------------------------------------------ musl
+
+void addMusl(*var archives.Files files, string folder)
+{
+    val address = storage.format("http://archive.ubuntu.com/ubuntu/pool/universe/m/musl/musl_{muslVersion}.orig.tar.gz");
+    val musl = archives.readTarGz(packing.downloadChecked(address, folder, "musl.tar.gz", muslChecksum));
+    defer musl.release();
+    var others = storage.newSet<string>();
+    defer others.release();
+    for (path in musl.paths())
+    {
+        val name = partOf(path, 1);
+        if (partOf(path, 0) == "arch" && name != "generic" && collections.positionOfItem(packing.processors[..], name) == null)
+        {
+            _ = others.add(storage.copyOf(name));
+        }
+    }
+
+    for (path in musl.paths())
+    {
+        if (!isNeeded(path, &others))
+        {
+            continue;
+        }
+        // `import c` must find the headers of one processor in one folder.
+        val name = partOf(path, 3);
+        if (partOf(path, 0) == "arch" && partOf(path, 2) == "bits")
+        {
+            for (processor in packing.processors)
+            {
+                val isGeneric = partOf(path, 1) == "generic";
+                if (partOf(path, 1) == processor || isGeneric && !musl.contains(storage.format("arch/{processor}/bits/{name}")))
+                {
+                    files.add(storage.format("musl/bits/{processor}/bits/{name}"), musl.read(path));
+                }
+            }
+            continue;
+        }
+        files.add(storage.format("musl/{path}"), musl.read(path));
+    }
+
+    for (processor in packing.processors)
+    {
+        val own = musl.readText(storage.format("arch/{processor}/bits/alltypes.h.in"));
+        val common = musl.readText("include/alltypes.h.in");
+        files.addText(storage.format("musl/bits/{processor}/bits/alltypes.h"), allTypes(storage.format("{own}{common}")));
+
+        val calls = musl.readText(storage.format("arch/{processor}/bits/syscall.h.in"));
+        var both = storage.newText();
+        both.writeText(calls);
+        for (line in texts.splitLines(calls))
+        {
+            val parts = texts.splitAtFirst(line, "__NR_") ?? continue;
+            both.append("{parts.before}SYS_{parts.after}\n");
+        }
+        files.addText(storage.format("musl/bits/{processor}/bits/syscall.h"), both.takeText());
+    }
+    files.addText("musl/src/internal/version.h", storage.format("#define VERSION \"{muslVersion}\"\n"));
+}
+
+/// One of the parts of a path between the slashes, or an empty text.
+string partOf(string path, usize number)
+{
+    var usize count = 0;
+    for (part in texts.split(path, "/"))
+    {
+        if (count == number)
+        {
+            return part;
+        }
+        count += 1;
+    }
+    return "";
+}
+
+bool isNeeded(string path, *collections.Set<string> otherProcessors)
+{
+    if (collections.positionOfItem(["src", "include", "arch", "crt", "ldso", "COPYRIGHT"], partOf(path, 0)) == null || texts.endsWith(path, ".in"))
+    {
+        return false;
+    }
+    for (part in texts.split(path, "/"))
+    {
+        if (otherProcessors.contains(part))
+        {
+            return false;
+        }
+    }
+    // The older allocator, and the dynamic linker except for how a program starts.
+    if (texts.startsWith(path, "src/malloc/oldmalloc/") || partOf(path, 0) == "ldso" && path != "ldso/dlstart.c")
+    {
+        return false;
+    }
+    return !texts.contains(path, "crti") && !texts.contains(path, "crtn");
+}
+
+/// What 'tools/mkalltypes.sed' of musl does.
+@escapes string allTypes(string text)
+{
+    var plain = patterns.Pattern.create("""TYPEDEF (.*) ([^ ]*);$""");
+    defer plain.release();
+    var compound = patterns.Pattern.create("""(STRUCT|UNION) +([^ ]*) (.*);$""");
+    defer compound.release();
+    var result = storage.newText();
+    for (line in texts.splitLines(text))
+    {
+        val typedef = plain.matchAt(line, 0);
+        val composed = compound.matchAt(line, 0);
+        if (typedef != null)
+        {
+            val name = typedef.group(2);
+            addGuarded(&var result, name, storage.format("typedef {typedef.group(1)} {name};"));
+        }
+        else if (composed != null)
+        {
+            val kind = if (composed.group(1) == "STRUCT") "struct" else "union";
+            val name = composed.group(2);
+            addGuarded(&var result, storage.format("{kind}_{name}"), storage.format("{kind} {name} {composed.group(3)};"));
+        }
+        else
+        {
+            result.append("{line}\n");
+        }
+    }
+    return result.takeText();
+}
+
+void addGuarded(*var texts.TextBuilder result, string name, string line)
+{
+    result.append("#if defined(__NEED_{name}) && !defined(__DEFINED_{name})\n{line}\n#define __DEFINED_{name}\n#endif\n\n");
+}
+
+// ------------------------------------------------------------ compiler-rt
+
+/// The functions for numbers that processors cannot handle by themselves.
+void addFunctions(*var archives.Files files, string folder)
+{
+    val address = storage.format("https://raw.githubusercontent.com/llvm/llvm-project/llvmorg-{llvmVersion}/compiler-rt");
+    val lists = texts.textFromBytes(packing.download(storage.format("{address}/lib/builtins/CMakeLists.txt"), folder, "builtins/CMakeLists.txt"));
+    var waiting = storage.newList<string>();
+    defer waiting.release();
+    for (group in ["GENERIC_SOURCES", "GENERIC_TF_SOURCES", "x86_80_BIT_SOURCES"])
+    {
+        var pattern = patterns.Pattern.create(storage.format("""set\({group}\n(.*?)\)"""), patterns.PatternOptions { dotMatchesAll = true });
+        defer pattern.release();
+        val found = pattern.find(lists) ?? programs.stop("the makefile of compiler-rt has no '{group}'");
+        for (name in texts.splitWords(found.group(1)))
+        {
+            if (collections.positionOfItem(skippedFunctions, name) == null)
+            {
+                waiting.append(storage.copyOf(name));
+            }
+        }
+    }
+    // Those with a large stack frame call these on Windows.
+    waiting.append("assembly.h");
+    waiting.append("x86_64/chkstk.S");
+    waiting.append("aarch64/chkstk.S");
+
+    var include = patterns.Pattern.create("""^\s*#\s*include "([^"/]+)["]""", patterns.PatternOptions { hasLines = true });
+    defer include.release();
+    while (true)
+    {
+        val name = storage.copyOf(waiting.removeLast() ?? break);
+        val path = storage.format("builtins/{name}");
+        if (files.contains(path))
+        {
+            continue;
+        }
+        val content = packing.download(storage.format("{address}/lib/builtins/{name}"), folder, path);
+        files.add(path, content);
+        for (match in include.findAll(texts.textFromBytes(content)))
+        {
+            waiting.append(storage.copyOf(match.group(1)));
+        }
+    }
+    files.add("builtins/LICENSE.TXT", packing.download(storage.format("{address}/LICENSE.TXT"), folder, "builtins/LICENSE.TXT"));
+}

@@ -30,7 +30,7 @@ const char* const virtualFolder = "/__crucio__";
 
 namespace {
 
-/// Programs run with version 2.31 of glibc and all newer ones. See tools/pack_glibc.py.
+/// Programs run with version 2.31 of glibc and all newer ones. See tools/source/packGlibc.cru.
 constexpr const char* glibcVersion = "31";
 
 /// Files that never change, for many threads. All of their paths are absolute.

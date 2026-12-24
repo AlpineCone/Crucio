@@ -2,7 +2,7 @@
 //
 // This file is the authority on what parses. Whether a program that parses is
 // also valid is decided by the rules in reference.md.
-// tools/check_grammar.py parses every sample in reference.md and every case in
+// check-grammar in tools parses every sample in reference.md and every case in
 // tests/grammar with this file, and fails if any of them has two readings.
 
 start: item*

@@ -1,0 +1,31 @@
+// The test cases in 'tests/grammar', with one in each line.
+
+import std.texts;
+import shared.programs;
+import shared.storage;
+
+/// The cases in a file, without empty lines and comments.
+@escapes pub []string readCases(string root, string name)
+{
+    val text = programs.readText(storage.format("{root}/tests/grammar/{name}"));
+    var cases = storage.newList<string>();
+    for (line in texts.splitLines(text))
+    {
+        if (texts.trimSpaces(line).length > 0 && !texts.startsWith(line, "//"))
+        {
+            cases.append(line);
+        }
+    }
+    return cases.takeItems();
+}
+
+/// The number of the line that comes after this text.
+pub usize countLines(string text)
+{
+    var usize count = 1;
+    for (letter in text)
+    {
+        count += if (letter == '\n') 1 else 0;
+    }
+    return count;
+}

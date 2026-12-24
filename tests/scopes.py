@@ -345,7 +345,7 @@ def program(number):
             pathlib.Path(path).write_text("\n".join(lines + more))
             result = subprocess.run([compiler, "check", path], capture_output=True, text=True, timeout=60)
             if result.returncode not in (0, 1) or "bug in the compiler" in result.stderr:
-                raise RuntimeError(result.stderr[-1000:])
+                raise RuntimeError(f"program {number} with seed {seed}, exit code {result.returncode}: {result.stderr[-1000:]}")
             return result.stderr
 
         for step in range(5):
@@ -392,7 +392,25 @@ def program(number):
     return problems, tried, len(accepted) + len(entries)
 
 
+def limit_memory():
+    """Stops a compiler that takes all memory, so that the seed is known and not the whole machine stops."""
+    try:
+        import resource
+    except ImportError:
+        return  # Windows
+    before = resource.getrlimit(resource.RLIMIT_AS)
+    try:
+        resource.setrlimit(resource.RLIMIT_AS, (3 << 30, before[1]))
+        works = subprocess.run([compiler, "help"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL).returncode == 0
+    except (OSError, ValueError):
+        works = False
+    if not works:  # The sanitizers reserve more than any machine has.
+        resource.setrlimit(resource.RLIMIT_AS, before)
+
+
 def main():
+    print(f"seed {seed}", flush=True)
+    limit_memory()
     with concurrent.futures.ThreadPoolExecutor(os.cpu_count()) as pool:
         results = list(pool.map(program, range(count)))
     problems = [problem for result in results for problem in result[0]]

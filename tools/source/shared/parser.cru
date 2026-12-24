@@ -1,0 +1,367 @@
+// Parses a text with any grammar, and finds out whether there is more than one way to read it. This
+// is Earley's algorithm: it follows all ways at once, from one place in the text to the next.
+
+import std.collections;
+import shared.grammar;
+import shared.storage;
+
+pub enum Reading
+{
+    /// The text is wrong, and nothing that the grammar allows follows this place.
+    Wrong(usize position),
+    One,
+    Several,
+}
+
+/// One way to write a rule, of which some symbols were found in the text.
+struct ItemKey
+{
+    usize rule;
+    usize way;
+    usize foundCount;
+    usize start;
+    usize end;
+}
+
+struct Item
+{
+    ItemKey key;
+    /// The same with one symbol less, and the rule that was found for that symbol.
+    ?usize before = null;
+    ?usize lastRule = null;
+    /// The next item that waits for the same rule at the same place.
+    ?usize nextWaiting = null;
+    /// Whether something else leads here too.
+    bool isAmbiguous = false;
+}
+
+struct RuleKey
+{
+    usize rule;
+    usize start;
+    usize end;
+}
+
+/// A rule that was found from its first symbol to the last.
+struct FoundRule
+{
+    usize item;
+    bool isAmbiguous = false;
+}
+
+enum TokenEnd
+{
+    Unknown,
+    Nowhere,
+    At(usize end),
+}
+
+pub resource struct Parser
+{
+    grammar.Grammar grammar;
+    // Everything below is about the current text.
+    collections.List<Item> items;
+    collections.Map<ItemKey, usize> itemNumbers;
+    collections.Map<RuleKey, usize> foundNumbers;
+    collections.List<FoundRule> foundRules;
+    /// The first item that waits for a rule at a place, by 'place * number of rules + rule'.
+    collections.List<?usize> waiting;
+    /// The items that end at each place.
+    collections.List<collections.List<usize>> itemsAt;
+    /// What is known about each token at the current place.
+    collections.List<TokenEnd> tokenEnds;
+
+    pub Self create(string grammarText)
+    {
+        return Self
+        {
+            grammar = grammar.Grammar.read(grammarText),
+            items = storage.newList<Item>(),
+            itemNumbers = storage.newMap<ItemKey, usize>(),
+            foundNumbers = storage.newMap<RuleKey, usize>(),
+            foundRules = storage.newList<FoundRule>(),
+            waiting = storage.newList<?usize>(),
+            itemsAt = storage.newList<collections.List<usize>>(),
+            tokenEnds = storage.newList<TokenEnd>(),
+        };
+    }
+
+    /// How many ways there are to read the whole text as this rule.
+    pub Reading read(*var self, string text, string ruleName)
+    {
+        self.forgetText(text);
+        val rule = self.grammar.ruleWithName(ruleName);
+        self.addRule(rule, 0);
+        var usize lastPlace = 0;
+        for (place in 0..=text.length)
+        {
+            if (self.itemsAt.items()[place].isEmpty())
+            {
+                continue;
+            }
+            lastPlace = place;
+            var usize next = 0;
+            while (next < self.itemsAt.items()[place].count())
+            {
+                self.continueItem(self.itemsAt.items()[place].items()[next], place);
+                next += 1;
+            }
+            self.readTokens(text, place);
+            if (self.skipIgnored(text, place) == text.length)
+            {
+                val found = self.foundNumbers.get(RuleKey { rule = rule, start = 0, end = place });
+                if (found != null)
+                {
+                    return if (self.isAmbiguous(found)) .Several else .One;
+                }
+            }
+        }
+        return .Wrong(self.skipIgnored(text, lastPlace));
+    }
+
+    void forgetText(*var self, string text)
+    {
+        self.items.clear();
+        self.itemNumbers.clear();
+        self.foundNumbers.clear();
+        self.foundRules.clear();
+        self.waiting.clear();
+        for (_ in 0..(text.length + 1) * self.grammar.rules.count())
+        {
+            self.waiting.append(null);
+        }
+        for (*var list in self.itemsAt.mutableItems())
+        {
+            list.clear();
+        }
+        while (self.itemsAt.count() <= text.length)
+        {
+            self.itemsAt.append(storage.newList<usize>());
+        }
+    }
+
+    /// Looks for all ways to write a rule from here on.
+    void addRule(*var self, usize rule, usize place)
+    {
+        for (way in 0..self.grammar.rules.items()[rule].ways.length)
+        {
+            self.addItem(Item { key = ItemKey { rule = rule, way = way, foundCount = 0, start = place, end = place } });
+        }
+    }
+
+    void addItem(*var self, Item item)
+    {
+        val known = self.itemNumbers.get(item.key);
+        if (known != null)
+        {
+            val same = &var self.items.mutableItems()[known];
+            if (same.before != item.before || same.lastRule != item.lastRule)
+            {
+                same.isAmbiguous = true;
+            }
+            return;
+        }
+        val number = self.items.count();
+        self.itemNumbers.set(item.key, number);
+        self.items.append(item);
+        self.itemsAt.mutableItems()[item.key.end].append(number);
+    }
+
+    /// Adds the item with one symbol more, which ends here.
+    void addLonger(*var self, usize number, ?usize lastRule, usize end)
+    {
+        var key = self.items.items()[number].key;
+        key.foundCount += 1;
+        key.end = end;
+        self.addItem(Item { key = key, before = number, lastRule = lastRule });
+    }
+
+    void continueItem(*var self, usize number, usize place)
+    {
+        val key = self.items.items()[number].key;
+        val way = self.grammar.rules.items()[key.rule].ways[key.way];
+        if (key.foundCount == way.length)
+        {
+            self.finishRule(number, key);
+            return;
+        }
+        switch (way[key.foundCount])
+        {
+            .Token(_) => {}
+            .Rule(rule) =>
+            {
+                val first = &var self.waiting.mutableItems()[place * self.grammar.rules.count() + rule];
+                val isNew = *first == null;
+                self.items.mutableItems()[number].nextWaiting = *first;
+                *first = number;
+                if (isNew)
+                {
+                    self.addRule(rule, place);
+                }
+                // It may have been found already, if it can be empty.
+                val found = self.foundNumbers.get(RuleKey { rule = rule, start = place, end = place });
+                if (found != null)
+                {
+                    self.addLonger(number, found, place);
+                }
+            }
+        }
+    }
+
+    /// A rule was found. Everything that waited for it where it starts goes on.
+    void finishRule(*var self, usize number, ItemKey key)
+    {
+        val ruleKey = RuleKey { rule = key.rule, start = key.start, end = key.end };
+        val known = self.foundNumbers.get(ruleKey);
+        if (known != null)
+        {
+            // An item comes here once, so this is another way to write the rule.
+            self.foundRules.mutableItems()[known].isAmbiguous = true;
+            return;
+        }
+        val found = self.foundRules.count();
+        self.foundRules.append(FoundRule { item = number });
+        self.foundNumbers.set(ruleKey, found);
+        var waiting = self.waiting.items()[key.start * self.grammar.rules.count() + key.rule];
+        while (waiting != null)
+        {
+            val item = waiting ?? break;
+            waiting = self.items.items()[item].nextWaiting;
+            self.addLonger(item, found, key.end);
+        }
+    }
+
+    /// Looks for the tokens that the items at this place wait for. They can start here or behind spaces.
+    void readTokens(*var self, string text, usize place)
+    {
+        val start = self.skipIgnored(text, place);
+        self.tokenEnds.clear();
+        for (_ in 0..self.grammar.tokens.count())
+        {
+            self.tokenEnds.append(.Unknown);
+        }
+        for (i in 0..self.itemsAt.items()[place].count())
+        {
+            val number = self.itemsAt.items()[place].items()[i];
+            val key = self.items.items()[number].key;
+            val way = self.grammar.rules.items()[key.rule].ways[key.way];
+            if (key.foundCount == way.length)
+            {
+                continue;
+            }
+            switch (way[key.foundCount])
+            {
+                .Rule(_) => {}
+                .Token(token) =>
+                {
+                    val end = self.endOfToken(text, start, token);
+                    if (end != null)
+                    {
+                        self.addLonger(number, null, end);
+                    }
+                }
+            }
+        }
+    }
+
+    /// Many items wait for the same token, so this remembers the answer.
+    ?usize endOfToken(*var self, string text, usize start, usize token)
+    {
+        val known = &var self.tokenEnds.mutableItems()[token];
+        if (*known == .Unknown)
+        {
+            val end = self.grammar.tokens.items()[token].endFrom(text, start);
+            *known = if (end != null) .At(end) else .Nowhere;
+        }
+        return switch (*known)
+        {
+            .At(end) => end,
+            else => null,
+        };
+    }
+
+    /// Where the spaces and comments end that start here.
+    usize skipIgnored(*self, string text, usize place)
+    {
+        var end = place;
+        while (true)
+        {
+            val start = end;
+            for (token in self.grammar.ignored.items())
+            {
+                end = self.grammar.tokens.items()[token].endFrom(text, end) ?? end;
+            }
+            if (end == start)
+            {
+                return end;
+            }
+        }
+    }
+
+    /// Whether there is a second way to any part of a rule that was found.
+    bool isAmbiguous(*self, usize wholeRule)
+    {
+        var rules = collections.List<usize>.create();
+        defer rules.release();
+        rules.append(wholeRule);
+        while (true)
+        {
+            val rule = self.foundRules.items()[rules.removeLast() ?? return false];
+            if (rule.isAmbiguous)
+            {
+                return true;
+            }
+            var ?usize part = rule.item;
+            while (part != null)
+            {
+                val item = self.items.items()[part ?? break];
+                if (item.isAmbiguous)
+                {
+                    return true;
+                }
+                val inside = item.lastRule;
+                if (inside != null)
+                {
+                    rules.append(inside);
+                }
+                part = item.before;
+            }
+        }
+    }
+
+    pub void release(self)
+    {
+        self.grammar.release();
+        self.items.release();
+        self.itemNumbers.release();
+        self.foundNumbers.release();
+        self.foundRules.release();
+        self.waiting.release();
+        self.tokenEnds.release();
+        self.itemsAt.releaseEach(void(collections.List<usize> list) { list.release(); });
+    }
+}
+
+test "how many ways there are to read a text"
+{
+    var parser = Parser.create("""
+start: sum*                 // Also nothing.
+?sum: number | sum "+" sum -> add
+    | "(" [sum ("," sum)*] ")"
+number: NUMBER
+twice: NUMBER | number
+NUMBER: /[0-9]+/
+%ignore /\s+/
+""");
+    defer parser.release();
+    val one = ["", "  ", "12", "1 + 2", " (1 , 2+3) () "];
+    for (text in one)
+    {
+        expect(parser.read(text, "start") == .One);
+    }
+    expect(parser.read("1 + 2 + 3", "start") == .Several);
+    expect(parser.read("((1 + 2 + 3)) 4", "start") == .Several);
+    expect(parser.read("5", "twice") == .Several);
+    expect(parser.read("1 + ", "start") == .Wrong(4));
+    expect(parser.read("(1, , 2)", "start") == .Wrong(4));
+}
