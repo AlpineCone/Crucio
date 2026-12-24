@@ -32,7 +32,8 @@ uint64 numberOf(string text)
     return number;
 }
 
-pub void save(string settingsPath, string folder, []editor.OpenFile openFiles, usize current, []breakpoints.Breakpoint stops)
+/// Keeps those of the files and breakpoints that are a part of the project.
+pub void save(string settingsPath, string folder, []editor.OpenFile openFiles, usize current, []breakpoints.Breakpoint stops, capturing bool(string) isPart)
 {
     val path = pathFor(settingsPath, folder);
     defer path.release();
@@ -50,6 +51,10 @@ pub void save(string settingsPath, string folder, []editor.OpenFile openFiles, u
     writer.startList();
     for (i, *file in openFiles)
     {
+        if (!isPart(file.document.path()))
+        {
+            continue;
+        }
         writer.startObject();
         writer.writeName("path");
         writer.writeText(file.document.path());
@@ -67,6 +72,10 @@ pub void save(string settingsPath, string folder, []editor.OpenFile openFiles, u
     writer.startList();
     for (*stop in stops)
     {
+        if (!isPart(stop.path()))
+        {
+            continue;
+        }
         writer.startObject();
         writer.writeName("path");
         writer.writeText(stop.path());
@@ -154,7 +163,7 @@ test "what is remembered about a project"
     defer open.releaseEach(void(editor.OpenFile each) { each.release(); });
     open.append(editor.OpenFile.create(documents.Document.create(settings, "one\ntwo\nthree")));
     open.mutableItems()[0].document.moveTo(5, false);
-    save(settings, "/a/project", open.items(), 0, stops.all.items());
+    save(settings, "/a/project", open.items(), 0, stops.all.items(), bool(string _) { return true; });
 
     var again = breakpoints.Breakpoints.create();
     defer again.release();
@@ -168,5 +177,8 @@ test "what is remembered about a project"
     expect(count == 1 && again.all.count() == 1);
     expect(again.all.items()[0].line == 7 && again.all.items()[0].condition.text() == "a > \"b\"");
     load(settings, "/another", &var again, void(Shown _) { count += 1; });
+    expect(count == 1);
+    save(settings, "/a/project", open.items(), 0, stops.all.items(), bool(string path) { return path != settings; });
+    load(settings, "/a/project", &var again, void(Shown _) { count += 1; });
     expect(count == 1);
 }

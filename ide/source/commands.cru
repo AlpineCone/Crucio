@@ -61,6 +61,12 @@ pub enum Command
     RenameFile,
     DeleteFile,
     About,
+    // These are about the project in the list that was clicked.
+    ChooseProject,
+    BuildProject,
+    TestProject,
+    UseProject,
+    CloseThisProject,
 
     pub string title(*self)
     {
@@ -120,6 +126,11 @@ pub enum Command
             .RenameFile => "Rename…",
             .DeleteFile => "Delete…",
             .About => "About this program",
+            .ChooseProject => "Choose for Run and Debug",
+            .BuildProject => "Build this project",
+            .TestProject => "Run its tests",
+            .UseProject => "Use another project in it…",
+            .CloseThisProject => "Close this project",
         };
     }
 
@@ -132,7 +143,7 @@ pub enum Command
             .NewFile => .NewFile,
             .NewFolder => .NewFolder,
             .Save, .SaveAll => .Save,
-            .CloseFile => .Close,
+            .CloseFile, .CloseThisProject => .Close,
             .Undo => .Undo,
             .Redo => .Redo,
             .Cut => .Cut,
@@ -150,8 +161,10 @@ pub enum Command
             .StepOut => .StepOut,
             .ToggleBreakpoint => .Dot,
             .Stop => .Stop,
-            .Test => .Test,
-            .Build => .Check,
+            .Test, .TestProject => .Test,
+            .Build, .BuildProject => .Check,
+            .ChooseProject => .Run,
+            .UseProject => .Module,
             .RenameFile, .RenameSymbol => .Rename,
             .DeleteFile => .Trash,
             .About => .Information,
@@ -237,7 +250,8 @@ pub enum MenuKind
     InCode, // The ones at the mouse.
     InFiles,
     InMargin, // Next to the numbers of the lines.
-    InFolder, // Where there are no more files.
+    InProject,
+    InSpace, // Below the last project.
 }
 
 /// What a menu offers. A null is a line between two groups.
@@ -254,7 +268,8 @@ pub []?Command commandsOf(MenuKind menu)
         .InCode => inCodeMenu,
         .InFiles => inFilesMenu,
         .InMargin => inMarginMenu,
-        .InFolder => inFolderMenu,
+        .InProject => inProjectMenu,
+        .InSpace => inSpaceMenu,
     };
 }
 
@@ -266,8 +281,15 @@ pub []?Command commandsOf(MenuKind menu)
 []?Command inMarginMenu = [.BreakpointCondition, .BreakpointMessage, null, .RemoveBreakpoints, null, .FoldFunctions, .UnfoldAll];
 []?Command helpMenu = [.About];
 []?Command inCodeMenu = [.Cut, .Copy, .Paste, null, .GoToDefinition, .FindUses, .RenameSymbol, .ShowFixes, null, .ToggleComment, .FormatFile];
-[]?Command inFolderMenu = [.NewFile, .NewFolder];
+[]?Command inProjectMenu = [.NewFile, .NewFolder, null, .ChooseProject, .BuildProject, .TestProject, null, .UseProject, null, .CloseThisProject];
+[]?Command inSpaceMenu = [.NewProject, .OpenFolder];
 []?Command inFilesMenu = [.NewFile, .NewFolder, null, .RenameFile, .DeleteFile];
+
+/// Whether a menu is where the mouse was, and not in the bar at the top.
+pub bool isAtMouse(MenuKind menu)
+{
+    return switch (menu) { .InCode, .InFiles, .InMargin, .InProject, .InSpace => true, else => false };
+}
 
 pub string titleOf(MenuKind menu)
 {

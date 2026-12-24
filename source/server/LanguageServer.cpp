@@ -12,7 +12,6 @@
 #include <functional>
 #include <iostream>
 #include <mutex>
-#include <set>
 #include <thread>
 
 namespace crucio {
@@ -149,7 +148,7 @@ public:
         std::thread([this] { inbox.read(); }).detach();
         json::Object message;
         while (true) {
-            switch (inbox.next(message, changedPaths.empty())) {
+            switch (inbox.next(message, !hasChanges)) {
             case Inbox::Result::Closed: return wasShutDown ? 0 : 1;
             case Inbox::Result::Quiet: publish(); break;
             case Inbox::Result::Message:
@@ -165,7 +164,7 @@ private:
     Inbox inbox;
     Workspace workspace;
     Answers answers{workspace};
-    std::set<std::string> changedPaths; ///< Files whose problems are not known yet.
+    bool hasChanges = false; ///< Whether there may be other problems than those that were sent.
     std::map<std::string, json::Array> shown; ///< The problems that the editor has, by path.
     bool wasShutDown = false;
 
@@ -179,7 +178,7 @@ private:
         if (method == "textDocument/didOpen") {
             const json::Object* document = parameters.getObject("textDocument");
             workspace.open(path, document != nullptr ? document->getString("text").value_or("").str() : "");
-            changedPaths.insert(path);
+            hasChanges = true;
         } else if (method == "textDocument/didChange") {
             const json::Array* changes = parameters.getArray("contentChanges");
             std::string text = workspace.textOf(path).value_or("");
@@ -189,22 +188,43 @@ private:
                 }
             }
             workspace.open(path, std::move(text));
-            changedPaths.insert(path);
+            hasChanges = true;
         } else if (method == "textDocument/didClose") {
             workspace.close(path);
-            changedPaths.erase(path);
             if (shown.erase(path) != 0) {
                 publish(path, {});
             }
-            for (const std::string& other : workspace.openPaths()) {
-                changedPaths.insert(other);
-            }
+            hasChanges = true;
         } else if (method == "textDocument/didSave" || method == "workspace/didChangeWatchedFiles") {
             workspace.forget();
-            for (const std::string& other : workspace.openPaths()) {
-                changedPaths.insert(other);
+            hasChanges = true;
+        } else if (method == "initialized") {
+            hasChanges = true; // Of the folders.
+        } else if (method == "workspace/didChangeWorkspaceFolders") {
+            const json::Object* event = parameters.getObject("event");
+            for (const std::string& folder : foldersIn(event != nullptr ? event->getArray("added") : nullptr)) {
+                workspace.addFolder(folder);
+            }
+            for (const std::string& folder : foldersIn(event != nullptr ? event->getArray("removed") : nullptr)) {
+                workspace.removeFolder(folder);
+            }
+            hasChanges = true;
+        }
+    }
+
+    static std::vector<std::string> foldersIn(const json::Array* list) {
+        std::vector<std::string> result;
+        for (const json::Value& each : list != nullptr ? *list : json::Array()) {
+            const json::Object* folder = each.getAsObject();
+            std::string path = pathOfAddress(folder != nullptr ? folder->getString("uri").value_or("").str() : "");
+            while (path.size() > 1 && path.ends_with('/')) {
+                path.pop_back();
+            }
+            if (!path.empty()) {
+                result.push_back(std::move(path));
             }
         }
+        return result;
     }
 
     std::string changedText(const std::string& path, std::string text, const json::Object& change) const {
@@ -223,14 +243,11 @@ private:
         send(json::Object{{"method", "textDocument/publishDiagnostics"}, {"params", json::Object{{"uri", addressOf(path)}, {"diagnostics", std::move(list)}}}});
     }
 
-    /// Sends the problems of all files that may have changed.
+    /// Sends the problems of all files where they are not the same as before.
     void publish() {
         // A change in one file can break any other one.
-        std::map<std::string, json::Array> now;
-        for (const std::string& path : workspace.openPaths()) {
-            now.merge(answers.problems(path));
-        }
-        changedPaths.clear();
+        std::map<std::string, json::Array> now = answers.problems();
+        hasChanges = false;
         for (const auto& [path, list] : shown) {
             if (!list.empty() && !now.contains(path)) {
                 publish(path, {});
@@ -312,6 +329,9 @@ private:
         const json::Object* general = abilities != nullptr ? abilities->getObject("general") : nullptr;
         const json::Array* encodings = general != nullptr ? general->getArray("positionEncodings") : nullptr;
         workspace.countsInBytes = encodings != nullptr && !encodings->empty() && encodings->front() == json::Value("utf-8");
+        for (const std::string& folder : foldersIn(parameters.getArray("workspaceFolders"))) {
+            workspace.addFolder(folder);
+        }
         json::Object able{
             {"positionEncoding", workspace.countsInBytes ? "utf-8" : "utf-16"},
             {"textDocumentSync", json::Object{{"openClose", true}, {"change", 2}, {"save", true}}},
@@ -324,6 +344,7 @@ private:
             {"documentHighlightProvider", true},
             {"documentSymbolProvider", true},
             {"workspaceSymbolProvider", true},
+            {"workspace", json::Object{{"workspaceFolders", json::Object{{"supported", true}, {"changeNotifications", true}}}}},
             {"foldingRangeProvider", true},
             {"selectionRangeProvider", true},
             {"inlayHintProvider", true},

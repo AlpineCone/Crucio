@@ -1,6 +1,7 @@
 // Asks the compiler about the code, over its language server.
 
 import std.collections;
+import std.files;
 import std.json;
 import std.processes;
 import std.texts;
@@ -196,10 +197,10 @@ pub resource struct Assistant
     /// Why something did not work, or nothing.
     pub texts.TextBuilder message;
 
-    /// Starts the server of this compiler for a folder.
-    @escapes pub processes.ProcessError!Self start(string compiler, string folder, void() onChange)
+    /// Starts the server of this compiler.
+    @escapes pub processes.ProcessError!Self start(string compiler, void() onChange)
     {
-        val connection = try connections.Connection.start([compiler, "language-server"], folder, false, onChange);
+        val connection = try connections.Connection.start([compiler, "language-server"], "", false, onChange);
         var result = Self
         {
             connection = connection,
@@ -220,7 +221,7 @@ pub resource struct Assistant
             message = texts.TextBuilder.create(),
             formattedPath = texts.TextBuilder.create(),
         };
-        result.introduce(folder);
+        result.introduce();
         return result;
     }
 
@@ -307,14 +308,14 @@ pub resource struct Assistant
         self.send(content.text(), isFirst);
     }
 
-    void introduce(*var self, string folder)
+    void introduce(*var self)
     {
         _ = self.ask("initialize", .Start, void(*var json.JsonWriter writer)
         {
             writer.writeName("processId");
             writer.writeNull();
             writer.writeName("rootUri");
-            writeAddress(writer, folder);
+            writer.writeNull();
             writer.writeName("capabilities");
             writer.startObject();
             writer.writeName("general");
@@ -324,6 +325,32 @@ pub resource struct Assistant
             writer.writeText("utf-8");
             writer.endList();
             writer.endObject();
+            writer.endObject();
+        });
+    }
+
+    /// Says that a project was opened or closed.
+    pub void changeProject(*var self, string folder, bool isOpen)
+    {
+        self.tell("workspace/didChangeWorkspaceFolders", false, void(*var json.JsonWriter writer)
+        {
+            writer.writeName("event");
+            writer.startObject();
+            for (name in ["added", "removed"])
+            {
+                writer.writeName(name);
+                writer.startList();
+                if ((name == "added") == isOpen)
+                {
+                    writer.startObject();
+                    writer.writeName("uri");
+                    writeAddress(writer, folder);
+                    writer.writeName("name");
+                    writer.writeText(files.fileNameOf(folder));
+                    writer.endObject();
+                }
+                writer.endList();
+            }
             writer.endObject();
         });
     }

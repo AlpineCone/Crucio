@@ -1,0 +1,241 @@
+// Questions about the folders of projects, and changes in their 'project.cru'.
+
+import std.files;
+import std.texts;
+import assistant;
+import documents;
+
+/// Whether a path is a folder, or something in it.
+pub bool isInside(string path, string folder)
+{
+    return folder.length > 0 && texts.startsWith(path, folder) && (path.length == folder.length || path[folder.length] == '/' || texts.endsWith(folder, "/"));
+}
+
+/// Which of the folders a path belongs to. When one is inside of another, the inner one has it.
+pub ?usize ownerOf(string path, []string folders)
+{
+    var ?usize result = null;
+    for (i, folder in folders)
+    {
+        val best = result;
+        if (isInside(path, folder) && (best == null || folder.length > folders[best].length))
+        {
+            result = i;
+        }
+    }
+    return result;
+}
+
+/// The path of a project's description.
+@escapes pub texts.TextBuilder descriptionOf(string folder)
+{
+    var path = assistant.copyOf(folder);
+    files.appendPath(&var path, "project.cru");
+    return path;
+}
+
+/// Whether a project makes only libraries, so that nothing in it can run.
+pub bool isLibrary(string folder)
+{
+    val path = descriptionOf(folder);
+    defer path.release();
+    val text = files.readTextFile(path.text()) catch (_) return false;
+    defer text.release();
+    return makesOnlyLibraries(text.text());
+}
+
+/// Counts words, which is enough for what is not computed.
+bool makesOnlyLibraries(string text)
+{
+    var usize outputs = 0;
+    var usize others = 0;
+    for (line in texts.splitLines(text))
+    {
+        val code = (texts.splitAtFirst(line, "//") ?? texts.SplitText { before = line, after = "" }).before;
+        outputs += countOf(code, "Output {") + countOf(code, "Output{");
+        outputs += if (texts.endsWith(texts.trimSpaces(code), "Output")) 1 else 0;
+        others += countOf(code, ".StaticLibrary") + countOf(code, ".SharedLibrary") + countOf(code, ".Object");
+    }
+    return outputs > 0 && others >= outputs;
+}
+
+usize countOf(string text, string wanted)
+{
+    var usize count = 0;
+    var rest = text;
+    while (true)
+    {
+        val found = texts.positionOf(rest, wanted) ?? return count;
+        count += 1;
+        rest = rest[found + wanted.length..];
+    }
+}
+
+/// The way from one folder to another, such as "../shapes".
+@escapes pub texts.TextBuilder wayTo(string from, string to)
+{
+    var usize shared = 0; // How much of both is the same, up to a slash.
+    for (i in 0..from.length + 1)
+    {
+        val endsHere = (i == from.length || from[i] == '/') && (i == to.length || i < to.length && to[i] == '/');
+        if (endsHere)
+        {
+            shared = i;
+        }
+        if (i >= from.length || i >= to.length || from[i] != to[i])
+        {
+            break;
+        }
+    }
+    var way = texts.TextBuilder.create();
+    if (shared == 0)
+    {
+        way.writeText(to); // Nothing leads from one drive of Windows to another.
+        return way;
+    }
+    for (_ in 0..countOf(from[shared..], "/"))
+    {
+        way.writeText(if (way.length() == 0) ".." else "/..");
+    }
+    val rest = if (shared < to.length) to[shared + 1..] else "";
+    if (rest.length > 0)
+    {
+        way.writeText(if (way.length() == 0) "" else "/");
+        way.writeText(rest);
+    }
+    return way;
+}
+
+/// A name for the imports of a project, from that of its folder.
+@escapes pub texts.TextBuilder importNameOf(string folder)
+{
+    var name = texts.TextBuilder.create();
+    for (letter in files.fileNameOf(folder))
+    {
+        val isGood = letter == '_' || texts.isAsciiLetter(letter) || texts.isAsciiDigit(letter) && name.length() > 0;
+        name.writeText(if (isGood) [letter] else "_");
+    }
+    return name;
+}
+
+/// Where the list of dependencies starts in a description, behind its bracket.
+?usize startOfDependencies(string text)
+{
+    var usize position = 0;
+    for (line in texts.splitLines(text))
+    {
+        val start = position;
+        position = start + line.length;
+        // Lines may end with two characters.
+        while (position < text.length && (text[position] == '\r' || text[position] == '\n'))
+        {
+            position += 1;
+            if (text[position - 1] == '\n')
+            {
+                break;
+            }
+        }
+        val code = texts.trimSpaces(line);
+        if (texts.startsWith(code, "dependencies") && texts.startsWith(texts.trimSpaces(code["dependencies".length..]), "="))
+        {
+            return start + (texts.positionOf(text[start..], "[") ?? return null) + 1;
+        }
+    }
+    return null;
+}
+
+/// Whether a project uses another one already.
+pub bool usesProject(string description, string way)
+{
+    var wanted = texts.TextBuilder.create();
+    defer wanted.release();
+    wanted.append("\"{way}\"");
+    return texts.contains(description, wanted.text());
+}
+
+/// Lets a project use another one. Returns false if its description is too unusual for that.
+pub bool addDependency(*var documents.Document description, string name, string way)
+{
+    var added = texts.TextBuilder.create();
+    defer added.release();
+    val text = description.text();
+    val list = startOfDependencies(text);
+    if (list != null)
+    {
+        val rest = texts.trimSpaces(text[list..]);
+        val isOnLines = list < text.length && (text[list] == '\n' || text[list] == '\r');
+        if (isOnLines)
+        {
+            added.append("\n        Dependency {{ name = \"{name}\", path = \"{way}\" }},");
+        }
+        else
+        {
+            added.append("Dependency {{ name = \"{name}\", path = \"{way}\" }}");
+            added.writeText(if (texts.startsWith(rest, "]")) "" else ", ");
+        }
+        description.replace(documents.Range { start = list, end = list }, added.text(), false);
+        return true;
+    }
+    val end = texts.lastPositionOf(text, "}") ?? return false;
+    val before = texts.trimSpacesAtEnd(text[..end]);
+    if (before.length == 0 || texts.contains(texts.trimSpaces(text[end + 1..]), "\n"))
+    {
+        return false;
+    }
+    val last = before[before.length - 1];
+    added.writeText(if (last == ',' || last == '{') "" else ",");
+    added.append("\n    dependencies = [Dependency {{ name = \"{name}\", path = \"{way}\" }}],");
+    added.writeText(if (texts.contains(text[before.length..end], "\n")) "" else "\n");
+    description.replace(documents.Range { start = before.length, end = before.length }, added.text(), false);
+    return true;
+}
+
+test "the project of a file"
+{
+    val folders = ["/work/app", "/work/app/parts/shapes", "/work/apple"];
+    expect(ownerOf("/work/app/source/main.cru", folders[..]) == 0);
+    expect(ownerOf("/work/app/parts/shapes/project.cru", folders[..]) == 1);
+    expect(ownerOf("/work/apple", folders[..]) == 2);
+    expect(ownerOf("/work/other", folders[..]) == null);
+}
+
+test "projects without programs"
+{
+    expect(!makesOnlyLibraries("Project project = Project { name = \"a\" };"));
+    expect(makesOnlyLibraries("outputs = [Output { name = \"a\", kind = .StaticLibrary }],"));
+    expect(!makesOnlyLibraries("Output { name = \"a\", kind = .StaticLibrary },\nOutput { name = \"b\" },"));
+    expect(!makesOnlyLibraries("Output { name = \"b\" }, // no .StaticLibrary"));
+}
+
+test "ways between folders"
+{
+    for (each in [["/a/app", "/a/shapes", "../shapes"], ["/a/app", "/a/app/shapes", "shapes"], ["/a/b/app", "/a/shapes", "../../shapes"], ["/a/app", "/a/apple", "../apple"], ["/a/b/c", "/a", "../.."], ["C:/a", "D:/b", "D:/b"]])
+    {
+        val way = wayTo(each[0], each[1]);
+        defer way.release();
+        expect(way.text() == each[2]);
+    }
+}
+
+test "a project that uses another one"
+{
+    val cases = [
+        ["Project project = Project\n{\n    name = \"a\",\n};\n", "Project project = Project\n{\n    name = \"a\",\n    dependencies = [Dependency { name = \"b\", path = \"../b\" }],\n};\n"],
+        ["Project project = Project { name = \"a\" };", "Project project = Project { name = \"a\",\n    dependencies = [Dependency { name = \"b\", path = \"../b\" }],\n };"],
+        ["{\n    dependencies = [],\n};", "{\n    dependencies = [Dependency { name = \"b\", path = \"../b\" }],\n};"],
+        ["{\n    dependencies = [X { }],\n};", "{\n    dependencies = [Dependency { name = \"b\", path = \"../b\" }, X { }],\n};"],
+        ["{\n    dependencies = [\n        X { },\n    ],\n};", "{\n    dependencies = [\n        Dependency { name = \"b\", path = \"../b\" },\n        X { },\n    ],\n};"],
+    ];
+    for (each in cases)
+    {
+        var description = documents.Document.create("", each[0]);
+        defer description.release();
+        expect(!usesProject(description.text(), "../b"));
+        expect(addDependency(&var description, "b", "../b"));
+        expect(description.text() == each[1]);
+        expect(usesProject(description.text(), "../b"));
+    }
+    val name = importNameOf("/a/2 my-shapes");
+    defer name.release();
+    expect(name.text() == "__my_shapes");
+}

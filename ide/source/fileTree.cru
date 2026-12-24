@@ -1,8 +1,10 @@
-// The files and folders at the side.
+// The files and folders at the side. With more than one project, each of them is a
+// row of its own, and what it has comes below.
 
 import std.collections;
 import std.files;
 import std.texts;
+import projects;
 
 pub resource struct TreeRow
 {
@@ -10,6 +12,7 @@ pub resource struct TreeRow
     pub usize depth;
     pub bool isFolder;
     pub bool isOpen;
+    pub bool isProject = false;
 
     pub string path(*self)
     {
@@ -29,22 +32,33 @@ pub resource struct TreeRow
 
 pub resource struct FileTree
 {
-    texts.TextBuilder folder;
+    /// The folders of the projects.
+    texts.TextList projects;
     pub collections.List<TreeRow> rows;
     /// The folders that are shown with what is in them.
     texts.TextList openFolders;
 
-    @escapes pub Self create(string folder)
+    @escapes pub Self create()
     {
-        var result = Self { folder = texts.TextBuilder.create(), rows = collections.List<TreeRow>.create(), openFolders = texts.TextList.create() };
-        result.folder.writeText(folder);
-        result.refresh();
-        return result;
+        return Self { projects = texts.TextList.create(), rows = collections.List<TreeRow>.create(), openFolders = texts.TextList.create() };
+    }
+
+    pub void addProject(*var self, string folder)
+    {
+        self.projects.append(folder);
+        self.openFolder(folder);
+        self.refresh();
+    }
+
+    pub void removeProject(*var self, string folder)
+    {
+        self.projects.removeAt(collections.positionOfItem(self.projects.items(), folder) ?? return);
+        self.refresh();
     }
 
     pub void release(self)
     {
-        self.folder.release();
+        self.projects.release();
         self.rows.releaseEach(void(TreeRow row) { row.release(); });
         self.openFolders.release();
     }
@@ -53,14 +67,24 @@ pub resource struct FileTree
     pub void refresh(*var self)
     {
         self.rows.clearEach(void(TreeRow row) { row.release(); });
-        if (self.folder.length() == 0)
+        val hasMany = self.projects.count() > 1;
+        for (i in 0..self.projects.count())
         {
-            return;
+            var folder = texts.TextBuilder.create();
+            defer folder.release();
+            folder.writeText(self.projects.items()[i]);
+            val isOpen = !hasMany || self.isOpenFolder(folder.text());
+            if (hasMany)
+            {
+                var copy = texts.TextBuilder.create();
+                copy.writeText(folder.text());
+                self.rows.append(TreeRow { pathText = copy, depth = 0, isFolder = true, isOpen = isOpen, isProject = true });
+            }
+            if (isOpen)
+            {
+                self.addFolder(folder.text(), if (hasMany) 1 else 0, true);
+            }
         }
-        var folder = texts.TextBuilder.create();
-        defer folder.release();
-        folder.writeText(self.folder.text());
-        self.addFolder(folder.text(), 0);
     }
 
     bool isOpenFolder(*self, string path)
@@ -75,7 +99,15 @@ pub resource struct FileTree
         return false;
     }
 
-    void addFolder(*var self, string folder, usize depth)
+    void openFolder(*var self, string path)
+    {
+        if (!self.isOpenFolder(path))
+        {
+            self.openFolders.append(path);
+        }
+    }
+
+    void addFolder(*var self, string folder, usize depth, bool isTop)
     {
         val contents = files.readFolder(folder) catch (_) return;
         defer contents.release();
@@ -85,7 +117,7 @@ pub resource struct FileTree
             for (*entry in contents.entries())
             {
                 val isFolder = entry.kind == .Folder;
-                if (isFolder != wantsFolders || texts.startsWith(entry.name, ".") || isFolder && depth == 0 && entry.name == "build")
+                if (isFolder != wantsFolders || texts.startsWith(entry.name, ".") || isFolder && isTop && entry.name == "build")
                 {
                     continue;
                 }
@@ -100,7 +132,7 @@ pub resource struct FileTree
                 self.rows.append(TreeRow { pathText = path, depth = depth, isFolder = isFolder, isOpen = isOpen });
                 if (isOpen && depth < 40)
                 {
-                    self.addFolder(copy.text(), depth + 1);
+                    self.addFolder(copy.text(), depth + 1, false);
                 }
             }
         }
@@ -109,9 +141,9 @@ pub resource struct FileTree
     /// Opens a folder in the list, so that people see what is new in it.
     pub void showInside(*var self, string path)
     {
-        if (path != self.folder.text() && files.isFolder(path) && !self.isOpenFolder(path))
+        if (files.isFolder(path))
         {
-            self.openFolders.append(path);
+            self.openFolder(path);
         }
         self.refresh();
     }
@@ -164,4 +196,50 @@ pub void listFiles(string folder, *var texts.TextList found, usize depth = 0)
             found.append(path.text());
         }
     }
+}
+
+/// The files of several projects. When one is inside of another, its files come only once.
+pub void listFilesOfAll([]string folders, *var texts.TextList found)
+{
+    for (i, folder in folders)
+    {
+        var isInner = false;
+        for (j, other in folders)
+        {
+            isInner |= i != j && projects.isInside(folder, other);
+        }
+        if (!isInner)
+        {
+            listFiles(folder, found);
+        }
+    }
+}
+
+test "the rows of several projects"
+{
+    val root = "build/treeTest";
+    defer files.deleteFolderWithContents(root) catch (_) {};
+    try files.createFolders("build/treeTest/app/source");
+    try files.createFolders("build/treeTest/shapes/inner");
+    try files.writeTextFile("build/treeTest/app/source/main.cru", "");
+    try files.writeTextFile("build/treeTest/shapes/shapes.cru", "");
+    var tree = FileTree.create();
+    defer tree.release();
+    tree.addProject("build/treeTest/app");
+    expect(tree.rows.count() == 1 && tree.rows.items()[0].name() == "source" && !tree.rows.items()[0].isProject);
+    tree.addProject("build/treeTest/shapes");
+    // app, source, shapes, inner, shapes.cru
+    expect(tree.rows.count() == 5 && tree.rows.items()[0].isProject && tree.rows.items()[2].isProject);
+    expect(tree.rows.items()[1].depth == 1 && tree.rows.items()[4].name() == "shapes.cru");
+    tree.showInside("build/treeTest/app/source");
+    expect(tree.rows.count() == 6 && tree.rows.items()[2].depth == 2);
+    tree.toggle("build/treeTest/app");
+    expect(tree.rows.count() == 4 && !tree.rows.items()[0].isOpen);
+    tree.removeProject("build/treeTest/app");
+    expect(tree.rows.count() == 2 && tree.rows.items()[0].name() == "inner");
+
+    var found = texts.TextList.create();
+    defer found.release();
+    listFilesOfAll(["build/treeTest/app", "build/treeTest", "build/treeTest/shapes"], &var found);
+    expect(found.count() == 2);
 }

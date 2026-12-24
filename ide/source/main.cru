@@ -99,8 +99,8 @@ void runWindow(@escapes *var sdl.SDL_Window handle, @escapes *var sdl.SDL_Render
     defer compiler.release();
     val arguments = processes.programArguments();
     defer arguments.release();
-    // '--picture window.bmp folder' draws the window into a file, for tests without a screen.
-    val makesPicture = arguments.count() == 3 && arguments.items()[0] == "--picture";
+    // '--picture window.bmp folders' draws the window into a file, for tests without a screen.
+    val makesPicture = arguments.count() >= 3 && arguments.items()[0] == "--picture";
     val settingsPath = if (makesPicture) texts.TextBuilder.create() else findSettings();
     defer settingsPath.release();
     var bench = workbench.Workbench.create(compiler.text(), settingsPath.text(), wakeUp);
@@ -121,9 +121,12 @@ void runWindow(@escapes *var sdl.SDL_Window handle, @escapes *var sdl.SDL_Render
     var view = window.Window.create();
     defer view.release();
 
-    if (arguments.count() == 1 || makesPicture)
+    for (i, argument in arguments.items())
     {
-        openArgument(&var bench, arguments.items()[arguments.count() - 1]);
+        if (!makesPicture || i >= 2)
+        {
+            openArgument(&var bench, argument);
+        }
     }
 
     var shape = widgets.MouseShape.Arrow;
@@ -189,7 +192,7 @@ void runWindow(@escapes *var sdl.SDL_Window handle, @escapes *var sdl.SDL_Render
     }
     rememberSize(&var bench, handle);
     bench.settings.save();
-    bench.rememberProject();
+    bench.rememberProjects();
 }
 
 void rememberSize(*var workbench.Workbench bench, *var sdl.SDL_Window handle)
@@ -245,11 +248,11 @@ void openArgument(*var workbench.Workbench bench, string argument)
     }
     if (files.isFolder(path.text()))
     {
-        bench.changeFolder(path.text());
+        bench.openProjects(path.text());
     }
     else
     {
-        bench.changeFolder(files.folderOf(path.text()));
+        bench.openProjects(files.folderOf(path.text()));
         bench.openFile(path.text());
     }
 }

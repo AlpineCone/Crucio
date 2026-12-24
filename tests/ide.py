@@ -1,4 +1,4 @@
-"""Builds the IDE, runs its tests, and lets it draw a project with a mistake without a screen.
+"""Builds the IDE, runs its tests, and lets it draw two projects, one with a mistake, without a screen.
 
 usage: python tests/ide.py <crucio> [file for the picture]
 
@@ -42,9 +42,10 @@ def main():
         folder = pathlib.Path(temporary)
         subprocess.run([compiler, "create", folder / "hello"], check=True, stdout=subprocess.DEVNULL)
         (folder / "hello/source/main.cru").write_text('import std.console;\n\nvoid main() {\n    int32 count = "two";\n    console.printLine("{count}");\n}\n')
+        subprocess.run([compiler, "create", "--kind", "static-library", folder / "numbers"], check=True, stdout=subprocess.DEVNULL)
         picture = folder / "window.bmp"
         environment = dict(os.environ, SDL_VIDEODRIVER="dummy", CRUCIO=str(compiler))
-        subprocess.run([program, "--picture", picture, folder / "hello"], env=environment, check=True, timeout=60)
+        subprocess.run([program, "--picture", picture, folder / "hello", folder / "numbers"], env=environment, check=True, timeout=60)
         width, height, counts = colors(picture)
         if len(sys.argv) > 2:
             pathlib.Path(sys.argv[2]).parent.mkdir(parents=True, exist_ok=True)

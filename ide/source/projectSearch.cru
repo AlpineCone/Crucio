@@ -1,4 +1,4 @@
-// Looks for a text in all files of the project.
+// Looks for a text in all files of the open projects.
 
 import std.collections;
 import std.files;
@@ -61,7 +61,7 @@ pub resource struct ProjectSearch
     }
 
     /// Starts from the beginning.
-    pub void start(*var self, string folder)
+    pub void start(*var self, []string folders)
     {
         self.found.clearEach(void(FoundLine line) { line.release(); });
         self.fileCount = 0;
@@ -70,7 +70,7 @@ pub resource struct ProjectSearch
         replaceValue(&var self.paths, texts.TextList.create()).release();
         if (!self.isDone)
         {
-            fileTree.listFiles(folder, &var self.paths);
+            fileTree.listFilesOfAll(folders, &var self.paths);
         }
     }
 
@@ -162,7 +162,7 @@ test "a text in all files"
     var search = ProjectSearch.create();
     defer search.release();
     search.wanted.insert("LARGESTfile");
-    search.start("source");
+    search.start(["source"]);
     while (!search.isDone)
     {
         search.goOn([]);

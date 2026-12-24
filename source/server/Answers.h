@@ -40,9 +40,9 @@ public:
     /// Adds the documentation to one of the last suggestions.
     llvm::json::Value details(llvm::json::Object item);
 
-    /// The problems in all files that `path` is a part of, by the path of each file.
+    /// The problems in everything that is open, by the path of each file.
     /// Those without any are there as well.
-    std::map<std::string, llvm::json::Array> problems(const std::string& path);
+    std::map<std::string, llvm::json::Array> problems();
 
     /// The kinds of words that `colors` tells apart, in the order of their numbers.
     static llvm::json::Array colorNames();
@@ -84,6 +84,16 @@ private:
     /// The same name in an interface and in what implements it.
     static std::vector<const Definition*> family(const View& view, const Definition* definition);
     std::vector<std::pair<const Module*, SourceRange>> usesOf(const View& view, const std::vector<const Definition*>& definitions) const;
+    /// A place where a name is used, in one of the open projects.
+    struct Use {
+        std::shared_ptr<const View> view;
+        const Module* module = nullptr;
+        SourceRange range;
+        bool isDeclaration = false;
+    };
+    /// All uses of what is at a place, each of them once.
+    std::vector<Use> usesEverywhere(const Place& place);
+    void addProblems(const View& view, bool ofOwn, std::map<std::string, llvm::json::Array>& result);
 
     static std::string codeOf(const View& view, const Definition& definition, TypeLayouts& layouts, Explanation& explanation);
     static std::string documentationOf(const View& view, const Definition& definition, Explanation& explanation);

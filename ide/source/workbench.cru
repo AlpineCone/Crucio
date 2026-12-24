@@ -18,6 +18,7 @@ import memories;
 import options;
 import problems;
 import projectSearch;
+import projects;
 import settings;
 import snippets;
 import theme;
@@ -51,12 +52,31 @@ pub enum Dialog
     NewProject,
     CloseChanged,
     QuitChanged,
-    LeaveChanged, // Another project, or none, comes next.
+    LeaveChanged, // A project is closed.
+    UseProject,
     Settings,
     GoTo,
     BreakpointCondition,
     BreakpointMessage,
     About,
+}
+
+/// What a new project makes.
+pub enum ProjectKind
+{
+    Program,
+    StaticLibrary,
+    SharedLibrary,
+
+    pub string title(*self)
+    {
+        return switch (*self) { .Program => "Program", .StaticLibrary => "Static library", .SharedLibrary => "Shared library" };
+    }
+
+    string option(*self)
+    {
+        return switch (*self) { .Program => "executable", .StaticLibrary => "static-library", .SharedLibrary => "shared-library" };
+    }
 }
 
 pub enum BuildMode
@@ -85,7 +105,17 @@ pub struct FoundCount
 pub resource struct Workbench
 {
     texts.TextBuilder compiler;
-    texts.TextBuilder folderText;
+    /// The folders of the open projects.
+    pub texts.TextList projects;
+    /// The one that runs and is built.
+    pub usize chosenProject = 0;
+    /// The one that runs now, or ran last.
+    texts.TextBuilder startedProject;
+    /// How the settings know the open projects.
+    texts.TextBuilder rememberedAs;
+    /// Whether a project comes to the open ones, and not in their place.
+    pub bool keepsProjects = true;
+    pub ProjectKind newKind = .Program;
     pub fileTree.FileTree tree;
     pub collections.List<editor.OpenFile> openFiles;
     pub usize current = 0;
@@ -114,8 +144,10 @@ pub resource struct Workbench
     pub texts.TextBuilder dialogPath;
     /// The folder that is looked at to choose one.
     pub texts.TextBuilder browsedFolder;
-    /// The project that comes after this one, once its files are saved.
+    /// The projects that come next, once the changes in the ones before them are saved.
     texts.TextBuilder nextFolder;
+    /// The project that is closed after that. Empty for all.
+    texts.TextBuilder leftFolder;
     pub settings.Settings settings;
     pub texts.TextBuilder status;
     /// When the message at the bottom goes away, or 0 if it was not shown yet.
@@ -146,8 +178,11 @@ pub resource struct Workbench
         var result = Self
         {
             compiler = texts.TextBuilder.create(),
-            folderText = texts.TextBuilder.create(),
-            tree = fileTree.FileTree.create(""),
+            projects = texts.TextList.create(),
+            startedProject = texts.TextBuilder.create(),
+            rememberedAs = texts.TextBuilder.create(),
+            leftFolder = texts.TextBuilder.create(),
+            tree = fileTree.FileTree.create(),
             openFiles = collections.List<editor.OpenFile>.create(),
             assistants = collections.List<assistant.Assistant>.create(),
             running = collections.List<connections.Connection>.create(),
@@ -179,7 +214,10 @@ pub resource struct Workbench
         self.nextFolder.release();
         self.cleanedPath.release();
         self.settings.release();
-        self.folderText.release();
+        self.projects.release();
+        self.startedProject.release();
+        self.rememberedAs.release();
+        self.leftFolder.release();
         self.tree.release();
         self.openFiles.releaseEach(void(editor.OpenFile file) { file.release(); });
         self.assistants.releaseEach(void(assistant.Assistant each) { each.release(); });
@@ -203,9 +241,42 @@ pub resource struct Workbench
         self.search.release();
     }
 
+    /// The folder of the chosen project. Empty if none is open.
     pub string folder(*self)
     {
-        return self.folderText.text();
+        return if (self.projects.count() == 0) "" else self.projects.items()[self.chosenProject];
+    }
+
+    /// The open project that a file is a part of.
+    pub ?string projectOf(*self, string path)
+    {
+        return self.projects.items()[projects.ownerOf(path, self.projects.items()) ?? return null];
+    }
+
+    pub bool hasManyProjects(*self)
+    {
+        return self.projects.count() > 1;
+    }
+
+    /// Writes a path without what is the same for everything that is open.
+    pub void writeShownPath(*self, string path, *var texts.TextBuilder text)
+    {
+        val folder = self.projectOf(path);
+        if (folder == null)
+        {
+            text.writeText(path);
+            return;
+        }
+        val rest = path[folder.length..];
+        if (self.hasManyProjects())
+        {
+            text.writeText(files.fileNameOf(folder));
+            text.writeText(rest);
+        }
+        else
+        {
+            text.writeText(if (rest.length > 0) rest[1..] else "");
+        }
     }
 
     pub ?*var editor.OpenFile currentFile(*var self)
@@ -249,76 +320,297 @@ pub resource struct Workbench
 
     // -------------------------------------------------------- folders and files
 
-    /// Opens another project, or none if the path is empty, but asks before
-    /// changes get lost.
-    pub void changeFolder(*var self, string path)
+    /// Opens projects, with a folder on each line. The ones that are open stay, or make
+    /// room after asking about their changes.
+    pub void openProjects(*var self, string folders)
     {
-        val copy = assistant.copyOf(path);
+        val copy = assistant.copyOf(folders);
+        if (self.keepsProjects || self.projects.count() == 0)
+        {
+            defer copy.release();
+            self.addProjects(copy.text());
+            return;
+        }
+        self.leftFolder.clear();
         replaceValue(&var self.nextFolder, copy).release();
-        if (self.hasChanges())
+        self.leaveIfSaved();
+    }
+
+    /// Closes one project, or all of them without a folder, but asks before changes get lost.
+    pub void closeProject(*var self, string folder)
+    {
+        val copy = assistant.copyOf(folder);
+        self.nextFolder.clear();
+        replaceValue(&var self.leftFolder, copy).release();
+        self.leaveIfSaved();
+    }
+
+    void leaveIfSaved(*var self)
+    {
+        if (self.hasChangesIn(self.leftFolder.text()))
         {
             self.dialog = .LeaveChanged;
             return;
         }
-        self.leaveFolder();
+        self.leaveProjects();
     }
 
-    /// Goes on to the next project, whatever happens to changes.
-    pub void leaveFolder(*var self)
+    /// Goes on with closing and opening projects, whatever happens to changes.
+    pub void leaveProjects(*var self)
     {
-        self.stopProgram();
         val next = replaceValue(&var self.nextFolder, texts.TextBuilder.create());
         defer next.release();
-        self.openFolder(next.text());
+        val left = replaceValue(&var self.leftFolder, texts.TextBuilder.create());
+        defer left.release();
+        if (left.length() > 0)
+        {
+            self.removeProject(left.text());
+            self.rememberOpenProjects(left.text());
+        }
+        else
+        {
+            // They stay together in the list of projects.
+            while (self.projects.count() > 0)
+            {
+                self.removeProject(self.projects.items()[self.projects.count() - 1]);
+            }
+            self.rememberedAs.clear();
+        }
+        self.addProjects(next.text());
     }
 
-    /// Without a path, the page with all projects comes back.
-    void openFolder(*var self, string path)
+    /// Opens projects next to the ones that are open.
+    void addProjects(*var self, string folders)
+    {
+        var shown = collections.List<usize>.create(); // The file that each project shows.
+        defer shown.release();
+        val before = self.projects.count();
+        val open = self.current;
+        for (folder in texts.splitLines(folders))
+        {
+            if (folder.length == 0)
+            {
+                continue;
+            }
+            if (!files.isFolder(folder))
+            {
+                self.say("This folder is not there any more.");
+                continue;
+            }
+            val count = self.projects.count();
+            self.addProject(folder);
+            if (self.projects.count() > count)
+            {
+                shown.append(self.current);
+            }
+        }
+        if (self.projects.count() == before)
+        {
+            return;
+        }
+        // What was run the last time is a better choice than the first one.
+        for (i, folder in self.projects.items())
+        {
+            if (before == 0 && folder == self.settings.chosenProject.text())
+            {
+                self.chosenProject = i;
+            }
+        }
+        if (self.chosenProject >= before)
+        {
+            self.current = shown.items()[self.chosenProject - before];
+        }
+        else if (self.projects.count() - before > 1)
+        {
+            self.current = open;
+        }
+        self.rememberOpenProjects("");
+    }
+
+    void addProject(*var self, string path)
     {
         val copy = assistant.withSlashes(path);
         defer copy.release();
-        self.rememberProject();
-        self.breakpoints.all.clearEach(void(breakpoints.Breakpoint each) { each.release(); });
-        self.folderText.clear();
-        self.folderText.writeText(copy.text());
-        self.openFiles.clearEach(void(editor.OpenFile file) { file.release(); });
-        self.current = 0;
-        self.search.start("");
-        replaceValue(&var self.tree, fileTree.FileTree.create(copy.text())).release();
-        self.assistants.clearEach(void(assistant.Assistant each) { each.release(); });
-        if (copy.length() == 0)
+        val folder = copy.text();
+        if (collections.positionOfItem(self.projects.items(), folder) != null)
         {
+            self.say("This project is open already.");
             return;
         }
-        self.settings.rememberProject(copy.text());
+        self.projects.append(folder);
+        self.tree.addProject(folder);
+        if (self.assistants.isEmpty())
+        {
+            self.startAssistant();
+        }
+        val helper = self.helper();
+        if (helper != null)
+        {
+            helper.changeProject(folder, true);
+        }
+        // A library cannot run, so a program is what people want to choose.
+        if (projects.isLibrary(self.folder()) && !projects.isLibrary(folder))
+        {
+            self.chosenProject = self.projects.count() - 1;
+        }
+        self.noticeProjects();
+        self.showFilesOfLastTime(folder);
+        for (*file in self.openFiles.items())
+        {
+            if (self.projectOf(file.document.path()) == folder)
+            {
+                return;
+            }
+        }
+        // Starts with the program itself, or with the library.
+        for (name in ["main", files.fileNameOf(folder)])
+        {
+            var main = assistant.copyOf(folder);
+            defer main.release();
+            main.append("/source/{name}.cru");
+            if (files.isFile(main.text()))
+            {
+                self.openFile(main.text());
+                self.tree.showInside(files.folderOf(main.text()));
+                return;
+            }
+        }
+    }
+
+    /// Closes a project with its files. Changes in them get lost.
+    void removeProject(*var self, string path)
+    {
+        val copy = assistant.copyOf(path);
+        defer copy.release();
+        val folder = copy.text();
+        val index = collections.positionOfItem(self.projects.items(), folder) ?? return;
+        self.rememberProject(folder);
+        if (self.startedProject.text() == folder)
+        {
+            self.stopProgram();
+        }
+        val isLast = self.projects.count() == 1;
+        var i = self.openFiles.count();
+        while (i > 0)
+        {
+            i -= 1;
+            if (isLast || self.projectOf(self.openFiles.items()[i].document.path()) == folder)
+            {
+                self.closeFile(i);
+            }
+        }
+        i = self.breakpoints.all.count();
+        while (i > 0)
+        {
+            i -= 1;
+            if (isLast || self.projectOf(self.breakpoints.all.items()[i].path()) == folder)
+            {
+                self.breakpoints.removeAt(i);
+            }
+        }
+        self.projects.removeAt(index);
+        self.tree.removeProject(folder);
+        if (self.chosenProject > index)
+        {
+            self.chosenProject -= 1;
+        }
+        else if (self.chosenProject == index)
+        {
+            self.chooseProgram();
+        }
+        val helper = self.helper();
+        if (helper != null)
+        {
+            helper.changeProject(folder, false);
+        }
+        if (isLast)
+        {
+            self.assistants.clearEach(void(assistant.Assistant each) { each.release(); });
+        }
+        self.noticeProjects();
+    }
+
+    /// Chooses the first project that has something to run.
+    void chooseProgram(*var self)
+    {
+        self.chosenProject = 0;
+        for (i, folder in self.projects.items())
+        {
+            if (!projects.isLibrary(folder))
+            {
+                self.chosenProject = i;
+                return;
+            }
+        }
+    }
+
+    /// Chooses the project that runs and is built.
+    pub void chooseProject(*var self, string folder)
+    {
+        self.chosenProject = collections.positionOfItem(self.projects.items(), folder) ?? return;
+        self.settings.chosenProject.clear();
+        self.settings.chosenProject.writeText(self.folder());
         self.settings.save();
-        self.startAssistant();
-        self.showFilesOfLastTime();
-        if (!self.openFiles.isEmpty())
+    }
+
+    /// After projects were opened or closed, other files can be changed, and there is more or less to find.
+    void noticeProjects(*var self)
+    {
+        for (*var file in &var self.openFiles.mutableItems()[..])
         {
+            file.document.isReadOnly = self.projectOf(file.document.path()) == null;
+        }
+        self.search.start(self.projects.items());
+    }
+
+    /// Puts the open projects together into the list for the next time.
+    void rememberOpenProjects(*var self, string closed)
+    {
+        if (self.projects.count() == 0)
+        {
+            self.rememberedAs.clear();
             return;
         }
-        // Starts with the program itself.
-        var main = assistant.copyOf(copy.text());
-        defer main.release();
-        main.writeText("/source/main.cru");
-        if (files.isFile(main.text()))
+        if (self.rememberedAs.length() > 0)
         {
-            self.openFile(main.text());
-            self.tree.toggle(files.folderOf(main.text()));
+            self.settings.forgetProject(self.rememberedAs.text());
+        }
+        if (closed.length > 0 && files.isFolder(closed))
+        {
+            self.settings.rememberProject(closed);
+        }
+        self.rememberedAs.clear();
+        for (i, folder in self.projects.items())
+        {
+            self.rememberedAs.writeText(if (i > 0) "\n" else "");
+            self.rememberedAs.writeText(folder);
+        }
+        self.settings.rememberProject(self.rememberedAs.text());
+        self.settings.save();
+    }
+
+    /// Keeps the open files and the breakpoints of all projects for the next time.
+    pub void rememberProjects(*self)
+    {
+        for (folder in self.projects.items())
+        {
+            self.rememberProject(folder);
         }
     }
 
-    /// Keeps the open files and the breakpoints for the next time.
-    pub void rememberProject(*self)
+    void rememberProject(*self, string folder)
     {
-        memories.save(self.settings.file(), self.folder(), self.openFiles.items(), self.current, self.breakpoints.all.items());
+        memories.save(self.settings.file(), folder, self.openFiles.items(), self.current, self.breakpoints.all.items(), bool(string path)
+        {
+            // What belongs to none, such as the standard library, goes with the chosen one.
+            return (self.projectOf(path) ?? self.folder()) == folder;
+        });
     }
 
-    void showFilesOfLastTime(*var self)
+    void showFilesOfLastTime(*var self, string folder)
     {
-        var usize shown = 0;
-        memories.load(self.settings.file(), self.folder(), &var self.breakpoints, void(memories.Shown file)
+        var ?usize shown = null;
+        memories.load(self.settings.file(), folder, &var self.breakpoints, void(memories.Shown file)
         {
             val count = self.openFiles.count();
             self.openFile(file.path);
@@ -327,12 +619,12 @@ pub resource struct Workbench
             {
                 open.document.moveTo(open.document.positionOf(file.place), false);
                 open.showsCursor = true;
-                shown = if (file.isCurrent) self.current else shown;
+                shown = if (file.isCurrent || shown == null) self.current else shown;
             }
         });
-        self.current = shown;
+        self.current = shown ?? self.current;
         val file = self.currentFile() ?? return;
-        if (isInside(file.document.path(), self.folder()))
+        if (self.projectOf(file.document.path()) != null)
         {
             self.tree.showInside(files.folderOf(file.document.path()));
         }
@@ -340,7 +632,7 @@ pub resource struct Workbench
 
     void startAssistant(*var self)
     {
-        val started = assistant.Assistant.start(self.compiler.text(), self.folder(), self.onChange) catch (_) return;
+        val started = assistant.Assistant.start(self.compiler.text(), self.onChange) catch (_) return;
         self.assistants.append(started);
     }
 
@@ -376,7 +668,7 @@ pub resource struct Workbench
         self.current = self.openFiles.count() - 1;
         val file = self.currentFile() ?? return;
         // Such as the standard library, or the headers of the system.
-        file.document.isReadOnly = !isInside(path, self.folder());
+        file.document.isReadOnly = self.projectOf(path) == null;
         if (isCrucio(path))
         {
             val helper = self.helper() ?? return;
@@ -453,20 +745,36 @@ pub resource struct Workbench
 
     pub void saveAll(*var self)
     {
+        self.saveAllIn("");
+    }
+
+    /// Saves what belongs to a project, or everything without one.
+    void saveAllIn(*var self, string folder)
+    {
         for (i in 0..self.openFiles.count())
         {
-            if (self.openFiles.items()[i].document.isChanged())
+            if (self.isChangedIn(&self.openFiles.items()[i], folder))
             {
                 self.saveFile(i);
             }
         }
     }
 
+    bool isChangedIn(*self, *editor.OpenFile file, string folder)
+    {
+        return file.document.isChanged() && (folder.length == 0 || self.projectOf(file.document.path()) == folder);
+    }
+
     pub bool hasChanges(*self)
+    {
+        return self.hasChangesIn("");
+    }
+
+    bool hasChangesIn(*self, string folder)
     {
         for (*file in self.openFiles.items())
         {
-            if (file.document.isChanged())
+            if (self.isChangedIn(file, folder))
             {
                 return true;
             }
@@ -597,23 +905,64 @@ pub resource struct Workbench
 
     // -------------------------------------------------------- running
 
-    /// Runs the compiler, with its output in the panel at the bottom.
-    pub void runCompiler(*var self, string action, string argument)
+    /// The project that a file belongs to, or the chosen one.
+    @escapes texts.TextBuilder projectOfCurrentFile(*var self)
+    {
+        val file = self.currentFile() ?? return assistant.copyOf(self.folder());
+        return assistant.copyOf(self.projectOf(file.document.path()) ?? self.folder());
+    }
+
+    /// Runs the program or the tests that are clicked in the open file.
+    pub void runCurrentFile(*var self, string action, string argument)
+    {
+        val folder = self.projectOfCurrentFile();
+        defer folder.release();
+        if (action == "run")
+        {
+            self.chooseProject(folder.text());
+        }
+        self.runCompiler(action, argument, folder.text());
+    }
+
+    /// Starts the output of a project from the beginning.
+    void startOutput(*var self, string folder)
+    {
+        val copy = assistant.copyOf(folder);
+        replaceValue(&var self.startedProject, copy).release();
+        self.output.clear();
+        self.showsBottom = true;
+        self.output.writeText("> ");
+        if (self.hasManyProjects())
+        {
+            self.output.append("{files.fileNameOf(self.startedProject.text())}: ");
+        }
+    }
+
+    /// The path of a file that the output names.
+    @escapes pub texts.TextBuilder pathInOutput(*self, string path)
+    {
+        val whole = assistant.copyOf(if (files.exists(path)) "" else self.startedProject.text());
+        var result = whole;
+        result.writeText(if (result.length() > 0) "/" else "");
+        result.writeText(path);
+        return result;
+    }
+
+    /// Runs the compiler for a project, with its output in the panel at the bottom.
+    pub void runCompiler(*var self, string action, string argument, string folder)
     {
         self.stopProgram();
         self.saveAll();
-        self.output.clear();
+        self.startOutput(folder);
         self.bottomPage = .Output;
-        self.showsBottom = true;
         var command = texts.TextList.create();
         defer command.release();
         command.append(self.compiler.text());
         command.append(action);
         command.append("--mode");
         command.append(self.mode.option());
-        var project = assistant.copyOf(self.folder());
+        val project = projects.descriptionOf(self.startedProject.text());
         defer project.release();
-        project.writeText("/project.cru");
         if (!files.isFile(project.text()))
         {
             val file = self.currentFile() ?? return;
@@ -623,8 +972,8 @@ pub resource struct Workbench
         {
             command.append(argument);
         }
-        self.output.append("> crucio {action} {argument}\n");
-        val started = connections.Connection.start(command.items(), self.folder(), true, self.onChange) catch (_)
+        self.output.append("crucio {action} {argument}\n");
+        val started = connections.Connection.start(command.items(), self.startedProject.text(), true, self.onChange) catch (_)
         {
             self.output.writeText("The compiler cannot be started.\n");
             return;
@@ -686,25 +1035,38 @@ pub resource struct Workbench
 
     // -------------------------------------------------------- debugging
 
+    /// Says so if the chosen project has nothing to run.
+    bool canRun(*var self)
+    {
+        if (!projects.isLibrary(self.folder()))
+        {
+            return true;
+        }
+        self.output.clear();
+        self.showsBottom = true;
+        self.bottomPage = .Output;
+        self.output.append("{files.fileNameOf(self.folder())} is a library, so there is nothing to run. \"Build\" in the Run menu makes it, and \"Test\" runs its tests.\n");
+        self.output.writeText("To try it out, open a program next to it. The button with the name of the project chooses what runs.\n");
+        return false;
+    }
+
     void startDebugger(*var self)
     {
         self.stopProgram();
         self.saveAll();
-        self.output.clear();
+        self.startOutput(self.folder());
         self.bottomPage = .Debugger;
-        self.showsBottom = true;
         // There is more to see than in the other pages.
         self.settings.bottomHeight = mathematics.maximumOf<float32>(self.settings.bottomHeight, 280);
-        var program = assistant.copyOf(self.folder());
+        var program = projects.descriptionOf(self.folder());
         defer program.release();
-        program.writeText("/project.cru");
         if (!files.isFile(program.text()))
         {
             val file = self.currentFile() ?? return;
             program.clear();
             program.writeText(file.document.path());
         }
-        self.output.writeText("> crucio run, with the debugger\n");
+        self.output.writeText("crucio run, with the debugger\n");
         val started = debugging.Session.start(self.compiler.text(), self.folder(), program.text(), self.onChange) catch (_)
         {
             self.output.writeText("The compiler cannot be started.\n");
@@ -841,6 +1203,8 @@ pub resource struct Workbench
             .Pause => self.isDebugging() && !self.isStopped(),
             .ToggleBreakpoint, .BreakpointCondition, .BreakpointMessage => self.canHaveBreakpoints(),
             .RemoveBreakpoints => !self.breakpoints.all.isEmpty(),
+            .ChooseProject => self.hasManyProjects() && self.dialogPath.text() != self.folder(),
+            .UseProject => self.hasManyProjects(),
             .Run, .Debug, .Test, .Build => self.currentFile() != null || self.folder().length > 0,
             .Stop => self.isRunning(),
             else => true,
@@ -855,6 +1219,7 @@ pub resource struct Workbench
             .ToggleFiles => self.showsFiles,
             .ToggleBottom => self.showsBottom,
             .ToggleColors => theme.isLight,
+            .ChooseProject => self.dialogPath.text() == self.folder(),
             else => false,
         };
     }
@@ -868,6 +1233,12 @@ pub resource struct Workbench
     pub bool isStopped(*self)
     {
         return self.isDebugging() && self.debuggers.items()[0].state == .Stopped;
+    }
+
+    /// How a menu calls a command now.
+    pub string titleOf(*self, commands.Command command)
+    {
+        return if (command == .CloseProject && self.hasManyProjects()) "Close all projects" else command.title();
     }
 
     bool canHaveBreakpoints(*var self)
@@ -946,7 +1317,22 @@ pub resource struct Workbench
                     self.wantsQuit = true;
                 }
             }
-            .CloseProject => self.changeFolder(""),
+            .CloseProject => self.closeProject(""),
+            .ChooseProject, .CloseThisProject, .BuildProject, .TestProject =>
+            {
+                val folder = replaceValue(&var self.dialogPath, texts.TextBuilder.create());
+                defer folder.release();
+                switch (command)
+                {
+                    .ChooseProject => self.chooseProject(folder.text()),
+                    .CloseThisProject => self.closeProject(folder.text()),
+                    else => self.runCompiler(if (command == .BuildProject) "build" else "test", "", folder.text()),
+                }
+            }
+            .UseProject =>
+            {
+                self.dialog = .UseProject;
+            }
             .ToggleColors =>
             {
                 theme.choosePalette(if (theme.isLight) .Dark else .Light);
@@ -959,9 +1345,9 @@ pub resource struct Workbench
                 {
                     self.stepOn("continue");
                 }
-                else
+                else if (self.canRun())
                 {
-                    self.runCompiler("run", "");
+                    self.runCompiler("run", "", self.folder());
                 }
             }
             .Debug =>
@@ -970,7 +1356,7 @@ pub resource struct Workbench
                 {
                     self.stepOn("continue");
                 }
-                else
+                else if (self.canRun())
                 {
                     self.startDebugger();
                 }
@@ -986,8 +1372,8 @@ pub resource struct Workbench
                 self.say("The program stops at the next line that it runs.");
             }
             .RemoveBreakpoints => self.removeBreakpoints(),
-            .Test => self.runCompiler("test", ""),
-            .Build => self.runCompiler("build", ""),
+            .Test => self.runCompiler("test", "", self.folder()),
+            .Build => self.runCompiler("build", "", self.folder()),
             .Stop => self.stopProgram(),
             .ToggleFiles =>
             {
@@ -1344,7 +1730,8 @@ pub resource struct Workbench
             return if (files.isFolder(clicked)) clicked else files.folderOf(clicked);
         }
         val file = self.currentFile() ?? return self.folder();
-        return files.folderOf(file.document.path());
+        val path = file.document.path();
+        return if (self.projectOf(path) == null) self.folder() else files.folderOf(path);
     }
 
     /// Does what the dialog asked for.
@@ -1413,7 +1800,13 @@ pub resource struct Workbench
                 breakpoint.isEnabled = true;
                 self.sendBreakpoints(path.text());
             }
-            .OpenFolder => self.changeFolder(self.browsedFolder.text()),
+            .OpenFolder =>
+            {
+                // The next one is often next to it.
+                val folder = replaceValue(&var self.browsedFolder, assistant.copyOf(files.folderOf(self.browsedFolder.text())));
+                defer folder.release();
+                self.openProjects(folder.text());
+            }
             .NewProject => self.createProject(name),
             .CloseChanged =>
             {
@@ -1427,14 +1820,65 @@ pub resource struct Workbench
             }
             .LeaveChanged =>
             {
-                self.saveAll();
-                if (!self.hasChanges())
+                self.saveAllIn(self.leftFolder.text());
+                if (!self.hasChangesIn(self.leftFolder.text()))
                 {
-                    self.leaveFolder();
+                    self.leaveProjects();
                 }
             }
-            .About, .Settings, .GoTo, .None => {}
+            .About, .Settings, .GoTo, .UseProject, .None => {}
         }
+    }
+
+    /// Lets the project that the dialog is about use another open one.
+    pub void useProject(*var self, string used)
+    {
+        val other = assistant.copyOf(used);
+        defer other.release();
+        val folder = replaceValue(&var self.dialogPath, texts.TextBuilder.create());
+        defer folder.release();
+        self.dialog = .None;
+        val path = projects.descriptionOf(folder.text());
+        defer path.release();
+        val way = projects.wayTo(folder.text(), other.text());
+        defer way.release();
+        val name = projects.importNameOf(other.text());
+        defer name.release();
+        if (!files.isFile(path.text()))
+        {
+            // A folder with only code needs a description first.
+            var text = texts.TextBuilder.create();
+            defer text.release();
+            val own = projects.importNameOf(folder.text());
+            defer own.release();
+            text.append("Project project = Project\n{{\n    name = \"{own.text()}\",\n}};\n");
+            files.writeTextFile(path.text(), text.text()) catch (_)
+            {
+                self.say("Its project.cru cannot be written.");
+                return;
+            };
+            self.tree.refresh();
+        }
+        self.openFile(path.text());
+        val file = self.currentFile() ?? return;
+        if (file.document.path() != path.text())
+        {
+            return;
+        }
+        if (projects.usesProject(file.document.text(), way.text()))
+        {
+            self.say("It uses this project already.");
+            return;
+        }
+        if (!projects.addDependency(&var file.document, name.text(), way.text()))
+        {
+            self.say("This project.cru is unusual, so add the dependency there yourself.");
+            return;
+        }
+        file.showsCursor = true;
+        self.saveFile(self.current);
+        self.say("");
+        self.status.append("Write \"import {name.text()};\" in your code to use it.");
     }
 
     /// Gives a file or folder another name. Returns whether that worked.
@@ -1458,27 +1902,48 @@ pub resource struct Workbench
             self.say("There is something with this name already.");
             return false;
         }
-        val hasProject = isInside(self.folder(), path);
-        if (hasProject && self.hasChanges())
+        // Projects that are the folder, or in it, are closed for a moment.
+        var moved = texts.TextList.create();
+        defer moved.release();
+        for (folder in self.projects.items())
         {
-            self.say("This is the open project, and it has changes. Save them first.");
-            return false;
+            if (projects.isInside(folder, path))
+            {
+                if (self.hasChangesIn(folder))
+                {
+                    self.say("This project is open and has changes. Save them first.");
+                    return false;
+                }
+                moved.append(folder);
+            }
         }
         files.move(path, newPath.text()) catch (_)
         {
             self.say("This cannot be renamed.");
             return false;
         };
-        if (hasProject)
+        if (moved.count() > 0)
         {
-            newPath.writeText(self.folder()[path.length..]);
-            self.openFolder(newPath.text());
+            var again = texts.TextBuilder.create();
+            defer again.release();
+            for (folder in moved.items())
+            {
+                again.append("{newPath.text()}{folder[path.length..]}\n");
+                self.removeProject(folder);
+            }
+            if (self.projects.count() == 0)
+            {
+                self.settings.forgetProject(self.rememberedAs.text());
+                self.rememberedAs.clear();
+            }
+            self.addProjects(again.text());
+            self.tree.refresh();
             return true;
         }
         for (*var file in &var self.openFiles.mutableItems()[..])
         {
             // Also what is inside of a folder that got another name.
-            if (isInside(file.document.path(), path))
+            if (projects.isInside(file.document.path(), path))
             {
                 self.moveOpenFile(file, path, newPath.text());
             }
@@ -1493,17 +1958,29 @@ pub resource struct Workbench
     pub bool deletePath(*var self, string path, bool isForGood)
     {
         val isDeleted = if (!isForGood) trash.moveToTrash(path) else if (files.isFolder(path)) deletesFolder(path) else deletesFile(path);
-        if (isDeleted && self.folder().length > 0 && isInside(self.folder(), path))
+        if (isDeleted)
         {
-            self.openFolder(""); // The open project is gone.
-        }
-        else if (isDeleted)
-        {
-            var i = self.openFiles.count();
+            var isProject = false;
+            var i = self.projects.count();
             while (i > 0)
             {
                 i -= 1;
-                if (isInside(self.openFiles.items()[i].document.path(), path))
+                if (projects.isInside(self.projects.items()[i], path))
+                {
+                    isProject = true;
+                    self.removeProject(self.projects.items()[i]); // It is gone.
+                }
+            }
+            if (isProject)
+            {
+                self.settings.forgetProject(self.rememberedAs.text());
+                self.rememberOpenProjects("");
+            }
+            i = self.openFiles.count();
+            while (i > 0)
+            {
+                i -= 1;
+                if (projects.isInside(self.openFiles.items()[i].document.path(), path))
                 {
                     self.closeFile(i);
                 }
@@ -1542,7 +2019,7 @@ pub resource struct Workbench
         var path = assistant.copyOf(self.browsedFolder.text());
         defer path.release();
         files.appendPath(&var path, name);
-        val result = processes.runProgramForOutput([self.compiler.text(), "create", path.text()]) catch (_)
+        val result = processes.runProgramForOutput([self.compiler.text(), "create", "--kind", self.newKind.option(), path.text()]) catch (_)
         {
             self.say("The compiler cannot be started.");
             return;
@@ -1550,10 +2027,13 @@ pub resource struct Workbench
         defer result.release();
         if (result.exitCode != 0)
         {
-            self.say("The project cannot be made there. Is there a folder with this name already?");
+            val good = projects.importNameOf(path.text());
+            defer good.release();
+            val isBadName = self.newKind != .Program && good.text() != name;
+            self.say(if (isBadName) "Code uses a library by its name, so it can only have letters, digits and _." else "The project cannot be made there. Is there a folder with this name already?");
             return;
         }
-        self.changeFolder(path.text());
+        self.openProjects(path.text());
     }
 }
 
@@ -1689,12 +2169,6 @@ pub void copyToClipboard(string text)
     text.appendReplaced(unsafe texts.textFromZeroEnded(found), "\r\n", "\n");
     unsafe sdl.SDL_free(found);
     return text;
-}
-
-/// Whether a path is a folder, or something in it.
-bool isInside(string path, string folder)
-{
-    return texts.startsWith(path, folder) && (path.length == folder.length || path[folder.length] == '/');
 }
 
 /// Where a position is in a text that replaces another one. Spaces do not count,

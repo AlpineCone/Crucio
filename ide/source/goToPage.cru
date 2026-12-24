@@ -60,7 +60,7 @@ pub resource struct GoToPage
             self.wanted.selectAll();
             self.wanted.insert("");
             replaceValue(&var self.paths, texts.TextList.create()).release();
-            fileTree.listFiles(bench.folder(), &var self.paths);
+            fileTree.listFilesOfAll(bench.projects.items(), &var self.paths);
         }
         self.update(bench);
 
@@ -211,12 +211,15 @@ pub resource struct GoToPage
         _ = row.cutLeft(8);
         var label = "";
         var place = "";
+        var shown = texts.TextBuilder.create();
+        defer shown.release();
         var icon = icons.Icon.File;
         if (entry.isFile)
         {
             val path = self.paths.items()[entry.index];
             label = files.fileNameOf(path);
-            place = insideOf(files.folderOf(path), bench.folder());
+            bench.writeShownPath(files.folderOf(path), &var shown);
+            place = shown.text();
             icon = if (workbench.isCrucio(path)) .Module else .File;
         }
         else
@@ -269,10 +272,4 @@ pub resource struct GoToPage
 areas.Area textIn(areas.Area area)
 {
     return areas.Area { x = area.x + 10, y = area.y, width = area.width - 20, height = area.height };
-}
-
-/// A folder without the one of the project in front of it.
-pub string insideOf(string path, string folder)
-{
-    return if (path.length > folder.length + 1 && texts.startsWith(path, folder)) path[folder.length + 1..] else "";
 }

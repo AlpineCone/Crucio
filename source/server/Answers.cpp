@@ -229,17 +229,58 @@ std::vector<std::pair<const Module*, SourceRange>> Answers::usesOf(const View& v
     return result;
 }
 
+std::vector<Answers::Use> Answers::usesEverywhere(const Place& place) {
+    std::vector<Use> result;
+    std::set<std::pair<std::string, uint32_t>> seen;
+    // Every project has its own idea of a definition, but it is always at the same place.
+    std::vector<std::pair<std::string, uint32_t>> known;
+    const auto add = [&](const std::shared_ptr<const View>& view, const std::vector<const Definition*>& definitions) {
+        for (const Definition* each : definitions) {
+            if (each->module != nullptr && each->module->file != nullptr) {
+                if (std::pair key(each->module->file->path(), each->range.begin); !std::ranges::contains(known, key)) {
+                    known.push_back(std::move(key));
+                }
+            }
+        }
+        for (const auto& [module, range] : usesOf(*view, definitions)) {
+            if (seen.emplace(module->file->path(), range.begin).second) {
+                const bool isDeclaration = std::ranges::any_of(definitions, [&](const Definition* each) { return each->module == module && each->range.begin == range.begin; });
+                result.push_back({view, module, range, isDeclaration});
+            }
+        }
+    };
+    add(place.view, family(*place.view, place.definition));
+    for (const std::shared_ptr<const View>& view : workspace.allViews()) {
+        if (view == place.view) {
+            continue;
+        }
+        std::vector<const Definition*> definitions;
+        for (const auto& [path, offset] : known) {
+            const Module* module = view->find(path);
+            const NameUse* use = module != nullptr ? view->index.find(module, offset) : nullptr;
+            if (use == nullptr || use->definition->module != module || use->definition->range.begin != offset) {
+                continue;
+            }
+            for (const Definition* each : family(*view, use->definition)) {
+                if (!std::ranges::contains(definitions, each)) {
+                    definitions.push_back(each);
+                }
+            }
+        }
+        add(view, definitions);
+    }
+    return result;
+}
+
 json::Value Answers::references(const std::string& path, EditorPosition position, bool withDeclaration) {
     const Place place = find(path, position);
     if (place.definition == nullptr) {
         return nullptr;
     }
     json::Array result;
-    const std::vector<const Definition*> all = family(*place.view, place.definition);
-    for (const auto& [module, range] : usesOf(*place.view, all)) {
-        const bool isDeclaration = std::ranges::any_of(all, [&](const Definition* each) { return each->module == module && each->range.begin == range.begin; });
-        if (withDeclaration || !isDeclaration) {
-            result.push_back(locationOf(*module, range));
+    for (const Use& use : usesEverywhere(place)) {
+        if (withDeclaration || !use.isDeclaration) {
+            result.push_back(locationOf(*use.module, use.range));
         }
     }
     return result;
@@ -267,7 +308,7 @@ json::Value Answers::prepareRename(const std::string& path, EditorPosition posit
         return nullptr;
     }
     for (const Definition* each : family(*place.view, place.definition)) {
-        if (each->module == nullptr || each->kind == NameKind::Module || !Workspace::isOwn(*place.view, *each->module)) {
+        if (each->module == nullptr || each->kind == NameKind::Module || !workspace.canChange(*place.view, *each->module)) {
             return nullptr;
         }
     }
@@ -289,15 +330,19 @@ json::Value Answers::rename(const std::string& path, EditorPosition position, co
     const std::string& old = place.definition->name;
     std::map<std::string, std::string> texts;
     std::map<std::string, json::Array> edits;
-    auto uses = usesOf(*place.view, family(*place.view, place.definition));
-    std::ranges::sort(uses, [](const auto& a, const auto& b) { return a.second.begin > b.second.begin; });
-    for (const auto& [module, range] : uses) {
+    std::vector<Use> uses = usesEverywhere(place);
+    std::ranges::sort(uses, [](const Use& a, const Use& b) { return a.range.begin > b.range.begin; });
+    std::vector<std::shared_ptr<const View>> changed;
+    for (const auto& [view, module, range, isDeclaration] : uses) {
         if (module->file->text(range) != old) {
             continue; // `Self`, or another name for it.
         }
-        if (!Workspace::isOwn(*place.view, *module)) {
-            problem = std::format("'{}' uses this name, and is not a part of the project", module->name);
+        if (!workspace.canChange(*view, *module)) {
+            problem = std::format("'{}' uses this name, and is not a part of an open project", module->name);
             return nullptr;
+        }
+        if (!std::ranges::contains(changed, view)) {
+            changed.push_back(view);
         }
         const std::string file = workspace.pathOf(*module);
         std::string& text = texts.try_emplace(file, module->file->text()).first->second;
@@ -316,13 +361,15 @@ json::Value Answers::rename(const std::string& path, EditorPosition position, co
         }
         return result;
     };
-    const std::shared_ptr<const View> after = workspace.tryTexts(path, texts);
-    const std::multiset<std::string> known = errorsOf(*place.view);
-    const std::multiset<std::string> now = after != nullptr ? errorsOf(*after) : known;
-    if (now.size() > known.size()) {
-        const auto added = std::ranges::find_if(now, [&](const std::string& each) { return !known.contains(each); });
-        problem = "with that name, " + (added != now.end() ? *added : *now.begin());
-        return nullptr;
+    for (const std::shared_ptr<const View>& view : changed) {
+        const std::shared_ptr<const View> after = workspace.tryTexts(*view, texts);
+        const std::multiset<std::string> known = errorsOf(*view);
+        const std::multiset<std::string> now = after != nullptr ? errorsOf(*after) : known;
+        if (now.size() > known.size()) {
+            const auto added = std::ranges::find_if(now, [&](const std::string& each) { return !known.contains(each); });
+            problem = "with that name, " + (added != now.end() ? *added : *now.begin());
+            return nullptr;
+        }
     }
     json::Object changes;
     for (auto& [file, list] : edits) {
@@ -512,11 +559,7 @@ static bool hasLetters(std::string_view name, std::string_view wanted) {
 json::Value Answers::symbolsOfAll(const std::string& query) {
     json::Array result;
     std::set<std::string> seen;
-    for (const std::string& path : workspace.openPaths()) {
-        const std::shared_ptr<const View> view = workspace.viewOf(path);
-        if (view == nullptr) {
-            continue;
-        }
+    for (const std::shared_ptr<const View>& view : workspace.allViews()) {
         for (const Module& module : view->analysis.set.modules) {
             if (!Workspace::isOwn(*view, module) || !seen.insert(module.file->path()).second) {
                 continue;
@@ -812,19 +855,31 @@ json::Value Answers::formatting(const std::string& path) {
 
 // ------------------------------------------------------------ problems
 
-std::map<std::string, json::Array> Answers::problems(const std::string& path) {
+std::map<std::string, json::Array> Answers::problems() {
     std::map<std::string, json::Array> result;
-    const std::shared_ptr<const View> view = workspace.viewOf(path);
-    if (view == nullptr) {
-        return result;
+    const std::vector<std::shared_ptr<const View>> views = workspace.allViews();
+    // A file of one project may be used by another one. Its own project knows best what is wrong with it.
+    for (const bool ofOwn : {true, false}) {
+        for (const std::shared_ptr<const View>& view : views) {
+            addProblems(*view, ofOwn, result);
+        }
     }
+    return result;
+}
+
+void Answers::addProblems(const View& view, bool ofOwn, std::map<std::string, json::Array>& result) {
     // Broken syntax only leads to more errors about the same places.
-    const bool hasSyntaxErrors = view->analysis.set.hasSyntaxErrors();
-    for (const Module& module : view->analysis.set.modules) {
-        if (!Workspace::isOwn(*view, module) && !workspace.isOpen(module.file->path())) {
+    const bool hasSyntaxErrors = view.analysis.set.hasSyntaxErrors();
+    for (const Module& module : view.analysis.set.modules) {
+        const bool isOwn = Workspace::isOwn(view, module);
+        if (isOwn != ofOwn || (!isOwn && !workspace.isOpen(module.file->path()))) {
             continue;
         }
-        json::Array& list = result[workspace.pathOf(module)];
+        const auto [found, isNew] = result.try_emplace(workspace.pathOf(module));
+        if (!isNew) {
+            continue;
+        }
+        json::Array& list = found->second;
         if (hasSyntaxErrors && !module.hasSyntaxErrors) {
             continue;
         }
@@ -840,7 +895,6 @@ std::map<std::string, json::Array> Answers::problems(const std::string& path) {
             }
         }
     }
-    return result;
 }
 
 /// Finds the braces after a place, and what to write in front of the last one.

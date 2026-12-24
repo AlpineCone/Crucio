@@ -37,7 +37,7 @@ class Failure(Exception):
 
 
 class Editor:
-    def __init__(self, encoding="utf-16"):
+    def __init__(self, encoding="utf-16", folders=()):
         self.server = subprocess.Popen([compiler, "language-server", "--stdio"], stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
         self.messages = queue.Queue()
         self.errors = b""
@@ -47,7 +47,8 @@ class Editor:
         self.encoding = encoding
         threading.Thread(target=self.read, daemon=True).start()
         threading.Thread(target=self.read_errors, daemon=True).start()
-        self.abilities = self.ask("initialize", {"capabilities": {"general": {"positionEncodings": [encoding]}}})["capabilities"]
+        self.abilities = self.ask("initialize", {"capabilities": {"general": {"positionEncodings": [encoding]}},
+                                                      "workspaceFolders": [{"uri": address(each), "name": each.name} for each in folders]})["capabilities"]
         self.tell("initialized", {})
 
     def read(self):
@@ -602,6 +603,47 @@ def test_project(folder):
     expect("the server ends", editor.close() == 0)
 
 
+def test_projects(folder):
+    """A library and a program that uses it, both open at once."""
+    library, program, other = folder / "numbers", folder / "app", folder / "other"
+    for each, more in ((library, "outputs = [Output { name = \"numbers\", kind = .StaticLibrary }],"), (program, 'dependencies = [Dependency { name = "numbers", path = "../numbers" }],'), (other, "")):
+        (each / "source").mkdir(parents=True)
+        (each / "project.cru").write_text(f'Project project = Project {{\n    name = "{each.name}",\n    {more}\n}};\n', encoding="utf-8")
+    numbers = "pub int32 twi<1>ce(int32 number) { return number * 2; }\n\ntest \"twice\" { expect(twice(2) == 4); }\n"
+    (library / "source/numbers.cru").write_text(numbers.replace("<1>", ""), encoding="utf-8")
+    (program / "source/main.cru").write_text("import numbers;\n\nvoid main() { _ = numbers.twice(1); }\n", encoding="utf-8")
+    (other / "source/main.cru").write_text("void main() { missing(); }\n", encoding="utf-8")
+    editor = Editor(folders=[library, program])
+    editor.settle()
+    source, main, bad = library / "source/numbers.cru", program / "source/main.cru", other / "source/main.cru"
+    expect("nothing is wrong", not any(editor.diagnostics.values()), editor.diagnostics)
+    names = {each["name"] for each in editor.ask("workspace/symbol", {"query": ""})}
+    expect("names without open files", names == {"twice", "main"}, sorted(names))
+    editor.tell("workspace/didChangeWorkspaceFolders", {"event": {"added": [{"uri": address(other) + "/", "name": "other"}], "removed": []}})
+    editor.settle()
+    expect("problems of a folder that is new", editor.diagnostics.get(address(bad)), editor.diagnostics)
+    editor.tell("workspace/didChangeWorkspaceFolders", {"event": {"added": [], "removed": [{"uri": address(other), "name": "other"}]}})
+    editor.settle()
+    expect("problems of a folder that is gone", editor.diagnostics.get(address(bad)) == [], editor.diagnostics)
+
+    place = editor.open(source, numbers)["1"]
+    found = editor.at("references", source, place, context={"includeDeclaration": False})
+    expect("uses in another project", sorted(each["uri"].rsplit("/", 1)[1] for each in found) == ["main.cru", "numbers.cru"], found)
+    for path, position in ((source, place), (main, {"line": 2, "character": 28})):
+        found = editor.ask("textDocument/rename", {"textDocument": {"uri": address(path)}, "position": position, "newName": "doubled"})["changes"]
+        expect(f"rename in both projects from {path.name}", {each: len(edits) for each, edits in found.items()} == {address(source): 2, address(main): 1}, found)
+    editor.change(source, numbers.replace("twi<1>ce(int32", "thrice(int32"))
+    editor.settle()
+    expect("a changed library breaks the program", editor.diagnostics.get(address(main)), editor.diagnostics)
+    editor.tell("textDocument/didClose", {"textDocument": {"uri": address(source)}})
+    editor.settle()
+    expect("closed without saving", editor.diagnostics.get(address(main)) == [] and editor.diagnostics.get(address(source)) == [], editor.diagnostics)
+    editor.tell("workspace/didChangeWorkspaceFolders", {"event": {"added": [], "removed": [{"uri": address(library), "name": "numbers"}]}})
+    found = editor.ask("textDocument/rename", {"textDocument": {"uri": address(main)}, "position": {"line": 2, "character": 28}, "newName": "doubled"}, may_fail=True)
+    expect("the library is not open any more", isinstance(found, str), found)
+    expect("the server ends", editor.close() == 0)
+
+
 def broken(text, chance):
     """The text with a small mistake, as it is while somebody writes."""
     at = chance.randrange(len(text))
@@ -657,7 +699,7 @@ def main():
     seed = int(sys.argv[3]) if len(sys.argv) > 3 else random.randrange(2**31)
     with tempfile.TemporaryDirectory() as name:
         folder = pathlib.Path(name).resolve()
-        for test in (test_names, test_suggestions, test_problems, test_c, test_keywords, test_project, lambda each: test_broken(each, rounds, seed)):
+        for test in (test_names, test_suggestions, test_problems, test_c, test_keywords, test_project, test_projects, lambda each: test_broken(each, rounds, seed)):
             try:
                 test(folder)
             except (Failure, queue.Empty) as problem:

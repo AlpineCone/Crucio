@@ -29,7 +29,7 @@ constexpr std::string_view usage =
     "  test [x]         run the tests of the project, or only those with x in their name\n"
     "  check            report errors without building\n"
     "  doc              write pages with the documentation of the project\n"
-    "  create <folder>  make a new project\n"
+    "  create <folder>  make a new project. With --kind static-library or shared-library, a library\n"
     "\n"
     "with files:\n"
     "  build <files>    build a program from one Crucio file, C and C++ files and libraries\n"

@@ -62,12 +62,21 @@ const Module* View::find(const std::string& path) const {
 
 void Workspace::open(const std::string& path, std::string text) {
     documents[path] = std::move(text);
-    views.clear();
+    forgetFile(path);
 }
 
 void Workspace::close(const std::string& path) {
     documents.erase(path);
-    views.clear();
+    forgetFile(path);
+}
+
+/// Other projects stay as they are, so they need not be checked again.
+void Workspace::forgetFile(const std::string& path) {
+    std::erase_if(views, [&](const auto& each) {
+        const View& view = *each.second;
+        return view.project == nullptr || view.find(path) != nullptr ||
+               std::ranges::any_of(view.project->packages, [&](const Package& package) { return isInside(path, package.folder); });
+    });
 }
 
 std::vector<std::string> Workspace::openPaths() const {
@@ -171,6 +180,26 @@ bool Workspace::isOwn(const View& view, const Module& module) {
            (view.project == nullptr || module.package == &view.project->packages.front());
 }
 
+std::vector<std::shared_ptr<const ProjectGraph>> Workspace::openProjects() {
+    std::vector<std::shared_ptr<const ProjectGraph>> result;
+    for (const std::string& folder : folders) {
+        std::shared_ptr<const ProjectGraph> graph = projectOf(folder + "/project.cru");
+        // The folder may also be a small part of a project, which is not open then.
+        if (graph != nullptr && isInside(graph->packages.front().folder.generic_string(), folder)) {
+            result.push_back(std::move(graph));
+        }
+    }
+    return result;
+}
+
+bool Workspace::canChange(const View& view, const Module& module) {
+    if (isOwn(view, module)) {
+        return true;
+    }
+    return view.project != nullptr && module.package != nullptr && !module.isLibrary && !module.isHeader && module.file != nullptr && !module.isSample &&
+           std::ranges::any_of(openProjects(), [&](const auto& graph) { return graph->packages.front().folder == module.package->folder; });
+}
+
 Workspace::Entry Workspace::entryOf(const std::string& path, bool isAlone) {
     if (isInside(path, folderOfLibrary())) {
         return {.source = "library.cru", .text = importWholeLibrary(), .project = nullptr};
@@ -185,6 +214,10 @@ Workspace::Entry Workspace::entryOf(const std::string& path, bool isAlone) {
     if (isAlone) {
         return {.source = path, .text = {}, .project = std::move(graph)};
     }
+    return entryOfProject(std::move(graph));
+}
+
+Workspace::Entry Workspace::entryOfProject(std::shared_ptr<const ProjectGraph> graph) const {
     // Checking everything at once finds each use of a name, wherever it is.
     std::string text;
     size_t count = 0;
@@ -246,7 +279,26 @@ std::shared_ptr<View> Workspace::check(const Entry& entry, const std::map<std::s
 }
 
 std::shared_ptr<const View> Workspace::viewOf(const std::string& path) {
-    const Entry entry = entryOf(path, false);
+    return viewOf(entryOf(path, false), path);
+}
+
+std::vector<std::shared_ptr<const View>> Workspace::allViews() {
+    std::vector<std::shared_ptr<const View>> result;
+    const auto add = [&](std::shared_ptr<const View> view) {
+        if (view != nullptr && !std::ranges::contains(result, view)) {
+            result.push_back(std::move(view));
+        }
+    };
+    for (const std::string& path : openPaths()) {
+        add(viewOf(path));
+    }
+    for (std::shared_ptr<const ProjectGraph>& graph : openProjects()) {
+        add(viewOf(entryOfProject(std::move(graph)), ""));
+    }
+    return result;
+}
+
+std::shared_ptr<const View> Workspace::viewOf(const Entry& entry, const std::string& path) {
     if (const auto found = views.find(entry.source); found != views.end()) {
         return found->second;
     }
@@ -279,8 +331,9 @@ std::shared_ptr<const View> Workspace::tryText(const std::string& path, const st
     return check(entry, {{path, text}}, path, offset);
 }
 
-std::shared_ptr<const View> Workspace::tryTexts(const std::string& path, const std::map<std::string, std::string>& texts) {
-    return check(entryOf(path, false), texts, path, std::nullopt);
+std::shared_ptr<const View> Workspace::tryTexts(const View& view, const std::map<std::string, std::string>& texts) {
+    const std::string& first = view.analysis.set.modules.front().file->path();
+    return check(view.project != nullptr ? entryOfProject(view.project) : entryOf(first, false), texts, first, std::nullopt);
 }
 
 std::vector<std::string> Workspace::importableModules(const std::string& path) {

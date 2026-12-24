@@ -61,6 +61,11 @@ def new_project(root):
     expect("create", crucio(root, "create", "hello"), 0, "made 'hello'")
     expect("create twice", crucio(root, "create", "hello"), 1, "exists already")
     expect("a bad name", crucio(root, "create", "hel lo"), 2, "letters")
+    expect("create a library", crucio(root, "create", "--kind", "static-library", "numbers"), 0, "crucio build")
+    expect("build a new library", crucio(root / "numbers", "build"), 0, "numbers")
+    expect("test a new library", crucio(root / "numbers", "test"), 0, "1 test, 0 failed")
+    expect("a library with a bad name", crucio(root, "create", "--kind", "static-library", "num-bers"), 2, "like a variable")
+    expect("an unknown kind", crucio(root, "create", "--kind", "module", "other"), 2, "static-library")
     hello = root / "hello"
     expect("run", crucio(hello, "run"), 0, "Hello, world")
     expect("run below", crucio(hello / "source", "run"), 0, "Hello, world")

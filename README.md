@@ -74,6 +74,7 @@ The commands that you need most:
 
 | Command | |
 | --- | --- |
+| `crucio create --kind static-library shapes` | Makes a library in a new folder |
 | `crucio run` | Builds the project and starts it |
 | `crucio build --mode release-safe` | Builds a fast program with all checks. `release-fast` leaves the checks out |
 | `crucio build --target x86_64-windows` | Builds for another system |
@@ -96,6 +97,7 @@ Start `crucio-ide`, or press **Run** in it. Everything works with the mouse, and
 - Files and folders can be made, renamed and moved to the trash everywhere.
 - The bodies of functions, types and blocks can be hidden with the arrow next to the line number.
 - Long lines have a scroll bar at the bottom, in the code and in the output. Shift with the wheel moves sideways as well.
+- Several projects can be open at once, such as a library and a program that uses it. Mistakes, searching, renaming and the debugger work across all of them.
 - Every project opens as it was left: with the same files, cursors and breakpoints.
 - Colors, fonts and sizes can be changed in the settings.
 

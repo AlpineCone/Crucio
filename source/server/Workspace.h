@@ -8,6 +8,7 @@
 #include <map>
 #include <memory>
 #include <optional>
+#include <set>
 #include <string>
 #include <vector>
 
@@ -40,6 +41,9 @@ public:
     bool isOpen(const std::string& path) const { return documents.contains(path); }
     /// Files changed that are not open.
     void forget() { views.clear(); }
+    /// The folders that the editor shows. Their projects count even if none of their files is open.
+    void addFolder(const std::string& path) { folders.insert(path); }
+    void removeFolder(const std::string& path) { folders.erase(path); }
     std::vector<std::string> openPaths() const;
 
     /// The text of an open file, or of one on the disk. Nothing if it cannot be read.
@@ -47,12 +51,14 @@ public:
 
     /// What a file is a part of. Null if it cannot be read.
     std::shared_ptr<const View> viewOf(const std::string& path);
+    /// Everything that the open files and folders are a part of.
+    std::vector<std::shared_ptr<const View>> allViews();
 
     /// The same for one file with another text, which is not kept. With
     /// `offset`, collects suggestions for the name that begins there.
     std::shared_ptr<const View> tryText(const std::string& path, const std::string& text, std::optional<uint32_t> offset);
-    /// The same for the whole project and any number of files.
-    std::shared_ptr<const View> tryTexts(const std::string& path, const std::map<std::string, std::string>& texts);
+    /// Looks at everything in a view again, with other texts for any number of files.
+    std::shared_ptr<const View> tryTexts(const View& view, const std::map<std::string, std::string>& texts);
 
     /// Names for `import` that lead to the modules of the project a file belongs to, and of the library.
     std::vector<std::string> importableModules(const std::string& path);
@@ -61,14 +67,17 @@ public:
     const Module* moduleAt(const View& view, const std::string& path);
     /// The path that an editor can open. Files of the library are written to a folder for that.
     std::string pathOf(const Module& module);
-    /// Whether the user can change a module.
+    /// Whether a module is a part of the project that a view is about.
     static bool isOwn(const View& view, const Module& module);
+    /// Whether the user can change a module, which may also belong to another open project.
+    bool canChange(const View& view, const Module& module);
 
     uint32_t offsetOf(const SourceFile& file, EditorPosition position) const;
     EditorPosition positionOf(const SourceFile& file, uint32_t offset) const;
 
 private:
     std::map<std::string, std::string> documents; ///< By path.
+    std::set<std::string> folders;
     std::map<std::string, std::shared_ptr<const View>> views; ///< By their first file.
     struct KnownProject {
         std::filesystem::file_time_type changed;
@@ -85,6 +94,10 @@ private:
         std::shared_ptr<const ProjectGraph> project;
     };
     Entry entryOf(const std::string& path, bool isAlone);
+    Entry entryOfProject(std::shared_ptr<const ProjectGraph> graph) const;
+    std::shared_ptr<const View> viewOf(const Entry& entry, const std::string& path);
+    std::vector<std::shared_ptr<const ProjectGraph>> openProjects();
+    void forgetFile(const std::string& path);
     std::shared_ptr<const ProjectGraph> projectOf(const std::string& path);
     std::vector<std::string> modulesOf(const ProjectGraph& graph) const;
     const std::string& folderOfLibrary();

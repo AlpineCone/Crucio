@@ -1675,6 +1675,28 @@ This is Crucio code that has only values. It can look at `target`, but cannot ca
 | `includeFolders`, `definitions` | Where C headers are, and macros for them |
 | `targets` | The systems to build for, such as `x86_64-windows` |
 
+### A library and a program side by side
+
+`crucio create --kind static-library shapes` makes a project that builds a library. A program next to it names the folder, and can then import the library by its name:
+
+```crucio-fragment
+// app/project.cru
+Project project = Project
+{
+    name = "app",
+    dependencies = [Dependency { name = "shapes", path = "../shapes" }],
+};
+```
+
+`crucio run` in the folder of the program compiles the library along with it, so there is nothing to build first. `crucio build` in the folder of the library makes a file and a C header for programs in other languages.
+
+In the IDE, both can be open at once:
+
+- The plus above the list of files opens another project next to the first one. "New project…" in the File menu makes one, and asks whether it is a program or a library.
+- A click on a project with the right mouse button offers what can be done with it. "Use another project in it…" writes the dependency into `project.cru`.
+- The button with the name of a project at the top chooses which one runs and is built. The list marks it with a small green arrow.
+- Changes in the library count for the program at once, even before they are saved, and renaming something changes both.
+
 Versions of packages are tags in their Git repository. `project.lock` remembers the exact state of each, so everybody who builds the project gets the same. Put it under version control, and leave out the folder `build`.
 
 ## 19. Tests and documentation

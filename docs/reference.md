@@ -1183,6 +1183,8 @@ Project project = Project
 };
 ```
 
+With `--kind static-library` or `--kind shared-library`, it makes a library, which other projects can import by its name.
+
 - The file has only values, one of which is called `project`. `Project`, `Output`, `OutputKind` and `Dependency` are known there without an import, and `library/std/projects.cru` describes all their fields.
 - Conditions on `target` are allowed. Calls and imports are not, so opening a project never runs its code.
 - Paths start at the folder of the project. A project without `outputs` builds one program that has its name. A program starts with `source/main.cru`, and everything else with a file that has the name of the output, unless `source` says otherwise.

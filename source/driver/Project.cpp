@@ -191,7 +191,18 @@ bool readProject(const std::filesystem::path& folder, const TargetOptions& targe
     return true;
 }
 
-int createProject(const std::vector<std::string>& arguments) {
+int createProject(const std::vector<std::string>& given) {
+    std::vector<std::string> arguments = given;
+    std::string kind;
+    if (const auto option = std::ranges::find(arguments, "--kind"); option != arguments.end() && option + 1 != arguments.end()) {
+        const std::string value = *(option + 1);
+        if (value != "executable" && value != "static-library" && value != "shared-library") {
+            fail("the kind of a project is executable, static-library or shared-library, not '" + value + "'");
+            return 2;
+        }
+        kind = value == "static-library" ? "StaticLibrary" : value == "shared-library" ? "SharedLibrary" : "";
+        arguments.erase(option, option + 2);
+    }
     if (arguments.size() != 1 || arguments[0].starts_with("-")) {
         fail("give the name of a new folder");
         return 2;
@@ -202,15 +213,24 @@ int createProject(const std::vector<std::string>& arguments) {
         fail("the name of a project has letters, digits, '-' and '_', and not '" + name + "'");
         return 2;
     }
+    if (!kind.empty() && !isImportName(name)) {
+        fail("other projects import a library by its name, so it needs one like a variable, and not '" + name + "'");
+        return 2;
+    }
     std::error_code failure;
     if (std::filesystem::exists(folder, failure)) {
         fail("'" + folder.string() + "' exists already");
         return 1;
     }
     std::filesystem::create_directories(folder / "source", failure);
+    const std::string outputs = kind.empty() ? "" : "    outputs = [Output { name = \"" + name + "\", kind = ." + kind + " }],\n";
+    const std::string program = "import std.console;\n\nvoid main()\n{\n    console.printLine(\"Hello, world\");\n}\n";
+    const std::string library = "/// Adds two numbers. Programs in C can call it as well, because of 'extern'.\n"
+                                "pub extern \"C\" int32 addNumbers(int32 first, int32 second)\n{\n    return first + second;\n}\n\n"
+                                "test \"adding numbers\"\n{\n    expect(addNumbers(2, 3) == 5);\n}\n";
     const std::pair<std::filesystem::path, std::string> files[] = {
-        {folder / "project.cru", "Project project = Project\n{\n    name = \"" + name + "\",\n};\n"},
-        {folder / "source" / "main.cru", "import std.console;\n\nvoid main()\n{\n    console.printLine(\"Hello, world\");\n}\n"},
+        {folder / "project.cru", "Project project = Project\n{\n    name = \"" + name + "\",\n" + outputs + "};\n"},
+        {folder / "source" / (kind.empty() ? "main.cru" : name + ".cru"), kind.empty() ? program : library},
         {folder / ".gitignore", "/build/\n"},
     };
     for (const auto& [path, text] : files) {
@@ -221,7 +241,7 @@ int createProject(const std::vector<std::string>& arguments) {
             return 1;
         }
     }
-    std::cout << "made '" << folder.generic_string() << "'; go there and use 'crucio run'\n";
+    std::cout << "made '" << folder.generic_string() << "'; go there and use '" << (kind.empty() ? "crucio run" : "crucio build") << "'\n";
     return 0;
 }
 

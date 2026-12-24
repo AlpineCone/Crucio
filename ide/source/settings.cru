@@ -54,8 +54,11 @@ pub resource struct Settings
 {
     /// Where all of this is kept. Empty for nowhere.
     texts.TextBuilder path;
-    /// The folders of projects. The last one was opened last.
+    /// The folders of projects. The last one was opened last. Those that were open
+    /// together are one text, with a folder on each line.
     pub texts.TextList projects;
+    /// The one of them that was run last.
+    pub texts.TextBuilder chosenProject;
     pub float32 filesWidth = 230;
     pub float32 bottomHeight = 190;
     pub int64 windowWidth = 1280;
@@ -66,13 +69,14 @@ pub resource struct Settings
 
     @escapes pub Self create(string path)
     {
-        return Self { path = assistant.copyOf(path), projects = texts.TextList.create(), codeFont = texts.TextBuilder.create(), textFont = texts.TextBuilder.create() };
+        return Self { path = assistant.copyOf(path), projects = texts.TextList.create(), chosenProject = texts.TextBuilder.create(), codeFont = texts.TextBuilder.create(), textFont = texts.TextBuilder.create() };
     }
 
     pub void release(self)
     {
         self.path.release();
         self.projects.release();
+        self.chosenProject.release();
         self.codeFont.release();
         self.textFont.release();
     }
@@ -96,8 +100,20 @@ pub resource struct Settings
         val root = document.root();
         for (project in root.member("projects").items())
         {
-            self.projects.append(project.text() ?? continue);
+            var together = texts.TextBuilder.create();
+            defer together.release();
+            together.writeText(project.text() ?? "");
+            for (folder in project.items())
+            {
+                together.writeText(if (together.length() > 0) "\n" else "");
+                together.writeText(folder.text() ?? "");
+            }
+            if (together.length() > 0)
+            {
+                self.projects.append(together.text());
+            }
         }
+        self.chosenProject.writeText(root.member("chosenProject").text() ?? "");
         // Earlier versions knew only two palettes.
         theme.choosePalette(if (root.member("hasLightColors").boolean() ?? false) .Light else .Dark);
         for (palette in theme.palettes)
@@ -144,9 +160,21 @@ pub resource struct Settings
         writer.startList();
         for (project in self.projects.items())
         {
-            writer.writeText(project);
+            if (!texts.contains(project, "\n"))
+            {
+                writer.writeText(project); // As in earlier versions.
+                continue;
+            }
+            writer.startList();
+            for (folder in texts.splitLines(project))
+            {
+                writer.writeText(folder);
+            }
+            writer.endList();
         }
         writer.endList();
+        writer.writeName("chosenProject");
+        writer.writeText(self.chosenProject.text());
         writer.writeName("palette");
         writer.writeText(theme.palette.title());
         writer.writeName("colors");
@@ -207,12 +235,12 @@ pub resource struct Settings
         var usize count = 0;
         for (project in self.projects.items())
         {
-            count += if (project == folder) 0 else 1;
+            count += if (isSame(project, folder)) 0 else 1;
         }
         var remaining = texts.TextList.create();
         for (project in self.projects.items())
         {
-            if (project == folder)
+            if (isSame(project, folder))
             {
                 continue;
             }
@@ -224,6 +252,28 @@ pub resource struct Settings
         }
         replaceValue(&var self.projects, remaining).release();
     }
+}
+
+/// Whether two entries have the same folders, in any order.
+bool isSame(string one, string other)
+{
+    if (one.length != other.length)
+    {
+        return false;
+    }
+    for (folder in texts.splitLines(one))
+    {
+        var isThere = false;
+        for (each in texts.splitLines(other))
+        {
+            isThere |= each == folder;
+        }
+        if (!isThere)
+        {
+            return false;
+        }
+    }
+    return true;
 }
 
 /// Sizes that make no sense come from a damaged file.
@@ -246,4 +296,22 @@ test "projects that were open before"
     expect(projects[0] == "c" && projects[6] == "b" && projects[7] == "i");
     settings.forgetProject("b");
     expect(settings.projects.items().length == 7 && settings.projects.items()[5] == "h");
+}
+
+test "projects that were open together"
+{
+    val path = "build/settingsTest.json";
+    defer files.deleteFile(path) catch (_) {};
+    var settings = Settings.create(path);
+    defer settings.release();
+    settings.rememberProject("/a");
+    settings.rememberProject("/a\n/b");
+    settings.rememberProject("/b\n/a");
+    settings.chosenProject.writeText("/a");
+    settings.save();
+    var again = Settings.create(path);
+    defer again.release();
+    again.load();
+    expect(again.projects.count() == 2 && again.projects.items()[0] == "/a" && again.projects.items()[1] == "/b\n/a");
+    expect(again.chosenProject.text() == "/a");
 }

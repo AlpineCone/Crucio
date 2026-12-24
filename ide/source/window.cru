@@ -35,6 +35,7 @@ pub resource struct Window
     float32 menuX = 0;
     float32 menuY = 0;
     bool showsModes = false;
+    bool showsTargets = false; // The projects that can run.
     // What the mouse rests on in the code.
     ?documents.Range restingOn = null;
     /// Where the mouse was when something was typed last. It explains nothing until it moves.
@@ -134,11 +135,12 @@ void useShortcuts(*var Window window, *var widgets.Interface ui, *var workbench.
     val isDialog = bench.dialog != .None;
     if (!isDialog && ui.takeKey(sdl.SDLK_ESCAPE))
     {
-        if (window.menu != null || window.showsModes || bench.showsSuggestions || bench.showsFixes || bench.showsCall)
+        if (window.menu != null || window.showsModes || window.showsTargets || bench.showsSuggestions || bench.showsFixes || bench.showsCall)
         {
             window.menu = null;
             bench.showsCall = false;
             window.showsModes = false;
+            window.showsTargets = false;
             bench.showsSuggestions = false;
             bench.showsFixes = false;
         }
@@ -267,13 +269,14 @@ void showTopBar(*var Window window, *var widgets.Interface ui, *var workbench.Wo
         }
         val isClicked = ui.button(number, place, null, title, look);
         // With one menu open, the mouse only has to move to the next one.
-        val isBar = window.menu != null && window.menu != .InCode && window.menu != .InFiles && window.menu != .InFolder && window.menu != .InMargin;
+        val isBar = !commands.isAtMouse(window.menu ?? .InCode);
         if (isClicked && !isOpen || isBar && !isOpen && place.contains(ui.mouseX, ui.mouseY))
         {
             window.menu = kind;
             window.menuX = place.x;
             window.menuY = area.bottom();
             window.showsModes = false;
+            window.showsTargets = false;
         }
         else if (isClicked)
         {
@@ -332,9 +335,25 @@ void showTopBar(*var Window window, *var widgets.Interface ui, *var workbench.Wo
     if (ui.button(widgets.widgetNumber("mode"), modeArea, .ChevronDown, bench.mode.title(), look))
     {
         window.showsModes = !window.showsModes;
+        window.showsTargets = false;
         window.menu = null;
         window.menuX = modeArea.x;
         window.menuY = area.bottom();
+    }
+    if (bench.hasManyProjects())
+    {
+        _ = bar.cutRight(6);
+        val title = files.fileNameOf(bench.folder());
+        val place = areas.inMiddle(bar.cutRight(mathematics.minimumOf<float32>(ui.buttonWidth(title, true), 180)), 28);
+        look.hint = "The project for Run, Debug, Test and Build";
+        if (ui.button(widgets.widgetNumber("targets"), place, .ChevronDown, title, look))
+        {
+            window.showsTargets = !window.showsTargets;
+            window.showsModes = false;
+            window.menu = null;
+            window.menuX = place.x;
+            window.menuY = area.bottom();
+        }
     }
     _ = bar.cutRight(14);
     for (command in [commands.Command.Settings, .Redo, .Undo, .Save, .NewFile, .OpenFolder])
@@ -519,13 +538,13 @@ void showProjects(*var widgets.Interface ui, *var workbench.Workbench bench, are
 {
     var rest = area;
     _ = ui.canvas.write(rest.cutTop(32), "Your projects", .Bold, theme.textSize, theme.weakText);
-    val projects = bench.settings.projects.items();
+    val known = bench.settings.projects.items();
     var ?usize opened = null;
     var ?usize forgotten = null;
-    for (i in 0..projects.length)
+    for (i in 0..known.length)
     {
-        val index = projects.length - 1 - i;
-        val project = projects[index];
+        val index = known.length - 1 - i;
+        val project = known[index];
         var row = rest.cutTop(40);
         val isOver = ui.isOver(row);
         if (isOver)
@@ -547,22 +566,30 @@ void showProjects(*var widgets.Interface ui, *var workbench.Workbench bench, are
             opened = index;
         }
         ui.canvas.drawIcon(row.cutLeft(40), .Folder, 17, theme.accent);
-        _ = ui.canvas.write(areas.Area { x = row.x, y = row.y + 3, width = row.width, height = 18 }, files.fileNameOf(project), .Text, theme.textSize, theme.text);
+        // Several that were open together are one entry.
+        var title = texts.TextBuilder.create();
+        defer title.release();
+        for (folder in texts.splitLines(project))
+        {
+            title.writeText(if (title.length() > 0) ", " else "");
+            title.writeText(files.fileNameOf(folder));
+        }
+        val first = (texts.splitAtFirst(project, "\n") ?? texts.SplitText { before = project, after = "" }).before;
         ui.canvas.limitTo(row);
-        _ = ui.canvas.write(areas.Area { x = row.x, y = row.y + 20, width = row.width, height = 16 }, project, .Text, theme.smallSize, theme.faintText);
+        _ = ui.canvas.write(areas.Area { x = row.x, y = row.y + 3, width = row.width, height = 18 }, title.text(), .Text, theme.textSize, theme.text);
+        _ = ui.canvas.write(areas.Area { x = row.x, y = row.y + 20, width = row.width, height = 16 }, first, .Text, theme.smallSize, theme.faintText);
         ui.canvas.limitTo(null);
     }
     val chosen = opened ?? forgotten ?? return;
-    val folder = assistant.copyOf(projects[chosen]);
+    val folder = assistant.copyOf(known[chosen]);
     defer folder.release();
-    if (opened != null && files.isFolder(folder.text()))
-    {
-        bench.changeFolder(folder.text());
-        return;
-    }
     if (opened != null)
     {
-        bench.say("This folder is not there any more.");
+        bench.openProjects(folder.text());
+        if (bench.folder().length > 0)
+        {
+            return;
+        }
     }
     bench.settings.forgetProject(folder.text());
     bench.settings.save();
@@ -591,11 +618,14 @@ void showFiles(*var Window window, *var widgets.Interface ui, *var workbench.Wor
     var head = rest.cutTop(34);
     _ = head.cutLeft(12);
     _ = head.cutRight(4);
-    for (command in [commands.Command.NewFolder, .NewFile])
+    val hasMany = bench.hasManyProjects();
+    for (command in [commands.Command.OpenFolder, .NewFolder, .NewFile])
     {
-        if (ui.button(widgets.widgetNumber("files", cast<usize>(command)), areas.inMiddle(head.cutRight(28), 26), command.icon(), "", widgets.ButtonLook { iconSize = 15, color = theme.weakText, hint = command.title() }))
+        val isOpen = command == .OpenFolder;
+        if (ui.button(widgets.widgetNumber("files", cast<usize>(command)), areas.inMiddle(head.cutRight(28), 26), if (isOpen) .Plus else command.icon(), "", widgets.ButtonLook { iconSize = if (isOpen) 13 else 15, color = theme.weakText, hint = if (isOpen) "Open another project next to this one" else command.title() }))
         {
             bench.dialogPath.clear();
+            bench.keepsProjects |= isOpen;
             bench.execute(command);
         }
     }
@@ -603,7 +633,9 @@ void showFiles(*var Window window, *var widgets.Interface ui, *var workbench.Wor
     {
         bench.tree.refresh();
     }
-    _ = ui.canvas.write(head, files.fileNameOf(bench.folder()), .Bold, theme.textSize, theme.text);
+    ui.canvas.limitTo(head);
+    _ = ui.canvas.write(head, if (hasMany) "Projects" else files.fileNameOf(bench.folder()), .Bold, theme.textSize, theme.text);
+    ui.canvas.limitTo(null);
 
     val count = bench.tree.rows.count();
     val whole = cast<float32>(count) * theme.rowHeight + 8;
@@ -616,6 +648,7 @@ void showFiles(*var Window window, *var widgets.Interface ui, *var workbench.Wor
     var clicked = texts.TextBuilder.create();
     defer clicked.release();
     var clickedFolder = false;
+    var ?commands.Command chosen = null; // For the project in 'bench.dialogPath'.
     ui.canvas.limitTo(rest);
     for (i, *row in bench.tree.rows.items())
     {
@@ -626,10 +659,26 @@ void showFiles(*var Window window, *var widgets.Interface ui, *var workbench.Wor
         }
         var place = areas.Area { x = rest.x, y = y, width = rest.width, height = theme.rowHeight };
         val visible = place.sharedWith(rest);
+        if (row.isProject && ui.isOver(visible))
+        {
+            // The buttons are only there where the mouse is, so the list stays calm.
+            ui.canvas.fillRound(areas.Area { x = place.x + 4, y = y + 1, width = place.width - 8, height = place.height - 2 }, 4, theme.bar);
+            var buttons = areas.Area { x = place.x, y = place.y, width = place.width - 14, height = place.height };
+            for (command in [commands.Command.CloseThisProject, .NewFile])
+            {
+                val isClose = command == .CloseThisProject;
+                if (ui.button(widgets.widgetNumber("projectRow", i * 2 + (if (isClose) cast<usize>(1) else 0)), areas.inMiddle(buttons.cutRight(24), 22), command.icon(), "", widgets.ButtonLook { iconSize = if (isClose) 11 else 14, color = theme.weakText, hint = command.title() }))
+                {
+                    chosen = command;
+                    bench.dialogPath.clear();
+                    bench.dialogPath.writeText(row.path());
+                }
+            }
+        }
         val touch = ui.touch(widgets.widgetNumber("file", i), areas.Area { x = visible.x, y = visible.y, width = visible.width - 12, height = visible.height });
         val file = bench.currentFile();
         val isCurrent = file != null && file.document.path() == row.path();
-        if (isCurrent || touch.isOver)
+        if (isCurrent || touch.isOver && !row.isProject)
         {
             ui.canvas.fillRound(areas.Area { x = place.x + 4, y = y + 1, width = place.width - 8, height = place.height - 2 }, 4, if (isCurrent) theme.selected else theme.bar);
         }
@@ -643,11 +692,16 @@ void showFiles(*var Window window, *var widgets.Interface ui, *var workbench.Wor
         {
             ui.canvas.drawIcon(arrow, if (row.isOpen) .ChevronDown else .ChevronRight, 12, theme.weakText);
         }
-        val icon = if (row.isFolder) (if (row.isOpen) icons.Icon.OpenFolder else icons.Icon.Folder) else if (workbench.isCrucio(row.path())) icons.Icon.Type else icons.Icon.File;
+        val icon = if (row.isProject) icons.Icon.Module else if (row.isFolder) (if (row.isOpen) icons.Icon.OpenFolder else icons.Icon.Folder) else if (workbench.isCrucio(row.path())) icons.Icon.Type else icons.Icon.File;
         ui.canvas.drawIcon(place.cutLeft(20), icon, 14, if (row.isFolder) theme.accent else if (workbench.isCrucio(row.path())) theme.ofWord(.Type) else theme.weakText);
         _ = place.cutLeft(4);
         val problem = worstProblemOf(bench.problems(), row.path());
-        _ = ui.canvas.write(place, row.name(), .Text, theme.textSize, if (problem != null) editor.colorOf(problem) else theme.text);
+        if (row.isProject && row.path() == bench.folder() && !ui.isOver(visible))
+        {
+            _ = place.cutRight(14);
+            ui.canvas.drawIcon(place.cutRight(20), .Run, 9, theme.good);
+        }
+        _ = ui.canvas.write(place, row.name(), if (row.isProject) .Bold else .Text, theme.textSize, if (problem != null) editor.colorOf(problem) else theme.text);
         if (touch.isClicked)
         {
             clicked.writeText(row.path());
@@ -657,19 +711,25 @@ void showFiles(*var Window window, *var widgets.Interface ui, *var workbench.Wor
         {
             bench.dialogPath.clear();
             bench.dialogPath.writeText(row.path());
-            openMenuAtMouse(window, ui, .InFiles);
+            openMenuAtMouse(window, ui, if (row.isProject) .InProject else .InFiles);
         }
     }
     ui.canvas.limitTo(null);
-    // The free space below belongs to the project itself.
+    // The free space below belongs to the project itself, if there is only one.
     val used = mathematics.minimumOf(whole - window.filesScroll, rest.height);
     if (ui.touch(widgets.widgetNumber("filesSpace"), areas.Area { x = rest.x, y = rest.y + used, width = rest.width - 12, height = rest.height - used }).isRightClicked)
     {
         bench.dialogPath.clear();
         bench.dialogPath.writeText(bench.folder());
-        openMenuAtMouse(window, ui, .InFolder);
+        openMenuAtMouse(window, ui, if (hasMany) .InSpace else .InProject);
     }
     window.filesScroll = ui.scrollBar(widgets.widgetNumber("filesScroll"), scrollArea, window.filesScroll, rest.height, whole);
+    val command = chosen;
+    if (command != null)
+    {
+        bench.execute(command);
+        return;
+    }
     if (clicked.length() > 0)
     {
         ui.focused = 0;
@@ -777,7 +837,7 @@ void showCode(*var Window window, *var widgets.Interface ui, *var workbench.Work
     {
         .None => {}
         .Menu => openMenuAtMouse(window, ui, .InCode),
-        .RunProgram => bench.execute(.Run),
+        .RunProgram => bench.runCurrentFile("run", ""),
         .GoToDefinition => bench.execute(.GoToDefinition),
         .ToggleBreakpoint(line) =>
         {
@@ -795,7 +855,7 @@ void showCode(*var Window window, *var widgets.Interface ui, *var workbench.Work
             val quoted = texts.splitAtFirst(file.document.lineText(line), "\"") ?? return;
             val title = assistant.copyOf((texts.splitAtFirst(quoted.after, "\"") ?? return).before);
             defer title.release();
-            bench.runCompiler("test", title.text());
+            bench.runCurrentFile("test", title.text());
         }
     }
     watchMouse(window, ui, bench, rest);
@@ -844,7 +904,17 @@ void showTabs(*var widgets.Interface ui, *var workbench.Workbench bench, areas.A
     for (i, *file in bench.openFiles.items())
     {
         val title = files.fileNameOf(file.document.path());
-        val width = mathematics.minimumOf(ui.canvas.widthOf(title, .Text, theme.textSize) + 58, 240);
+        // Files with the same name are told apart by their project.
+        var project = "";
+        for (j, *other in bench.openFiles.items())
+        {
+            if (i != j && bench.hasManyProjects() && files.fileNameOf(other.document.path()) == title)
+            {
+                project = files.fileNameOf(bench.projectOf(file.document.path()) ?? "");
+            }
+        }
+        val titleWidth = ui.canvas.widthOf(title, .Text, theme.textSize);
+        val width = mathematics.minimumOf(titleWidth + 58 + (if (project.length > 0) ui.canvas.widthOf(project, .Text, theme.smallSize) + 7 else 0), 280);
         var place = bar.cutLeft(width);
         if (place.width < width)
         {
@@ -877,6 +947,9 @@ void showTabs(*var widgets.Interface ui, *var workbench.Workbench bench, areas.A
         _ = place.cutRight(26);
         val problem = worstProblemOf(bench.problems(), file.document.path());
         _ = ui.canvas.write(place, title, .Text, theme.textSize, if (problem != null) editor.colorOf(problem) else if (isCurrent) theme.text else theme.weakText);
+        ui.canvas.limitTo(place);
+        _ = ui.canvas.write(textAfter(place, titleWidth + 7), project, .Text, theme.smallSize, theme.faintText);
+        ui.canvas.limitTo(null);
         val isChanged = file.document.isChanged() && !ui.isOver(closeArea);
         if (ui.button(widgets.widgetNumber("tabClose", i), closeArea, if (isChanged) .Dot else .Close, "", widgets.ButtonLook { iconSize = 12, color = theme.weakText, hint = "Close" }))
         {
@@ -1069,7 +1142,7 @@ void showProblems(*var Window window, *var widgets.Interface ui, *var workbench.
         ui.canvas.drawIcon(row.cutLeft(20), editor.iconOf(problem.severity), 14, editor.colorOf(problem.severity));
         _ = row.cutLeft(4);
         var buffer = ['\0'; 300];
-        val place = textBuffers.formatIntoBuffer(&var buffer[..], "{files.fileNameOf(problem.path())}, line {problem.start.line + 1}") ?? "";
+        val place = textBuffers.formatIntoBuffer(&var buffer[..], "{placeName(bench, problem.path())}, line {problem.start.line + 1}") ?? "";
         _ = ui.canvas.write(row.cutRight(ui.canvas.widthOf(place, .Text, theme.smallSize) + 12), place, .Text, theme.smallSize, theme.faintText);
         // What follows on more lines is shown when the mouse is on it.
         _ = ui.canvas.write(row, (texts.splitAtFirst(problem.message(), "\n") ?? texts.SplitText { before = problem.message(), after = "" }).before, .Text, theme.textSize, theme.text);
@@ -1122,8 +1195,8 @@ void showUses(*var Window window, *var widgets.Interface ui, *var workbench.Work
         }
         _ = row.cutLeft(14);
         var buffer = ['\0'; 300];
-        val place = textBuffers.formatIntoBuffer(&var buffer[..], "{files.fileNameOf(use.path())}, line {use.start.line + 1}") ?? "";
-        _ = ui.canvas.write(row.cutLeft(220), place, .Text, theme.textSize, theme.weakText);
+        val place = textBuffers.formatIntoBuffer(&var buffer[..], "{placeName(bench, use.path())}, line {use.start.line + 1}") ?? "";
+        _ = ui.canvas.write(row.cutLeft(if (bench.hasManyProjects()) 300 else 220), place, .Text, theme.textSize, theme.weakText);
         for (*file in bench.openFiles.items())
         {
             if (file.document.path() == use.path() && use.start.line < file.document.lineCount())
@@ -1163,7 +1236,7 @@ void showSearch(*var Window window, *var widgets.Interface ui, *var workbench.Wo
     {
         window.searchedVersion = finder.wanted.version;
         window.bottomScroll = 0;
-        finder.start(bench.folder());
+        finder.start(bench.projects.items());
     }
     finder.goOn(bench.openFiles.items());
     if (!finder.isDone)
@@ -1172,7 +1245,7 @@ void showSearch(*var Window window, *var widgets.Interface ui, *var workbench.Wo
     }
     if (finder.wanted.text().length == 0)
     {
-        showNothing(ui, rest, "Type a text, and every line of the project that has it appears here.");
+        showNothing(ui, rest, "Type a text, and every line of the open projects that has it appears here.");
         return;
     }
     val count = finder.found.count();
@@ -1200,8 +1273,8 @@ void showSearch(*var Window window, *var widgets.Interface ui, *var workbench.Wo
         }
         _ = row.cutLeft(14);
         var placeBuffer = ['\0'; 300];
-        val place = textBuffers.formatIntoBuffer(&var placeBuffer[..], "{files.fileNameOf(found.path())}, line {found.start.line + 1}") ?? "";
-        _ = ui.canvas.write(widgets.textIn(row.cutLeft(220), 0), place, .Text, theme.textSize, theme.weakText);
+        val place = textBuffers.formatIntoBuffer(&var placeBuffer[..], "{placeName(bench, found.path())}, line {found.start.line + 1}") ?? "";
+        _ = ui.canvas.write(widgets.textIn(row.cutLeft(if (bench.hasManyProjects()) 300 else 220), 0), place, .Text, theme.textSize, theme.weakText);
         val shown = texts.trimSpaces(found.line());
         val indent = texts.positionOf(found.line(), shown) ?? 0;
         if (found.start.column >= indent && found.end.column <= indent + shown.length)
@@ -1327,14 +1400,8 @@ void showOutput(*var Window window, *var widgets.Interface ui, *var workbench.Wo
     val target = chosen;
     if (target != null)
     {
-        var path = texts.TextBuilder.create();
+        val path = bench.pathInOutput(target.path);
         defer path.release();
-        if (!files.exists(target.path))
-        {
-            path.writeText(bench.folder());
-            path.writeText("/");
-        }
-        path.writeText(target.path);
         val place = documents.Place { line = target.line, column = target.column };
         ui.focused = 0;
         bench.goTo(path.text(), place, place);
@@ -1349,6 +1416,7 @@ void openMenuAtMouse(*var Window window, *var widgets.Interface ui, commands.Men
     window.menuX = ui.mouseX;
     window.menuY = ui.mouseY;
     window.showsModes = false;
+    window.showsTargets = false;
 }
 
 void showMenu(*var Window window, *var widgets.Interface ui, *var workbench.Workbench bench)
@@ -1356,6 +1424,11 @@ void showMenu(*var Window window, *var widgets.Interface ui, *var workbench.Work
     if (window.showsModes)
     {
         showModes(window, ui, bench);
+        return;
+    }
+    if (window.showsTargets)
+    {
+        showTargets(window, ui, bench);
         return;
     }
     val menu = window.menu ?? return;
@@ -1370,11 +1443,11 @@ void showMenu(*var Window window, *var widgets.Interface ui, *var workbench.Work
         {
             val shortcut = entry.shortcut();
             val space = if (shortcut != null) ui.canvas.widthOf(shortcut.text(&var keyNames), .Text, theme.smallSize) + 30 else 0;
-            width = mathematics.maximumOf(width, ui.canvas.widthOf(entry.title(), .Text, theme.textSize) + 54 + space);
+            width = mathematics.maximumOf(width, ui.canvas.widthOf(bench.titleOf(entry), .Text, theme.textSize) + 54 + space);
         }
     }
     val screen = areas.Area { x = 0, y = 0, width = window.codeArea.right(), height = window.codeArea.bottom() };
-    val isAtMouse = menu == .InCode || menu == .InFiles || menu == .InFolder || menu == .InMargin;
+    val isAtMouse = commands.isAtMouse(menu);
     val area = areas.Area
     {
         x = window.menuX,
@@ -1416,7 +1489,7 @@ void showMenu(*var Window window, *var widgets.Interface ui, *var workbench.Work
         {
             _ = ui.canvas.write(row.cutRight(ui.canvas.widthOf(shortcut.text(&var keyNames), .Text, theme.smallSize) + 1), shortcut.text(&var keyNames), .Text, theme.smallSize, theme.faintText);
         }
-        _ = ui.canvas.write(row, entry.title(), .Text, theme.textSize, color);
+        _ = ui.canvas.write(row, bench.titleOf(entry), .Text, theme.textSize, color);
         if (touch.isClicked && isEnabled)
         {
             chosen = entry;
@@ -1439,7 +1512,56 @@ void closeMenuOutside(*var Window window, *var widgets.Interface ui, areas.Area 
     {
         window.menu = null;
         window.showsModes = false;
+        window.showsTargets = false;
     }
+}
+
+/// The open projects, to choose the one that runs and is built.
+void showTargets(*var Window window, *var widgets.Interface ui, *var workbench.Workbench bench)
+{
+    val folders = bench.projects.items();
+    var ?usize chosen = null;
+    val area = areas.Area { x = window.menuX, y = window.menuY, width = 320, height = cast<float32>(folders.length) * 46 + 10 };
+    ui.cover(area);
+    ui.drawShadow(area, 7);
+    ui.canvas.outline(area, 7, theme.border, theme.bar);
+    var rest = area.inside(5);
+    for (i, folder in folders)
+    {
+        if (showTwoLines(ui, widgets.widgetNumber("target", i), rest.cutTop(46), if (folder == bench.folder()) .Check else null, files.fileNameOf(folder), folder))
+        {
+            chosen = i;
+        }
+    }
+    closeMenuOutside(window, ui, area);
+    val index = chosen;
+    if (index != null)
+    {
+        window.showsTargets = false;
+        bench.chooseProject(folders[index]);
+    }
+}
+
+/// A row to choose, with a title and a line about it.
+bool showTwoLines(*var widgets.Interface ui, uint64 number, areas.Area area, ?icons.Icon icon, string title, string about)
+{
+    var row = area;
+    val touch = ui.touch(number, row);
+    if (touch.isOver)
+    {
+        ui.canvas.fillRound(row, 4, theme.hovered);
+        ui.mouseShape = .Hand;
+    }
+    val mark = row.cutLeft(30);
+    if (icon != null)
+    {
+        ui.canvas.drawIcon(mark, icon, 14, theme.accent);
+    }
+    ui.canvas.limitTo(areas.Area { x = row.x, y = row.y, width = areas.positive(row.width - 6), height = row.height });
+    _ = ui.canvas.write(areas.Area { x = row.x, y = row.y + 4, width = row.width, height = 20 }, title, .Text, theme.textSize, theme.text);
+    _ = ui.canvas.write(areas.Area { x = row.x, y = row.y + 23, width = row.width, height = 18 }, about, .Text, theme.smallSize, theme.weakText);
+    ui.canvas.limitTo(null);
+    return touch.isClicked;
 }
 
 void showModes(*var Window window, *var widgets.Interface ui, *var workbench.Workbench bench)
@@ -1451,22 +1573,8 @@ void showModes(*var Window window, *var widgets.Interface ui, *var workbench.Wor
     var rest = area.inside(5);
     for (mode in [workbench.BuildMode.Debug, .ReleaseSafe, .ReleaseFast])
     {
-        var row = rest.cutTop(46);
-        val touch = ui.touch(widgets.widgetNumber("mode", cast<usize>(mode) + 1), row);
-        if (touch.isOver)
-        {
-            ui.canvas.fillRound(row, 4, theme.hovered);
-            ui.mouseShape = .Hand;
-        }
-        val mark = row.cutLeft(30);
-        if (bench.mode == mode)
-        {
-            ui.canvas.drawIcon(mark, .Check, 14, theme.accent);
-        }
-        _ = ui.canvas.write(areas.Area { x = row.x, y = row.y + 4, width = row.width, height = 20 }, mode.title(), .Text, theme.textSize, theme.text);
         val about = switch (mode) { .Debug => "Builds fast, finds the most mistakes", .ReleaseSafe => "Fast, and stops at mistakes", .ReleaseFast => "Fastest, without checks" };
-        _ = ui.canvas.write(areas.Area { x = row.x, y = row.y + 23, width = row.width, height = 18 }, about, .Text, theme.smallSize, theme.weakText);
-        if (touch.isClicked)
+        if (showTwoLines(ui, widgets.widgetNumber("mode", cast<usize>(mode) + 1), rest.cutTop(46), if (bench.mode == mode) .Check else null, mode.title(), about))
         {
             bench.mode = mode;
             window.showsModes = false;
@@ -2010,6 +2118,7 @@ void showDialog(*var Window window, *var widgets.Interface ui, *var workbench.Wo
         .DeleteForGood => "Delete this for good?",
         .RenameSymbol => "Rename everywhere",
         .OpenFolder => "Open a folder",
+        .UseProject => "Use another project",
         .NewProject => "New project",
         .BreakpointCondition => "Stop only if this is true",
         .BreakpointMessage => "Print a message instead of stopping",
@@ -2025,14 +2134,14 @@ void showDialog(*var Window window, *var widgets.Interface ui, *var workbench.Wo
         .DeleteForGood => "Delete for good",
         .OpenFolder => "Open this folder",
         .CloseChanged, .QuitChanged, .LeaveChanged => "Save",
+        .UseProject => "Cancel",
         .About, .Settings, .GoTo, .None => "Close",
     };
     var string about = switch (dialog)
     {
-        .NewFile => "Without an ending, it becomes a Crucio file.",
         .RenameFile, .DeleteFile => files.fileNameOf(bench.dialogPath.text()),
         .DeleteForGood => "The trash cannot take it, so nobody can bring it back.",
-        .RenameSymbol => "Changes the name in all files of the project.",
+        .RenameSymbol => "Changes the name in all files of the open projects.",
         .BreakpointCondition => "Such as: count > 10 && name == \"Ada\"",
         .BreakpointMessage => "Values go between braces, as in: count is {{count}}",
         .NewProject => "It gets a folder of its own in the one below.",
@@ -2041,11 +2150,35 @@ void showDialog(*var Window window, *var widgets.Interface ui, *var workbench.Wo
         .About => "A small, modern systems language, and a place to write it.",
         else => "",
     };
-    float32 dialogWidth = if (isBrowser) 620 else 430;
+    var aboutPath = texts.TextBuilder.create();
+    defer aboutPath.release();
+    if (dialog == .NewFile || dialog == .NewFolder || dialog == .UseProject)
+    {
+        if (dialog == .UseProject)
+        {
+            aboutPath.append("Choose what {files.fileNameOf(bench.dialogPath.text())} should use. Its code can import it afterwards.");
+        }
+        else
+        {
+            // The place says most when there are several projects.
+            aboutPath.writeText("In ");
+            val start = aboutPath.length();
+            bench.writeShownPath(bench.dialogPath.text(), &var aboutPath);
+            aboutPath.writeText(if (aboutPath.length() == start) files.fileNameOf(bench.folder()) else "");
+            aboutPath.writeText(if (dialog == .NewFile) ". Without an ending, it becomes a Crucio file." else "");
+        }
+        about = aboutPath.text();
+    }
+    // Whether the open projects stay is a question only when there are some.
+    val asksToKeep = isBrowser && bench.folder().length > 0;
+    float32 dialogWidth = if (isBrowser) 620 else if (dialog == .UseProject) 500 else 430;
     var float32 dialogHeight = 60 + 56;
     dialogHeight += if (about.length > 0) 26 else 0;
     dialogHeight += if (hasField) 42 else 0;
     dialogHeight += if (isBrowser) 350 else 0;
+    dialogHeight += if (dialog == .NewProject) 40 else 0;
+    dialogHeight += if (asksToKeep) 46 else 0;
+    dialogHeight += if (dialog == .UseProject) cast<float32>(bench.projects.count() - 1) * 46 else 0;
     val area = areas.Area { x = mathematics.roundDown((width - dialogWidth) / 2), y = mathematics.roundDown(areas.positive(height - dialogHeight) / 2.5), width = dialogWidth, height = dialogHeight };
     ui.drawShadow(area, 10);
     ui.canvas.outline(area, 10, theme.border, theme.panel);
@@ -2069,10 +2202,28 @@ void showDialog(*var Window window, *var widgets.Interface ui, *var workbench.Wo
         isDone = ui.textField(number, rest.cutTop(30), &var bench.dialogText, if (dialog == .BreakpointCondition) "Condition" else if (dialog == .BreakpointMessage) "Message" else "Name");
         _ = rest.cutTop(12);
     }
+    if (dialog == .UseProject)
+    {
+        if (showOtherProjects(ui, bench, rest))
+        {
+            ui.focused = 0;
+            return;
+        }
+    }
+    if (dialog == .NewProject)
+    {
+        showKinds(ui, bench, rest.cutTop(30));
+        _ = rest.cutTop(10);
+    }
     var buttons = rest.cutBottom(30);
     if (isBrowser)
     {
-        _ = rest.cutBottom(14);
+        _ = rest.cutBottom(if (asksToKeep) 6 else 14);
+        if (asksToKeep)
+        {
+            _ = ui.toggle(widgets.widgetNumber("keepsProjects"), rest.cutBottom(46), "Keep the open projects", "Otherwise they are closed first", &var bench.keepsProjects);
+            _ = rest.cutBottom(8);
+        }
         window.browser.show(ui, bench, rest);
     }
     var strong = widgets.ButtonLook.strong();
@@ -2088,7 +2239,7 @@ void showDialog(*var Window window, *var widgets.Interface ui, *var workbench.Wo
     }
     _ = buttons.cutRight(8);
     var isClosed = ui.takeKey(sdl.SDLK_ESCAPE);
-    if (dialog != .About && ui.button(widgets.widgetNumber("dialogCancel"), buttons.cutRight(ui.buttonWidth("Cancel", false)), null, "Cancel", widgets.ButtonLook.solid()))
+    if (dialog != .About && dialog != .UseProject && ui.button(widgets.widgetNumber("dialogCancel"), buttons.cutRight(ui.buttonWidth("Cancel", false)), null, "Cancel", widgets.ButtonLook.solid()))
     {
         isClosed = true;
     }
@@ -2106,9 +2257,9 @@ void showDialog(*var Window window, *var widgets.Interface ui, *var workbench.Wo
             }
             else
             {
-                bench.leaveFolder();
+                bench.leaveProjects();
             }
-            isClosed = true;
+            isClosed = bench.dialog == dialog; // Something new may be asked.
         }
     }
     if (isClosed)
@@ -2120,6 +2271,53 @@ void showDialog(*var Window window, *var widgets.Interface ui, *var workbench.Wo
     // Nothing of this reaches the code.
     ui.keys.clear();
     ui.typedText.clear();
+}
+
+/// What a new project makes.
+void showKinds(*var widgets.Interface ui, *var workbench.Workbench bench, areas.Area area)
+{
+    var rest = area;
+    for (i, kind in [workbench.ProjectKind.Program, .StaticLibrary, .SharedLibrary])
+    {
+        var look = if (bench.newKind == kind) widgets.ButtonLook.strong() else widgets.ButtonLook.solid();
+        look.hint = switch (kind)
+        {
+            .Program => "Something that people can start",
+            .StaticLibrary => "Code for other programs, which becomes a part of them",
+            .SharedLibrary => "Code for other programs, in a file next to them",
+        };
+        if (ui.button(widgets.widgetNumber("projectKind", i), rest.cutLeft(ui.buttonWidth(kind.title(), false) + 6), null, kind.title(), look))
+        {
+            bench.newKind = kind;
+        }
+        _ = rest.cutLeft(8);
+    }
+}
+
+/// The projects that the one in the dialog can use. Returns whether one was chosen.
+bool showOtherProjects(*var widgets.Interface ui, *var workbench.Workbench bench, areas.Area area)
+{
+    var rest = area;
+    for (i, folder in bench.projects.items())
+    {
+        if (folder != bench.dialogPath.text() && showTwoLines(ui, widgets.widgetNumber("used", i), rest.cutTop(46), .Module, files.fileNameOf(folder), folder))
+        {
+            bench.useProject(folder);
+            return true;
+        }
+    }
+    return false;
+}
+
+/// The name of a file for a list, with its project if there are several.
+string placeName(*workbench.Workbench bench, string path)
+{
+    val folder = bench.projectOf(path);
+    if (folder == null || !bench.hasManyProjects())
+    {
+        return files.fileNameOf(path);
+    }
+    return path[folder.length - files.fileNameOf(folder).length..];
 }
 
 test "places in what the compiler writes"
