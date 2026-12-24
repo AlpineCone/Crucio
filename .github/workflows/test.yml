@@ -92,6 +92,7 @@ jobs:
           # As docs/sdl3.md shows it. This uses nothing of the system.
           $CRUCIO build --project examples/sdl3 --mode release-safe --target x86_64-windows --self-contained
           $CRUCIO build --project examples/sdl3 --mode release-safe --target x86_64-linux
+          $CRUCIO build --project examples/sdl3 --mode release-safe --target aarch64-android
       - name: Language server
         if: "!cancelled() && steps.build.outcome == 'success'"
         run: $PYTHON tests/languageServer.py $CRUCIO ${{ matrix.name == 'Linux with sanitizers' && '15' || '60' }}

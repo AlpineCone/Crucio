@@ -84,6 +84,8 @@ def behavior(path, mode):
             result = subprocess.run([path + mode], capture_output=True, timeout=2, cwd=empty)
     except subprocess.TimeoutExpired:
         return None
+    if b"out of memory" in result.stderr:
+        return None
     # The sign of NaN is not defined, and too much recursion depends on the size of the stack frames.
     if result.returncode in (-11, 0xC00000FD):
         return None
@@ -139,7 +141,25 @@ def work(number, programs, broken, end, folder):
     return tried, valid, problems
 
 
+def limit_memory():
+    """Stops a compiler or a damaged program that takes all memory, before the whole machine stops."""
+    try:
+        import resource
+    except ImportError:
+        return  # Windows
+    before = resource.getrlimit(resource.RLIMIT_AS)
+    try:
+        resource.setrlimit(resource.RLIMIT_AS, (3 << 30, before[1]))
+        works = subprocess.run([compiler, "help"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL).returncode == 0
+    except (OSError, ValueError):
+        works = False
+    if not works:  # The sanitizers reserve more than any machine has.
+        resource.setrlimit(resource.RLIMIT_AS, before)
+
+
 def main():
+    print(f"seed {seed}", flush=True)
+    limit_memory()
     programs = [split(path) for path in sorted((TESTS / "programs").glob("*.cru"))
                 if f"// not on: {platform.system()}" not in path.read_text()]
     # These can never build, so they are chosen less often.

@@ -197,6 +197,8 @@ The programs are in `build/x86_64-windows/release-safe` and so on. `--self-conta
 
 For macOS, build on a Mac.
 
+The package also builds for Android, with `--target aarch64-android`. The program becomes a library, `libbounce.so`, and still needs an app around it that loads it, with the part of SDL in Java. Crucio does not make this app; a game engine or another tool has to.
+
 ## 8. When something does not work
 
 | What you see | What to do |
@@ -216,11 +218,21 @@ Project project = Project
 {
     name = "sdl",
     version = "3.4.22",
-    files = switch (target.operatingSystem) { .Windows => windowsFiles, .MacOs => macFiles, else => linuxFiles },
-    includeFolders = switch (target.operatingSystem) { .Linux => linuxFolders, else => commonFolders },
+    files = switch (target.operatingSystem)
+    {
+        .Windows => windowsFiles,
+        .MacOs => macFiles,
+        else => if (target.isAndroid) androidFiles else linuxFiles,
+    },
+    includeFolders = if (target.operatingSystem == .Linux && !target.isAndroid) linuxFolders else commonFolders,
     definitions = ["SDL_STATIC_LIB"],
     loadsLibraries = true,
-    libraries = switch (target.operatingSystem) { .Windows => windowsLibraries, .MacOs => ["iconv", "objc"], else => ["m"] },
+    libraries = switch (target.operatingSystem)
+    {
+        .Windows => windowsLibraries,
+        .MacOs => ["iconv", "objc"],
+        else => if (target.isAndroid) androidLibraries else ["m"],
+    },
     frameworks = macFrameworks,
 };
 ```
