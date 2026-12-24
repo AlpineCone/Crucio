@@ -23,8 +23,12 @@ bool hasOwnLibrary(const llvm::Triple& triple);
 /// - `libc.a`, with everything else
 /// For programs that use the glibc of the system where they run, it also has files such
 /// as `libm.so`, which say what is in the libraries there.
+/// For Android, it has them for all libraries of the phone.
 /// For macOS, it only has `libSystem.tbd`, which says what is in the library there.
 bool findSystemLibrary(const llvm::Triple& triple, std::string& folder, std::string& problem);
+
+/// Whether programs for this target use the glibc of the system where they run.
+bool usesGlibc(const llvm::Triple& triple);
 
 /// The file of a part of glibc that a program looks for when it starts, such as
 /// `libm.so.6` for `m`. The dynamic linker itself is `ld`.

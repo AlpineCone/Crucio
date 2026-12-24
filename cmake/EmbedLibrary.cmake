@@ -21,6 +21,7 @@ function(embed_library output)
   quote_file("${CMAKE_CURRENT_SOURCE_DIR}/runtime/bare.c" bare)
   quote_file("${CMAKE_CURRENT_SOURCE_DIR}/runtime/linux.c" linux)
   quote_file("${CMAKE_CURRENT_SOURCE_DIR}/runtime/glibc.c" glibc)
+  quote_file("${CMAKE_CURRENT_SOURCE_DIR}/runtime/android.c" android)
   quote_file("${CMAKE_CURRENT_SOURCE_DIR}/runtime/macos.c" macos)
   quote_file("${CMAKE_CURRENT_SOURCE_DIR}/runtime/debugger.c" debugger)
   quote_file("${CMAKE_CURRENT_SOURCE_DIR}/library/core.cru" core)
@@ -42,6 +43,7 @@ const char* const windowsRuntime = @runtime@;
 const char* const bareRuntime = @bare@;
 const char* const linuxRuntime = @linux@;
 const char* const glibcRuntime = @glibc@;
+const char* const androidRuntime = @android@;
 const char* const macosRuntime = @macos@;
 const char* const debuggerRuntime = @debugger@;
 const char* const coreSource = @core@;

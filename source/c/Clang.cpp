@@ -2,6 +2,7 @@
 
 #include "Library.h"
 #include "c/Archives.h"
+#include "c/SystemLibrary.h"
 
 #include <clang/Basic/Diagnostic.h>
 #include <clang/Basic/DiagnosticIDs.h>
@@ -58,7 +59,11 @@ llvm::IntrusiveRefCntPtr<llvm::vfs::FileSystem> ownFiles(const COptions& options
     } else if (options.isSelfContained && triple.isMusl()) {
         addAll("/linux/", linuxFiles(), {"musl/bits/", "musl/include/"});
     }
-    if (options.isSelfContained && triple.isOSLinux() && !triple.isMusl()) {
+    if (options.isSelfContained && triple.isAndroid()) {
+        addAll("/android/", androidFiles(), {"include/", "processors/"});
+        memory->addFile(folder + "/android/runtime.c", 0, llvm::MemoryBuffer::getMemBuffer(androidRuntime));
+    }
+    if (options.isSelfContained && usesGlibc(triple)) {
         addAll("/glibc/", glibcFiles(), {"include/", "processors/"});
         memory->addFile(folder + "/glibc/runtime.c", 0, llvm::MemoryBuffer::getMemBuffer(glibcRuntime));
     }
@@ -127,7 +132,11 @@ std::vector<std::string> clangCommand(const COptions& options) {
     if (options.isSelfContained && triple.isOSLinux() && triple.isAArch64()) {
         command.push_back("-mno-outline-atomics"); // Those are functions of the library of GCC.
     }
-    if (options.isSelfContained && triple.isOSLinux() && !triple.isMusl()) {
+    if (options.isSelfContained && triple.isAndroid()) {
+        const std::string folder = std::string(virtualFolder) + "/android/";
+        command.insert(command.end(), {"-nostdlibinc", "-isystem", folder + "processors/" + (triple.isAArch64() ? "aarch64" : "x86_64"),
+                                       "-isystem", folder + "include"});
+    } else if (options.isSelfContained && usesGlibc(triple)) {
         const std::string folder = std::string(virtualFolder) + "/glibc/";
         command.insert(command.end(), {"-nostdlibinc", "-isystem", folder + "processors/" + (triple.isAArch64() ? "aarch64" : "x86_64"),
                                        "-isystem", folder + "include", std::string("-D__GLIBC_MINOR__=") + glibcVersion});

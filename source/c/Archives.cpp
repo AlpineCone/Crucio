@@ -66,6 +66,12 @@ const ArchiveFiles& glibcFiles() {
     return files;
 }
 
+const ArchiveFiles& androidFiles() {
+    static llvm::SmallVector<uint8_t, 0> archive;
+    static const ArchiveFiles files = unpack(packedAndroid, archive);
+    return files;
+}
+
 const ArchiveFiles& macosFiles() {
     static llvm::SmallVector<uint8_t, 0> archive;
     static const ArchiveFiles files = unpack(packedMacos, archive);

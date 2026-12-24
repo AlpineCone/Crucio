@@ -42,7 +42,7 @@ def main():
         shutil.copy(sdl / "SDL" / "LICENSE.txt", licenses / "SDL-license.txt")
         shutil.copy(IDE.parent / "LICENSE", folder / "LICENSE.txt")
         # Those of the C libraries that the compiler brings for other systems.
-        for system in ("linux", "glibc", "windows"):
+        for system in ("linux", "glibc", "android", "windows"):
             unpacked = pathlib.Path(temporary) / system
             unpacked.mkdir()
             subprocess.run(["cmake", "-E", "tar", "xf", IDE.parent / "runtime" / f"{system}.tar.zst"], cwd=unpacked, check=True)

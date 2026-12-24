@@ -69,6 +69,8 @@ pub struct Target
     pub OperatingSystem operatingSystem;
     pub Architecture architecture;
     pub BuildMode buildMode;
+    /// The system in Android is Linux, but its apps cannot do everything that programs do.
+    pub bool isAndroid = false;
 }
 
 /// What a function with '@trapHandler' gets when a check fails.

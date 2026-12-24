@@ -216,7 +216,8 @@ std::string fileName(const std::string& name, const Options& options, const llvm
     case OutputKind::StaticLibrary: return isWindows ? name + ".lib" : "lib" + name + ".a";
     case OutputKind::SharedLibrary: return isWindows ? name + ".dll" : "lib" + name + (triple.isOSDarwin() ? ".dylib" : ".so");
     }
-    return name + (isWindows ? ".exe" : "");
+    // An app is a library that the phone loads.
+    return triple.isAndroid() ? "lib" + name + ".so" : name + (isWindows ? ".exe" : "");
 }
 
 /// The name of the output if the command does not give one.
@@ -538,7 +539,7 @@ Running findRunner(const Options& options, std::string& program, std::vector<llv
     if (options.runner.empty()) {
         const llvm::Triple own(llvm::sys::getDefaultTargetTriple());
         const llvm::Triple triple(tripleOf(options));
-        return triple.getArch() == own.getArch() && triple.getOS() == own.getOS() ? Running::Possible : Running::OtherSystem;
+        return triple.getArch() == own.getArch() && triple.getOS() == own.getOS() && triple.isAndroid() == own.isAndroid() ? Running::Possible : Running::OtherSystem;
     }
     const llvm::ErrorOr<std::string> found = llvm::sys::findProgramByName(options.runner);
     if (!found) {

@@ -22,6 +22,7 @@
 #include <iostream>
 #include <mutex>
 #include <set>
+#include <tuple>
 #include <vector>
 
 namespace crucio {
@@ -83,15 +84,15 @@ void addFolders(const std::vector<llvm::StringRef>& folders, const std::string& 
 
 /// The functions of the compiler library, for numbers that processors cannot
 /// handle by themselves.
-void addBuiltins(const std::string& processor, const std::vector<std::string>& common, std::vector<Source>& sources) {
+void addBuiltins(const std::string& processor, bool hasLong80, const std::vector<std::string>& common, std::vector<Source>& sources) {
     std::vector<std::string> flags = common;
     flags.insert(flags.end(), {"-std=c11", "-fno-builtin", "-DCRT_HAS_128BIT", "-DCOMPILER_RT_HAS_FLOAT16", "-fvisibility=hidden"});
     std::vector<Source> all;
     addFolders({"builtins/"}, processor, flags, all);
     for (Source& source : all) {
-        // The long numbers of x86 exist only there.
+        // Numbers with 80 bits exist only on x86, and not on Android.
         const llvm::StringRef name(source.object);
-        if (processor == "x86_64" || !(name.contains("xf") || name.contains("xc3"))) {
+        if (hasLong80 || !(name.contains("xf") || name.contains("xc3"))) {
             sources.push_back(std::move(source));
         }
     }
@@ -100,7 +101,7 @@ void addBuiltins(const std::string& processor, const std::vector<std::string>& c
 
 std::vector<Source> linuxSources(const std::string& processor, const std::vector<std::string>& common) {
     std::vector<Source> sources;
-    addBuiltins(processor, common, sources);
+    addBuiltins(processor, processor == "x86_64", common, sources);
     std::vector<std::string> flags = common;
     flags.insert(flags.end(), {"-std=c99", "-ffreestanding", "-frounding-math", "-fno-strict-aliasing", "-D_XOPEN_SOURCE=700"});
     // In this order the headers inside of musl hide those for everyone.
@@ -116,7 +117,7 @@ std::vector<Source> linuxSources(const std::string& processor, const std::vector
 /// What is in a program besides glibc, which is a part of the system.
 std::vector<Source> glibcSources(const std::string& processor, const std::vector<std::string>& common) {
     std::vector<Source> sources;
-    addBuiltins(processor, common, sources);
+    addBuiltins(processor, processor == "x86_64", common, sources);
     std::vector<std::string> flags = common;
     flags.insert(flags.end(), {"-fno-builtin", "-fvisibility=hidden"});
     sources.push_back({"glibc/runtime.c", "glibc.o", flags});
@@ -124,6 +125,18 @@ std::vector<Source> glibcSources(const std::string& processor, const std::vector
     sources.push_back({"glibc/runtime.c", "start.o", flags});
     flags.back() = "-DSTART_LIBRARY";
     sources.push_back({"glibc/runtime.c", "startLibrary.o", flags});
+    return sources;
+}
+
+/// What is in an app besides the C library, which is a part of the phone.
+std::vector<Source> androidSources(const std::string& processor, const std::vector<std::string>& common) {
+    std::vector<Source> sources;
+    addBuiltins(processor, false, common, sources);
+    std::vector<std::string> flags = common;
+    flags.insert(flags.end(), {"-fno-builtin", "-fvisibility=hidden"});
+    sources.push_back({"android/runtime.c", "android.o", flags});
+    flags.emplace_back("-DSTART_LIBRARY");
+    sources.push_back({"android/runtime.c", "startLibrary.o", flags});
     return sources;
 }
 
@@ -154,7 +167,7 @@ std::vector<Source> windowsSources(const std::string& processor, const std::vect
         }
     }
     if (library == "c") {
-        addBuiltins(processor, common, sources);
+        addBuiltins(processor, processor == "x86_64", common, sources);
         add("crt/crtexe.c", "start.o", "-D_SYSCRT=1");
         add("crt/crtdll.c", "startLibrary.o", "-D_SYSCRT=1");
     }
@@ -199,7 +212,10 @@ std::vector<Source> sourcesOf(const llvm::Triple& triple, llvm::StringRef librar
     if (triple.isAArch64()) {
         common.emplace_back("-mno-outline-atomics");
     }
-    if (triple.isOSLinux() && !triple.isMusl()) {
+    if (triple.isAndroid()) {
+        return androidSources(processorOf(triple), common);
+    }
+    if (usesGlibc(triple)) {
         return glibcSources(processorOf(triple), common);
     }
     return triple.isOSLinux() ? linuxSources(processorOf(triple), common) : windowsSources(processorOf(triple), common, library);
@@ -286,11 +302,12 @@ bool describeMacos(const std::string& folder, const llvm::Triple& triple, std::s
     return true;
 }
 
-/// Makes shared libraries that have the same names in them as those of glibc and
+/// Makes shared libraries that have the same names in them as those of the system and
 /// nothing else. A program that is linked with them asks for the real ones when it starts.
-bool makeGlibc(const std::string& folder, const llvm::Triple& triple, std::string& problem) {
+bool makeNames(const std::string& folder, const llvm::Triple& triple, std::string& problem) {
     const std::string start = "names/" + processorOf(triple) + "/";
-    for (const auto& [path, names] : glibcFiles()) {
+    const bool isGlibc = usesGlibc(triple);
+    for (const auto& [path, names] : isGlibc ? glibcFiles() : androidFiles()) {
         llvm::StringRef library(path);
         if (!library.consume_front(start)) {
             continue;
@@ -300,15 +317,21 @@ bool makeGlibc(const std::string& folder, const llvm::Triple& triple, std::strin
         llvm::SmallVector<llvm::StringRef> lines;
         names.split(lines, '\n', -1, false);
         for (size_t i = 0; i < lines.size(); ++i) {
-            // A name, the version that programs get, and the size if it is a variable.
-            llvm::SmallVector<llvm::StringRef, 3> parts;
-            lines[i].split(parts, ' ');
-            versions.insert(parts[1]);
-            const std::string own = "symbol" + std::to_string(i);
-            const bool isVariable = parts.size() > 2;
+            // A name, for glibc the version that programs get, and the size if it is a variable.
+            auto [name, size] = lines[i].split(' ');
+            std::string own = name.str();
+            std::string version;
+            if (isGlibc) {
+                llvm::StringRef number;
+                std::tie(number, size) = size.split(' ');
+                versions.insert(number);
+                own = "symbol" + std::to_string(i);
+                version = ".symver " + own + ", " + name.str() + "@@GLIBC_" + number.str() + ", remove\n";
+            }
+            const bool isVariable = !size.empty();
             text += (isVariable ? ".data\n" : ".text\n") + (".balign 16\n.globl " + own + "\n.type " + own) +
-                    (isVariable ? ", %object\n.size " + own + ", " + parts[2].str() + "\n" : ", %function\n") + ".symver " + own + ", " +
-                    parts[0].str() + "@@GLIBC_" + parts[1].str() + ", remove\n" + own + ": .zero " + (isVariable ? parts[2].str() : "8") + "\n";
+                    (isVariable ? ", %object\n.size " + own + ", " + size.str() + "\n" : ", %function\n") + version + own + ": .zero " +
+                    (isVariable ? size.str() : "8") + "\n";
         }
         const std::string place = folder + "/" + library.str();
         std::error_code failure;
@@ -320,9 +343,12 @@ bool makeGlibc(const std::string& folder, const llvm::Triple& triple, std::strin
         for (const llvm::StringRef version : versions) {
             script << "GLIBC_" << version << " { };\n";
         }
+        if (versions.empty()) {
+            script << "{ global: *; };\n";
+        }
         script.close();
         if (!assemble(text, library.str(), triple.str(), place + ".o", problem) ||
-            !linkNames(place + ".o", place + ".map", glibcName(library, triple), folder + "/lib" + library.str() + ".so", problem)) {
+            !linkNames(place + ".o", place + ".map", isGlibc ? glibcName(library, triple) : "lib" + library.str() + ".so", folder + "/lib" + library.str() + ".so", problem)) {
             return false;
         }
         llvm::sys::fs::remove(place + ".o");
@@ -332,6 +358,8 @@ bool makeGlibc(const std::string& folder, const llvm::Triple& triple, std::strin
 }
 
 } // namespace
+
+bool usesGlibc(const llvm::Triple& triple) { return triple.isOSLinux() && !triple.isMusl() && !triple.isAndroid(); }
 
 std::string glibcName(llvm::StringRef library, const llvm::Triple& triple) {
     if (library == "ld") {
@@ -347,9 +375,10 @@ bool hasOwnLibrary(const llvm::Triple& triple) {
 }
 
 bool findSystemLibrary(const llvm::Triple& triple, std::string& result, std::string& problem) {
-    const bool isGlibc = triple.isOSLinux() && !triple.isMusl();
-    std::string all = recipe.str() + linuxRuntime + (isGlibc ? glibcRuntime : "");
+    const bool isGlibc = usesGlibc(triple);
+    std::string all = recipe.str() + linuxRuntime + (isGlibc ? glibcRuntime : triple.isAndroid() ? androidRuntime : "");
     const std::vector<PackedArchive> parts = isGlibc             ? std::vector{packedLinux, packedGlibc}
+                                             : triple.isAndroid() ? std::vector{packedLinux, packedAndroid}
                                              : triple.isOSLinux() ? std::vector{packedLinux}
                                              : triple.isMacOSX() ? std::vector{packedMacos}
                                                                  : std::vector{packedLinux, packedWindows};
@@ -359,7 +388,7 @@ bool findSystemLibrary(const llvm::Triple& triple, std::string& result, std::str
         all += llvm::utohexstr(hash.high64) + llvm::utohexstr(hash.low64);
     }
     const std::string id = llvm::utohexstr(llvm::xxh3_64bits(all), true, 16);
-    const std::string system = isGlibc ? "glibc" : triple.isOSLinux() ? "linux" : triple.isMacOSX() ? "macos" : "windows";
+    const std::string system = isGlibc ? "glibc" : triple.isAndroid() ? "android" : triple.isOSLinux() ? "linux" : triple.isMacOSX() ? "macos" : "windows";
 
     llvm::SmallString<128> folder;
     if (!llvm::sys::path::cache_directory(folder)) {
@@ -376,7 +405,7 @@ bool findSystemLibrary(const llvm::Triple& triple, std::string& result, std::str
     }
     std::cerr << "compiling the system library for " << (isGlibc ? "linux" : system) << " on " << processorOf(triple) << ", which happens only once\n";
     return makeFolder(result, problem, [&](const std::string& unfinished) {
-        return makeLibrary(sourcesOf(triple, "c"), unfinished, triple, problem) && (!isGlibc || makeGlibc(unfinished, triple, problem));
+        return makeLibrary(sourcesOf(triple, "c"), unfinished, triple, problem) && (!(isGlibc || triple.isAndroid()) || makeNames(unfinished, triple, problem));
     });
 }
 

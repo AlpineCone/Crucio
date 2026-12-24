@@ -120,6 +120,29 @@ bool linkGlibc(const LinkOptions& options, const llvm::Triple& triple, std::stri
     return run(command, drivers, problem);
 }
 
+/// Links a library for Android, which is also what an app is. The phone calls its functions.
+bool linkAndroid(const LinkOptions& options, const llvm::Triple& triple, std::string& problem) {
+    std::string folder;
+    if (!findSystemLibrary(triple, folder, problem)) {
+        return false;
+    }
+    // Newer phones have larger pages of memory.
+    std::vector<std::string> command = {"ld.lld", "-shared", "-soname", llvm::sys::path::filename(options.output).str(), "--no-undefined", "-Bsymbolic",
+                                        "-z", "max-page-size=16384", "-z", "relro", "-z", "now", "-z", "noexecstack", "--gc-sections", "--eh-frame-hdr",
+                                        "--as-needed", "--hash-style=gnu", "-o", options.output, folder + "/startLibrary.o"};
+    if (!options.keepsDebugInfo) {
+        command.emplace_back("-s");
+    }
+    command.insert(command.end(), options.objects.begin(), options.objects.end());
+    for (const std::string& name : options.libraries) {
+        const std::string own = folder + "/lib" + name + ".so";
+        command.push_back(llvm::sys::fs::exists(own) ? own : "-l" + name);
+    }
+    command.insert(command.end(), {folder + "/libc.a", folder + "/liblog.so", folder + "/libdl.so", folder + "/libc.so"});
+    static constexpr lld::DriverDef drivers[] = {{lld::Gnu, &lld::elf::link}};
+    return run(command, drivers, problem);
+}
+
 /// The same for Windows. The C library is a part of Windows itself since version 10.
 bool linkWindows(const LinkOptions& options, const llvm::Triple& triple, std::string& problem) {
     std::string folder;
@@ -229,6 +252,7 @@ bool hasSystemLibrary(const llvm::Triple& triple) {
 bool link(const LinkOptions& options, const llvm::Triple& triple, std::string& problem) {
     if (options.isSelfContained) {
         return triple.isMusl()      ? linkLinux(options, triple, problem)
+               : triple.isAndroid() ? linkAndroid(options, triple, problem)
                : triple.isOSLinux() ? linkGlibc(options, triple, problem)
                : triple.isMacOSX() ? linkMacos(options, triple, problem)
                                    : linkWindows(options, triple, problem);

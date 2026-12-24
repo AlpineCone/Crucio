@@ -54,7 +54,7 @@ seahorses  1  (a long word)
 - **Modern where it counts.** Generics with interfaces, enums with data, `switch` that knows all cases, optionals, inline functions, values inside of texts, vectors, and ordinary functions that run while compiling.
 - **C without bindings.** `import c "SDL3/SDL.h" as sdl;` is all it takes. C, C++ and Objective-C files can be part of a project, and Crucio libraries come with a C header.
 - **Everything in one file.** The compiler, linker, formatter, test runner, documentation generator, package manager and language server are one executable that needs nothing else.
-- **Builds for everywhere from anywhere.** Linux, Windows and macOS, on x86-64 and ARM64, as programs that are one file, and also machines without an operating system.
+- **Builds for everywhere from anywhere.** Linux, Windows and macOS, on x86-64 and ARM64, as programs that are one file, libraries for apps on Android, and also machines without an operating system.
 - **An IDE of its own**, written in Crucio.
 
 ## Getting started
@@ -211,6 +211,7 @@ What other people made keeps its own license:
 | LLVM, Clang and LLD, inside of the compiler | Apache 2.0 with LLVM Exceptions |
 | zlib, zstd and libxml2, inside of the compiler | zlib, BSD and MIT |
 | musl and mingw-w64, for programs that use nothing of the system | MIT, and the licenses in the archives in `runtime` |
+| [The headers and names of Android](tools/pack_android.py), for libraries in apps | BSD, Apache 2.0 and others, all in the archive in `runtime` |
 | The headers of glibc and Linux, for programs that use the glibc of a system | LGPL 2.1 and GPL 2 with the exception for system calls, which leave your programs free |
 | [SDL](packages/sdl/SDL/LICENSE.txt), in the IDE and in `packages/sdl` | zlib |
 | [Headers for Linux](packages/sdl/linux/licenses) that SDL is compiled with | MIT and similar, and LGPL 2.1 |
