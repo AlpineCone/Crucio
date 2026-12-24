@@ -95,8 +95,6 @@ def behavior(path, mode):
 
 def work(number, programs, broken, end, folder):
     chooser = random.Random(f"{seed} {number}")
-    # The modules that a test program imports.
-    shutil.copytree(TESTS / "programs" / "parts", os.path.join(folder, "parts"), dirs_exist_ok=True)
     tried = valid = 0
     problems = []
     path = os.path.join(folder, f"{number}.cru")
@@ -149,6 +147,8 @@ def main():
     end = time.time() + seconds
     workers = os.cpu_count()
     with tempfile.TemporaryDirectory() as folder, concurrent.futures.ThreadPoolExecutor(workers) as pool:
+        # The modules that a test program imports.
+        shutil.copytree(TESTS / "programs" / "parts", os.path.join(folder, "parts"))
         results = list(pool.map(lambda number: work(number, programs, broken, end, folder), range(workers)))
     problems = [problem for result in results for problem in result[2]]
     for problem in problems:
