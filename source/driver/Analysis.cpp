@@ -7,6 +7,7 @@
 #include <llvm/ADT/StringSwitch.h>
 #include <llvm/TargetParser/Host.h>
 
+#include <algorithm>
 #include <iostream>
 
 namespace crucio {
@@ -32,15 +33,30 @@ std::string fullTriple(const std::string& name) {
     return rest.empty() ? name : architecture.str() + rest;
 }
 
+namespace {
+
+/// Whether a program needs files of the system besides those of glibc.
+bool needsSystem(const Options& options) {
+    return options.target.findsRaces || std::ranges::any_of(options.cSources, isCppSource) ||
+           !std::ranges::all_of(options.libraries, isPartOfGlibc) ||
+           std::ranges::any_of(options.objects, [](const std::string& path) { return llvm::StringRef(path).ends_with(".so"); });
+}
+
+} // namespace
+
 void chooseLibrary(Options& options) {
     llvm::Triple triple(tripleOf(options));
     if (!hasOwnLibrary(triple) || !options.sysroot.empty()) {
         return;
     }
-    const bool isMade = options.target.kind == OutputKind::Executable || (!triple.isOSLinux() && options.target.kind == OutputKind::SharedLibrary);
-    options.isSelfContained |= triple.isMusl() || triple.isWindowsGNUEnvironment() || (isMade && !hasSystemLibrary(triple));
+    // Libraries of the system need its C library, so musl cannot be in the same program. This is not
+    // about where a program is built: the result is the same everywhere, and runs on older systems too.
+    const bool usesGlibc = triple.isOSLinux() && (options.loadsLibraries || options.target.kind == OutputKind::SharedLibrary);
+    const bool isMade = options.target.kind == OutputKind::Executable || options.target.kind == OutputKind::SharedLibrary;
+    options.isSelfContained |= triple.isMusl() || triple.isWindowsGNUEnvironment() ||
+                               (triple.isOSLinux() && options.loadsLibraries && !needsSystem(options)) || (isMade && !hasSystemLibrary(triple));
     if (options.isSelfContained && !triple.isMacOSX()) {
-        triple.setEnvironment(triple.isOSLinux() ? llvm::Triple::Musl : llvm::Triple::GNU);
+        triple.setEnvironment(triple.isOSLinux() && !usesGlibc ? llvm::Triple::Musl : llvm::Triple::GNU);
         options.target.triple = triple.str();
     }
 }

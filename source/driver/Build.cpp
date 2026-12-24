@@ -81,6 +81,10 @@ bool parseOptions(const std::vector<std::string>& arguments, bool runs, Options&
             options.isSelfContained = true;
             continue;
         }
+        if (argument == "--loads-libraries") {
+            options.loadsLibraries = true;
+            continue;
+        }
         if (argument == "--library" && options.target.runsTests) {
             options.testsLibrary = true;
             continue;
@@ -269,9 +273,6 @@ bool compile(Options& options, Analysis& analysis) {
         }
     }
     if (options.isSelfContained) {
-        if (options.target.kind == OutputKind::SharedLibrary && llvm::Triple(tripleOf(options)).isOSLinux()) {
-            return fail("a shared library uses the C library of the system, so give the folder where that is with '--sysroot'");
-        }
         if (std::ranges::any_of(options.cSources, isCppSource)) {
             return fail("C++ files need the C++ library of the system, so give the folder where that is with '--sysroot'");
         }
@@ -405,6 +406,7 @@ Options optionsFor(const Options& options, const ProjectGraph& graph, const Proj
     append(made.includePaths, graph.includeFolders);
     append(made.defines, graph.definitions);
     made.packageSources = graph.packageFiles;
+    made.loadsLibraries = graph.loadsLibraries;
     if (output.kind == OutputKind::Object && !options.target.runsTests) {
         chooseLibrary(made);
         return made; // It has only the Crucio code.

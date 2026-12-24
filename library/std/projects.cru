@@ -71,4 +71,8 @@ pub struct Project
     pub []string includeFolders = [];
     /// Macros for C, such as `"NDEBUG"` or `"LIMIT=8"`.
     pub []string definitions = [];
+    /// Whether the code loads libraries of the system while it runs, as SDL does for
+    /// windows and sound. Programs for Linux then use the C library of the system where
+    /// they run. They can still be built on every system.
+    pub bool loadsLibraries = false;
 }

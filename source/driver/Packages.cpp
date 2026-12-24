@@ -306,6 +306,7 @@ private:
             append(graph.files, project.files);
             append(graph.includeFolders, project.includeFolders);
             append(graph.definitions, project.definitions);
+            graph.loadsLibraries |= project.loadsLibraries;
             for (const ProjectDependency& dependency : project.dependencies) {
                 const std::optional<fs::path> found = locate(dependency, project.name);
                 if (!found) {

@@ -29,6 +29,9 @@ const char* const virtualFolder = "/__crucio__";
 
 namespace {
 
+/// Programs run with version 2.31 of glibc and all newer ones. See tools/pack_glibc.py.
+constexpr const char* glibcVersion = "31";
+
 /// Files that never change, for many threads. All of their paths are absolute.
 class SharedFiles : public llvm::vfs::ProxyFileSystem {
 public:
@@ -52,8 +55,12 @@ llvm::IntrusiveRefCntPtr<llvm::vfs::FileSystem> ownFiles(const COptions& options
     if (options.isLibraryItself) {
         addAll("/linux/", linuxFiles(), {triple.isOSLinux() ? "" : "builtins/"});
         memory->addFile(folder + "/linux/runtime.c", 0, llvm::MemoryBuffer::getMemBuffer(linuxRuntime));
-    } else if (options.isSelfContained && triple.isOSLinux()) {
+    } else if (options.isSelfContained && triple.isMusl()) {
         addAll("/linux/", linuxFiles(), {"musl/bits/", "musl/include/"});
+    }
+    if (options.isSelfContained && triple.isOSLinux() && !triple.isMusl()) {
+        addAll("/glibc/", glibcFiles(), {"include/", "processors/"});
+        memory->addFile(folder + "/glibc/runtime.c", 0, llvm::MemoryBuffer::getMemBuffer(glibcRuntime));
     }
     if (options.isSelfContained && triple.isOSWindows()) {
         addAll("/windows/", windowsFiles(), {"include/", options.isLibraryItself ? "crt/" : "include/"});
@@ -117,7 +124,14 @@ std::vector<std::string> clangCommand(const COptions& options) {
     for (const std::string& path : options.includePaths) {
         command.push_back("-I" + path);
     }
-    if (options.isSelfContained && triple.isOSLinux()) {
+    if (options.isSelfContained && triple.isOSLinux() && triple.isAArch64()) {
+        command.push_back("-mno-outline-atomics"); // Those are functions of the library of GCC.
+    }
+    if (options.isSelfContained && triple.isOSLinux() && !triple.isMusl()) {
+        const std::string folder = std::string(virtualFolder) + "/glibc/";
+        command.insert(command.end(), {"-nostdlibinc", "-isystem", folder + "processors/" + (triple.isAArch64() ? "aarch64" : "x86_64"),
+                                       "-isystem", folder + "include", std::string("-D__GLIBC_MINOR__=") + glibcVersion});
+    } else if (options.isSelfContained && triple.isOSLinux()) {
         const std::string folder = std::string(virtualFolder) + "/linux/musl/";
         command.insert(command.end(), {"-nostdlibinc", "-isystem", folder + "bits/" + (triple.isAArch64() ? "aarch64" : "x86_64"),
                                        "-isystem", folder + "include"});

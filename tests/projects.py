@@ -7,6 +7,7 @@ usage: projects.py <crucio>
 
 import os
 import pathlib
+import re
 import shutil
 import stat
 import subprocess
@@ -213,6 +214,62 @@ int objective(void) { return (int)[NSString stringWithFormat:@"%d", 12345].lengt
         expect("Foundation", crucio(folder, "run", "--framework", "Foundation", "-lobjc"), 0, "got 36")
 
 
+def system_library(root):
+    """Programs for Linux that load libraries of the system can be built everywhere."""
+    folder = root / "loading"
+    write(folder, {
+        "project.cru": """Project project = Project {
+    name = "loading",
+    dependencies = [Dependency { name = "loader", path = "loader" }],
+};
+""",
+        "source/main.cru": 'import loader;\nvoid main() { loader.load(); }\n',
+        "loader/project.cru": 'Project project = Project { name = "loader", files = ["load.c"], loadsLibraries = true };\n',
+        "loader/source/loader.cru": 'extern "C" void loadAll();\npub void load() { unsafe loadAll(); }\n',
+        # What is not in glibc itself, or has another name in old versions.
+        "loader/load.c": """#ifdef __linux__
+#include <dlfcn.h>
+#include <errno.h>
+#include <math.h>
+#include <pthread.h>
+#include <stdatomic.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <sys/stat.h>
+static atomic_int number;
+static void last(void) { printf("last %d\\n", atomic_fetch_add(&number, 1)); }
+static void nothing(void) {}
+static void* work(void* value) { errno = 5; atomic_fetch_add(&number, 10); return value; }
+__attribute__((constructor)) static void first(int count, char** arguments) { printf("first %d\\n", count); }
+void loadAll(void) {
+    struct stat state;
+    pthread_t thread;
+    atexit(last);
+    pthread_atfork(nothing, nothing, nothing);
+    const int isFolder = stat("/", &state) == 0 && S_ISDIR(state.st_mode) && fstat(1, &state) == 0;
+    errno = 0;
+    pthread_create(&thread, NULL, work, NULL);
+    pthread_join(thread, NULL);
+    printf("folder %d, errno %d, loaded %d, exp %.3f\\n", isFolder, errno, dlopen("libm.so.6", RTLD_NOW) != NULL, exp(1.0));
+}
+#else
+void loadAll(void) {}
+#endif
+""",
+        "shared.cru": 'pub extern "C" int32 area(int32 side) { return side * side; }\n',
+    })
+    for architecture in ("x86_64", "aarch64"):
+        expect("glibc", crucio(folder, "build", "--target", f"{architecture}-linux"), 0)
+        data = (folder / f"build/{architecture}-linux/debug/loading").read_bytes()
+        newest = max(int(version) for version in re.findall(rb"GLIBC_2\.(\d+)", data))
+        if b"ld-linux-" not in data or newest > 31:
+            problems.append(f"the program for {architecture} does not run with glibc 2.31, but with 2.{newest}")
+        shared = ("build", "--kind", "shared-library", "--self-contained", "--target", f"{architecture}-linux", "-o", "libshared.so", "shared.cru")
+        expect("a shared library", crucio(folder, *shared), 0)
+    if sys.platform == "linux":
+        expect("run with glibc", crucio(folder, "run"), 0, "first 1", "folder 1, errno 0, loaded 1, exp 2.718", "last 10")
+
+
 def mistakes(root):
     cases = {
         "no value": ("int32 a = 3;", "a value with the name 'project'"),
@@ -322,7 +379,7 @@ def remove(function, path, _):
 
 root = pathlib.Path(tempfile.mkdtemp(prefix="crucio-projects-")).resolve()
 try:
-    for part in (new_project, outputs, windows_and_frameworks, kept_objects, mistakes, packages):
+    for part in (new_project, outputs, windows_and_frameworks, kept_objects, system_library, mistakes, packages):
         part(root)
 finally:
     shutil.rmtree(root, onerror=remove)

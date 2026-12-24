@@ -1232,12 +1232,14 @@ The first targets are `x86_64` and `aarch64`, each for `linux`, `macos` and `win
 | Target | What programs are linked with | What they need where they run |
 |---|---|---|
 | Linux | musl, inside of the program | nothing, any Linux works |
+| Linux, for shared libraries and with `loadsLibraries` | the names in glibc 2.31 | a Linux with glibc from 2020 or newer |
 | Windows | mingw-w64 | Windows 10 or newer |
 | macOS | the names in the library of the system | macOS 12 or newer |
 
 - The compiler compiles musl and mingw-w64 itself the first time they are needed, which takes a few seconds, and keeps the result in the user's folder for such files.
 - C files and `import c` work the same way for Linux and Windows, with the headers of musl and mingw-w64. For macOS they need Apple's headers, whose license does not allow shipping them.
-- `--sysroot` says where the headers and libraries of a system are, to use those instead. C++ files always need the C++ library of a system, and so does a shared library for Linux.
+- `--sysroot` says where the headers and libraries of a system are, to use those instead. C++ files always need the C++ library of a system.
+- Musl is inside of the program, so such a program cannot load libraries of the system while it runs. Code that does so, as SDL does for windows and sound, says `loadsLibraries = true` in its `project.cru`, or `--loads-libraries` without one. This holds for every program that uses the package. The program then uses the glibc of the system where it runs. It comes out the same on every computer that builds it, unless it has C++ files or needs other libraries of the system.
 - Files of a program can also be assembly: `.s`, or `.S` with the preprocessor of C.
 - `crucio run` for another target stops after building, unless `--runner` names an emulator. `crucio test` needs one. Longer names of targets, such as `aarch64-unknown-linux-musl`, work as well.
 

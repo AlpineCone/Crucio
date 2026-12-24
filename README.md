@@ -147,7 +147,7 @@ cmake --build build
 build/crucio run tests/programs/basics.cru
 ```
 
-Without the package the result can only check syntax. Linking uses the C library of the system if its files are there: on Linux those of the packages `libc6-dev` and `gcc`, on macOS the Xcode command line tools, and on Windows the C++ build tools of Visual Studio. Otherwise the compiler uses its own, which are musl for Linux and mingw-w64 for Windows. Their licenses are in the archives in `runtime/`.
+Without the package the result can only check syntax. Linking uses the C library of the system if its files are there: on Linux those of the packages `libc6-dev` and `gcc`, on macOS the Xcode command line tools, and on Windows the C++ build tools of Visual Studio. Otherwise the compiler uses its own, which are musl or the names in glibc for Linux, and mingw-w64 for Windows. Their licenses are in the archives in `runtime/`.
 
 On Windows, give the first command the folder with forward slashes, build with `cmake --build build --config Release`, and find the compiler at `build/Release/crucio.exe`.
 
@@ -211,6 +211,7 @@ What other people made keeps its own license:
 | LLVM, Clang and LLD, inside of the compiler | Apache 2.0 with LLVM Exceptions |
 | zlib, zstd and libxml2, inside of the compiler | zlib, BSD and MIT |
 | musl and mingw-w64, for programs that use nothing of the system | MIT, and the licenses in the archives in `runtime` |
+| The headers of glibc and Linux, for programs that use the glibc of a system | LGPL 2.1 and GPL 2 with the exception for system calls, which leave your programs free |
 | SDL, in the IDE | zlib |
 | The fonts Inter and JetBrains Mono, in the IDE | SIL Open Font License |
 

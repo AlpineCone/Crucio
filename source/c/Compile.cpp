@@ -39,10 +39,6 @@ bool isCSource(const std::string& path) {
     return llvm::sys::path::extension(path) == ".c" || isCppSource(path) || isObjectiveC(path) || isAssembly(path);
 }
 
-namespace {
-
-/// Makes an object file out of assembly. `text` has gone through the
-/// preprocessor.
 bool assemble(const std::string& text, const std::string& name, const std::string& triple, const std::string& output, std::string& messages) {
     TargetOptions options;
     options.triple = triple;
@@ -57,6 +53,8 @@ bool assemble(const std::string& text, const std::string& name, const std::strin
     module.setModuleInlineAsm(text);
     return writeObject(module, *target, output, messages);
 }
+
+namespace {
 
 /// Finds out which files Clang reads, those of the system included.
 class ReadFiles : public clang::DependencyCollector {

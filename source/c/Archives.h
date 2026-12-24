@@ -19,6 +19,7 @@ struct PackedArchive {
 extern const PackedArchive packedClangHeaders;
 extern const PackedArchive packedLinux;   ///< See tools/pack_linux.py.
 extern const PackedArchive packedWindows; ///< See tools/pack_windows.py.
+extern const PackedArchive packedGlibc;   ///< See tools/pack_glibc.py.
 extern const PackedArchive packedMacos;   ///< See tools/pack_macos.py.
 
 /// The names and contents of the files in an archive.
@@ -31,6 +32,8 @@ const ArchiveFiles& clangHeaders();
 const ArchiveFiles& linuxFiles();
 /// The headers, the start-up code and the names in the DLLs of Windows.
 const ArchiveFiles& windowsFiles();
+/// The headers of glibc and Linux, and the names in the libraries.
+const ArchiveFiles& glibcFiles();
 /// The names in the system library of macOS.
 const ArchiveFiles& macosFiles();
 

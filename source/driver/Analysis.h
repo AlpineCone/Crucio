@@ -21,6 +21,7 @@ struct Options {
     std::string header; ///< Where the C header of a library goes. Empty for next to it.
     std::string sysroot;
     bool isSelfContained = false; ///< Whether programs need nothing from the system, not even to be linked.
+    bool loadsLibraries = false; ///< Whether it loads libraries of the system while it runs. See `Project` in std.projects.
     std::string linkerScript;
     std::string runner; ///< Runs a program for another system.
     std::vector<std::string> libraries;

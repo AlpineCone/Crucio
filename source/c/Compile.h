@@ -24,7 +24,10 @@ bool compileC(const std::string& source, bool isQuiet, const COptions& options, 
 /// give the same result.
 std::vector<std::string> commandForC(const COptions& options, const TargetOptions& target);
 
-/// The same for a file in the virtual folder, with these flags for Clang.
+/// Makes an object file out of assembly that has gone through the preprocessor.
+bool assemble(const std::string& text, const std::string& name, const std::string& triple, const std::string& output, std::string& messages);
+
+/// The same as `compileC` for a file in the virtual folder, with these flags for Clang.
 bool compileInternal(const std::string& source, const COptions& options, const std::vector<std::string>& flags,
                      const std::string& output, std::string& messages);
 

@@ -65,6 +65,8 @@ constexpr std::string_view usage =
     "                   windows or none, as in aarch64-linux\n"
     "  --project <dir>  use the project in this folder\n"
     "  --self-contained  use nothing from the system, not even its C library\n"
+    "  --loads-libraries  the program loads libraries of the system while it runs, as SDL\n"
+    "                   does, so for Linux it uses the C library of the system there\n"
     "  --sysroot <dir>  where the C library of that system is\n"
     "  --linker-script <path>  says where everything goes in memory\n"
     "\n"

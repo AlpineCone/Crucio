@@ -85,6 +85,41 @@ bool linkLinux(const LinkOptions& options, const llvm::Triple& triple, std::stri
     return run(command, drivers, problem);
 }
 
+/// Links a program or a library for Linux that uses the glibc of the system where it runs.
+bool linkGlibc(const LinkOptions& options, const llvm::Triple& triple, std::string& problem) {
+    std::string folder;
+    if (!findSystemLibrary(triple, folder, problem)) {
+        return false;
+    }
+    std::vector<std::string> command = {"ld.lld", "-z", "relro", "-z", "now", "-z", "noexecstack", "--gc-sections", "--eh-frame-hdr", "--as-needed",
+                                        "--hash-style=gnu", "-o", options.output};
+    if (options.isShared) {
+        // The library uses its own functions even if a program has the same names.
+        command.insert(command.end(), {"-shared", "-soname", llvm::sys::path::filename(options.output).str(), "--no-undefined", "-Bsymbolic",
+                                       folder + "/startLibrary.o"});
+    } else {
+        command.insert(command.end(), {"-pie", "--dynamic-linker", (triple.isAArch64() ? "/lib/" : "/lib64/") + glibcName("ld", triple), folder + "/start.o"});
+    }
+    if (!options.script.empty()) {
+        command.insert(command.end(), {"-T", options.script});
+    }
+    if (!options.keepsDebugInfo) {
+        command.emplace_back("-s");
+    }
+    command.insert(command.end(), options.objects.begin(), options.objects.end());
+    for (const std::string& name : options.libraries) {
+        if (!isPartOfGlibc(name)) {
+            command.push_back("-l" + name);
+        }
+    }
+    command.push_back(folder + "/libc.a");
+    for (const char* name : {"m", "pthread", "dl", "rt", "util", "resolv", "c", "ld"}) {
+        command.push_back(folder + "/lib" + name + ".so");
+    }
+    static constexpr lld::DriverDef drivers[] = {{lld::Gnu, &lld::elf::link}};
+    return run(command, drivers, problem);
+}
+
 /// The same for Windows. The C library is a part of Windows itself since version 10.
 bool linkWindows(const LinkOptions& options, const llvm::Triple& triple, std::string& problem) {
     std::string folder;
@@ -155,6 +190,11 @@ bool linkMacos(const LinkOptions& options, const llvm::Triple& triple, std::stri
 
 } // namespace
 
+bool linkNames(const std::string& object, const std::string& script, const std::string& name, const std::string& output, std::string& problem) {
+    static constexpr lld::DriverDef drivers[] = {{lld::Gnu, &lld::elf::link}};
+    return run({"ld.lld", "-shared", "--version-script", script, "-soname", name, "-o", output, object}, drivers, problem);
+}
+
 bool hasSystemLibrary(const llvm::Triple& triple) {
     if (triple.isMacOSX()) {
         return !findMacSdk().empty();
@@ -188,7 +228,8 @@ bool hasSystemLibrary(const llvm::Triple& triple) {
 
 bool link(const LinkOptions& options, const llvm::Triple& triple, std::string& problem) {
     if (options.isSelfContained) {
-        return triple.isOSLinux()  ? linkLinux(options, triple, problem)
+        return triple.isMusl()      ? linkLinux(options, triple, problem)
+               : triple.isOSLinux() ? linkGlibc(options, triple, problem)
                : triple.isMacOSX() ? linkMacos(options, triple, problem)
                                    : linkWindows(options, triple, problem);
     }

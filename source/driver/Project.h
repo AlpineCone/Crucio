@@ -43,6 +43,7 @@ struct Project {
     std::vector<std::string> frameworks;
     std::vector<std::string> includeFolders;
     std::vector<std::string> definitions;
+    bool loadsLibraries = false;
 };
 
 /// The folder with `project.cru` that a folder belongs to, if there is one.
@@ -62,6 +63,7 @@ struct ProjectGraph {
     std::vector<std::string> frameworks;
     std::vector<std::string> includeFolders;
     std::vector<std::string> definitions;
+    bool loadsLibraries = false; ///< Whether any of them does.
 };
 
 /// Reads a project, gets the packages it needs, and checks them against

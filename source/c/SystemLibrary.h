@@ -1,5 +1,7 @@
 #pragma once
 
+#include <llvm/ADT/StringRef.h>
+
 #include <string>
 #include <vector>
 
@@ -19,8 +21,17 @@ bool hasOwnLibrary(const llvm::Triple& triple);
 /// problem. The folder has:
 /// - `start.o`, which comes first, or `startLibrary.o` for a DLL
 /// - `libc.a`, with everything else
+/// For programs that use the glibc of the system where they run, it also has files such
+/// as `libm.so`, which say what is in the libraries there.
 /// For macOS, it only has `libSystem.tbd`, which says what is in the library there.
 bool findSystemLibrary(const llvm::Triple& triple, std::string& folder, std::string& problem);
+
+/// The file of a part of glibc that a program looks for when it starts, such as
+/// `libm.so.6` for `m`. The dynamic linker itself is `ld`.
+std::string glibcName(llvm::StringRef library, const llvm::Triple& triple);
+
+/// Whether the compiler knows what is in this library for programs that use glibc.
+bool isPartOfGlibc(llvm::StringRef library);
 
 /// Finds what belongs to a library of Windows in this folder, or makes it: an
 /// import library for a DLL, a static library, or both. Adds nothing to `paths` if

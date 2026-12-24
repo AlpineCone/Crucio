@@ -134,6 +134,7 @@ bool readProject(const std::filesystem::path& folder, const TargetOptions& targe
     project.frameworks = reader.field("frameworks").texts();
     project.includeFolders = allInFolder(reader.field("includeFolders").texts());
     project.definitions = reader.field("definitions").texts();
+    project.loadsLibraries = reader.field("loadsLibraries").boolean();
     if (!isPlainName(project.name)) {
         return wrong("the name of a project has letters, digits, '-' and '_', and not '" + project.name + "'");
     }
