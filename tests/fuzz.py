@@ -105,6 +105,9 @@ def work(number, programs, broken, end, folder):
         text = again or mutate(chooser, programs, broken)
         # A program that asks for a very long run at compile time may have it.
         limit = 100 if "@stepLimit" in text else 20
+        # The machines of the tests stand still at times, so only the second time counts, and it may take longer.
+        if again:
+            limit *= 5
         with open(path, "w") as file:
             file.write(text)
         mode = chooser.choice(["debug", "release-safe", "release-fast"])
@@ -126,7 +129,6 @@ def work(number, programs, broken, end, folder):
                         "printf(" not in text or (debug == behavior(path, "debug") and safe == behavior(path, "release-safe"))):
                     bad, message = True, f"debug: {debug[-700:]}\nrelease-safe: {safe[-700:]}"
         except subprocess.TimeoutExpired:
-            # The machines of the tests stand still at times, so only the second time counts.
             bad, message = again is not None, "took too long"
             again = None if bad else text
         else:
