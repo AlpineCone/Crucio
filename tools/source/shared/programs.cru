@@ -1,0 +1,188 @@
+// What every tool does with its arguments, with other programs and with files. What goes wrong
+// ends the tool, because nothing useful can follow.
+
+import std.collections;
+import std.console;
+import std.files;
+import std.processes;
+import std.texts;
+import shared.storage;
+
+/// Ends the tool with a message.
+pub never stop(Format reason)
+{
+    console.printErrorLine(reason);
+    processes.exitProgram(1);
+}
+
+/// The arguments, without the name of the program. Shows the usage if there are not as many as there
+/// should be.
+@escapes pub []string argumentsOrUsage(string usage, usize fewest, usize most)
+{
+    var all = processes.programArguments();
+    defer all.release();
+    var copies = storage.newList<string>();
+    for (argument in all.items())
+    {
+        copies.append(storage.copyOf(argument));
+    }
+    if (copies.count() < fewest || copies.count() > most)
+    {
+        stop("{usage}");
+    }
+    return copies.takeItems();
+}
+
+/// The folder of the repository, which is the current one or around it.
+@escapes pub string repositoryFolder()
+{
+    val current = files.currentFolder() catch (problem) stop("cannot find the current folder: {problem}");
+    defer current.release();
+    var folder = current.text();
+    while (!files.isFile(storage.format("{folder}/tools/project.cru")))
+    {
+        val outside = files.folderOf(folder);
+        if (outside.length == folder.length || outside.length == 0)
+        {
+            stop("start this in the repository");
+        }
+        folder = outside;
+    }
+    return storage.copyOf(folder);
+}
+
+@escapes pub []uint8 readBytes(string path)
+{
+    var file = files.openForReading(path) catch (problem) stop("cannot read '{path}': {problem}");
+    defer file.close();
+    var bytes = storage.newList<uint8>();
+    bytes.makeRoomFor(cast<usize>(file.size() catch (_) 0));
+    readAll(&var file, &var bytes, path);
+    return bytes.takeItems();
+}
+
+@escapes pub string readText(string path)
+{
+    return texts.textFromBytes(readBytes(path));
+}
+
+pub void writeText(string path, string text)
+{
+    files.writeTextFile(path, text) catch (problem)
+    {
+        stop("cannot write '{path}': {problem}");
+    };
+}
+
+pub void writeBytes(string path, []uint8 bytes)
+{
+    files.writeBinaryFile(path, bytes) catch (problem)
+    {
+        stop("cannot write '{path}': {problem}");
+    };
+}
+
+pub void createFolders(string path)
+{
+    files.createFolders(path) catch (problem)
+    {
+        stop("cannot create the folder '{path}': {problem}");
+    };
+}
+
+/// Deletes a folder that may not be there.
+pub void deleteFolder(string path)
+{
+    if (files.exists(path))
+    {
+        files.deleteFolderWithContents(path) catch (problem)
+        {
+            stop("cannot delete the folder '{path}': {problem}");
+        };
+    }
+}
+
+/// Copies a file into a folder that may not be there yet.
+pub void copyFile(string source, string target)
+{
+    createFolders(files.folderOf(target));
+    files.copyFile(source, target) catch (problem)
+    {
+        stop("cannot copy '{source}': {problem}");
+    };
+}
+
+/// Runs a program, which has to end well.
+pub void run([]string command, string folder = "")
+{
+    val program = processes.startProgram(command, processes.StartOptions { folder = folder }) catch (problem) cannotStart(command[0], problem);
+    requireSuccess(command, program.waitForEnd() catch (problem) cannotStart(command[0], problem));
+}
+
+/// The same, and returns what the program wrote.
+@escapes pub string runForOutput([]string command, string folder = "")
+{
+    var program = processes.startProgram(command, processes.StartOptions { folder = folder, connectsOutput = true })
+        catch (problem) cannotStart(command[0], problem);
+    var output = storage.newList<uint8>();
+    readAll(&var program.output, &var output, command[0]);
+    requireSuccess(command, program.waitForEnd() catch (problem) cannotStart(command[0], problem));
+    return texts.textFromBytes(output.takeItems());
+}
+
+void readAll(*var files.File file, *var collections.List<uint8> bytes, string name)
+{
+    var buffer = [cast<uint8>(0); 16384];
+    while (true)
+    {
+        val size = file.readBytes(&var buffer[..]) catch (problem) stop("cannot read from '{name}': {problem}");
+        if (size == 0)
+        {
+            return;
+        }
+        bytes.appendAll(buffer[..size]);
+    }
+}
+
+/// The same as 'run', but the program reads this.
+pub void runWithInput([]string command, []uint8 input)
+{
+    var program = processes.startProgram(command, processes.StartOptions { connectsInput = true }) catch (problem) cannotStart(command[0], problem);
+    program.input.writeBytes(input) catch (problem)
+    {
+        stop("cannot write to '{command[0]}': {problem}");
+    };
+    requireSuccess(command, program.waitForEnd() catch (problem) cannotStart(command[0], problem));
+}
+
+/// Lets a program read this, and returns what it wrote. That has to be short, because it may write
+/// while it still reads, and nobody takes the output until everything was read.
+@escapes pub string runForShortAnswer([]string command, string input)
+{
+    val options = processes.StartOptions { connectsInput = true, connectsOutput = true };
+    var program = processes.startProgram(command, options) catch (problem) cannotStart(command[0], problem);
+    program.input.writeText(input) catch (problem)
+    {
+        stop("cannot write to '{command[0]}': {problem}");
+    };
+    program.closeInput();
+    var output = storage.newList<uint8>();
+    readAll(&var program.output, &var output, command[0]);
+    requireSuccess(command, program.waitForEnd() catch (problem) cannotStart(command[0], problem));
+    return texts.textFromBytes(output.takeItems());
+}
+
+never cannotStart(string name, processes.ProcessError problem)
+{
+    stop("cannot run '{name}': {problem}");
+}
+
+void requireSuccess([]string command, int32 exitCode)
+{
+    if (exitCode != 0)
+    {
+        var line = storage.newText();
+        line.appendJoined(command, " ");
+        stop("this ended with the exit code {exitCode}: {line.takeText()}");
+    }
+}

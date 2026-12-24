@@ -2,7 +2,7 @@
 
 This document describes the language and its standard library exactly, for looking things up. To learn Crucio, start with the [guide](guide.md).
 
-[grammar.lark](grammar.lark) is the formal grammar. It decides what parses, and this document decides what a program that parses means. `tools/check_grammar.py` checks that every sample here parses in exactly one way. What the compiler cannot do yet is listed in the [README](../README.md#known-gaps).
+[grammar.lark](grammar.lark) is the formal grammar. It decides what parses, and this document decides what a program that parses means. `check-grammar` in `tools` checks that every sample here parses in exactly one way. What the compiler cannot do yet is listed in the [README](../README.md#known-gaps).
 
 Three words have a fixed meaning in this document:
 

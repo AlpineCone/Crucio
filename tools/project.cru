@@ -1,0 +1,19 @@
+// The programs for those who work on Crucio itself. From the folder of the repository:
+//
+//     crucio run --project tools check-grammar
+//
+// The compiler does not need them, and neither does a program that somebody makes with it.
+Project project = Project
+{
+    name = "tools",
+    outputs = [
+        Output { name = "check-grammar", source = "source/checkGrammar.cru" },
+        Output { name = "compare-parsers", source = "source/compareParsers.cru" },
+        Output { name = "pack-android", source = "source/packAndroid.cru" },
+        Output { name = "pack-glibc", source = "source/packGlibc.cru" },
+        Output { name = "pack-linux", source = "source/packLinux.cru" },
+        Output { name = "pack-macos", source = "source/packMacos.cru" },
+        Output { name = "pack-windows", source = "source/packWindows.cru" },
+        Output { name = "update-sdl", source = "source/updateSdl.cru" },
+    ],
+};

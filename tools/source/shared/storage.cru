@@ -1,0 +1,79 @@
+// Memory that stays until the program ends. A tool runs for a moment and keeps nearly everything
+// that it reads, so releasing each text would only make it longer.
+
+import std.collections;
+import std.memory;
+import std.texts;
+
+extern "C"
+{
+    ?*var void malloc(usize size);
+    void free(?*var void block);
+}
+
+/// Does not report what was never released, unlike the usual allocator in debug builds.
+struct LastingAllocator : memory.Allocator
+{
+    ?*var void allocateBytes(*var self, usize size, usize alignment)
+    {
+        // More than this is only for vectors, which no tool stores.
+        return if (alignment <= 16) unsafe malloc(size) else null;
+    }
+
+    void releaseBytes(*var self, *var void block, usize size, usize alignment)
+    {
+        unsafe free(block);
+    }
+}
+
+var LastingAllocator lasting = LastingAllocator {};
+
+@escapes pub *var memory.Allocator untilTheEnd()
+{
+    return &var lasting;
+}
+
+/// A text that can grow. 'takeText' turns it into one that stays.
+@escapes pub texts.TextBuilder newText()
+{
+    return texts.TextBuilder.createWithAllocator(&var lasting);
+}
+
+@escapes pub collections.List<T> newList<T>()
+{
+    return collections.List<T>.createWithAllocator(&var lasting);
+}
+
+@escapes pub collections.Map<K, V> newMap<K : Equatable + Copyable, V>()
+{
+    return collections.Map<K, V>.createWithAllocator(&var lasting);
+}
+
+@escapes pub collections.Set<T> newSet<T : Equatable + Copyable>()
+{
+    return collections.Set<T>.createWithAllocator(&var lasting);
+}
+
+/// Puts values into a text that stays, as in `storage.format("{folder}/{name}")`.
+@escapes pub string format(Format text)
+{
+    var result = newText();
+    result.append(text);
+    return result.takeText();
+}
+
+@escapes pub string copyOf(string text)
+{
+    var result = newText();
+    result.writeText(text);
+    return result.takeText();
+}
+
+/// Adds copies of the texts, so that the list can keep them.
+pub void appendCopies(*var collections.List<string> list, []string items)
+{
+    for (text in items)
+    {
+        list.append(copyOf(text));
+    }
+}

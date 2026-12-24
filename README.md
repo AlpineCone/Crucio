@@ -188,12 +188,28 @@ python tests/moves.py build/crucio           # that no resource is lost or used 
 python tests/fuzz.py build/crucio 60         # damaged programs, for 60 seconds
 ```
 
-Two more need `pip install lark==1.3.1`:
+The programs in `tools` are written in Crucio. Two of them are tests as well:
 
 ```
-python tools/check_grammar.py                         # the grammar against the reference
-python tools/compare_parsers.py build/parserTests     # the parser against the grammar
+build/crucio test --project tools                                       # what the tools have in common
+build/crucio run --project tools check-grammar                          # the grammar against the reference
+build/crucio run --project tools compare-parsers build/parserTests      # the parser against the grammar
 ```
+
+The others get newer versions of what the compiler and the packages bring along. Each says what it needs when it starts without arguments, except for `update-sdl`, which starts right away. They are much faster with `--mode release-safe`:
+
+```
+build/crucio run --project tools --mode release-safe pack-linux <empty folder>   # runtime/linux.tar.zst
+```
+
+| Tool | Makes |
+| --- | --- |
+| `pack-linux` | `runtime/linux.tar.zst`, from musl and compiler-rt |
+| `pack-glibc` | `runtime/glibc.tar.zst`, from what the Zig project collects |
+| `pack-windows` | `runtime/windows.tar.zst`, from mingw-w64 |
+| `pack-macos` | `runtime/macos.tar.zst`, from the Zig project |
+| `pack-android` | `runtime/android.tar.zst`, from the Android NDK |
+| `update-sdl` | `packages/sdl`, from the source of SDL |
 
 ## Known gaps
 
@@ -213,7 +229,7 @@ What other people made keeps its own license:
 | LLVM, Clang and LLD, inside of the compiler | Apache 2.0 with LLVM Exceptions |
 | zlib, zstd and libxml2, inside of the compiler | zlib, BSD and MIT |
 | musl and mingw-w64, for programs that use nothing of the system | MIT, and the licenses in the archives in `runtime` |
-| [The headers and names of Android](tools/pack_android.py), for libraries in apps | BSD, Apache 2.0 and others, all in the archive in `runtime` |
+| [The headers and names of Android](tools/source/packAndroid.cru), for libraries in apps | BSD, Apache 2.0 and others, all in the archive in `runtime` |
 | The headers of glibc and Linux, for programs that use the glibc of a system | LGPL 2.1 and GPL 2 with the exception for system calls, which leave your programs free |
 | [SDL](packages/sdl/SDL/LICENSE.txt), in the IDE and in `packages/sdl` | zlib |
 | [Headers for Linux](packages/sdl/linux/licenses) that SDL is compiled with | MIT and similar, and LGPL 2.1 |

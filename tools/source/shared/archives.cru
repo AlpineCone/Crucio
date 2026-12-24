@@ -1,0 +1,369 @@
+// Reads tar.gz and zip files, and writes tar files.
+
+import std.collections;
+import std.texts;
+import shared.inflate;
+import shared.programs;
+import shared.storage;
+
+/// Files by their paths, such as those in an archive. They stay in memory until the tool ends.
+pub resource struct Files
+{
+    collections.Map<string, []uint8> contents;
+
+    pub Self create()
+    {
+        return Self { contents = storage.newMap<string, []uint8>() };
+    }
+
+    pub void add(*var self, @escapes string path, @escapes []uint8 content)
+    {
+        if (self.contents.contains(path))
+        {
+            programs.stop("'{path}' is there twice");
+        }
+        self.contents.set(path, content);
+    }
+
+    pub void addText(*var self, @escapes string path, @escapes string text)
+    {
+        self.add(path, texts.bytesOf(text));
+    }
+
+    pub bool contains(*self, string path)
+    {
+        return self.contents.contains(path);
+    }
+
+    /// The content of a file that has to be there.
+    @escapes pub []uint8 read(*self, string path)
+    {
+        // 'add' accepts only what stays.
+        return unsafe self.contents.get(path) ?? programs.stop("there is no file '{path}'");
+    }
+
+    @escapes pub string readText(*self, string path)
+    {
+        return texts.textFromBytes(self.read(path));
+    }
+
+    /// The paths in the order in which they were added, until another one is added.
+    pub []string paths(*self)
+    {
+        return self.contents.keys();
+    }
+
+    pub void release(self)
+    {
+        self.contents.release();
+    }
+}
+
+/// A number whose lowest byte comes first.
+pub uint64 littleEndian([]uint8 bytes, usize position, usize size)
+{
+    if (position + size > bytes.length)
+    {
+        programs.stop("the archive is damaged");
+    }
+    var uint64 result = 0;
+    for (i in 0..size)
+    {
+        result = result | cast<uint64>(bytes[position + i]) << cast<uint32>(8 * i);
+    }
+    return result;
+}
+
+// ------------------------------------------------------------ tar.gz
+
+/// The bytes in a gzip file (RFC 1952).
+@escapes pub []uint8 unpackGzip([]uint8 bytes)
+{
+    if (littleEndian(bytes, 0, 3) != 0x08_8B1F)
+    {
+        programs.stop("this is not a gzip file");
+    }
+    val flags = bytes[3];
+    var usize position = 10;
+    if (flags & 4 != 0)
+    {
+        position += 2 + cast<usize>(littleEndian(bytes, position, 2));
+    }
+    // The name of the file and a comment end with a zero.
+    for (flag in [cast<uint8>(8), 16])
+    {
+        if (flags & flag != 0)
+        {
+            while (littleEndian(bytes, position, 1) != 0)
+            {
+                position += 1;
+            }
+            position += 1;
+        }
+    }
+    position += if (flags & 2 != 0) 2 else 0;
+    return inflate.unpack(bytes[position..]);
+}
+
+/// The text in a field, which ends with a zero if it does not fill the field.
+string textIn([]uint8 field)
+{
+    val text = texts.textFromBytes(field);
+    val end = texts.positionOf(text, "\0") ?? text.length;
+    return text[..end];
+}
+
+usize octalNumber([]uint8 field)
+{
+    val text = texts.trimSpaces(textIn(field));
+    return if (text.length == 0) 0 else texts.readIntegerWithBase<usize>(text, 8) catch (_) programs.stop("the archive has a wrong number");
+}
+
+/// The path among the attributes in front of a file, such as "30 path=folder/a/long/name\n".
+?string pathAmongAttributes(string attributes)
+{
+    var rest = attributes;
+    while (rest.length > 0)
+    {
+        val parts = texts.splitAtFirst(rest, " ") ?? break;
+        val length = texts.readInteger<usize>(parts.before) catch (_) break;
+        if (length > rest.length || length < parts.before.length + 2)
+        {
+            break;
+        }
+        val attribute = rest[parts.before.length + 1..length - 1];
+        if (texts.startsWith(attribute, "path="))
+        {
+            return attribute["path=".length..];
+        }
+        rest = rest[length..];
+    }
+    return null;
+}
+
+/// The files in a tar.gz file. Their paths come without the first folder, which is around all of them.
+@escapes pub Files readTarGz([]uint8 packed)
+{
+    val bytes = unpackGzip(packed);
+    var files = Files.create();
+    var ?string longPath = null;
+    var usize position = 0;
+    while (position + 512 <= bytes.length && bytes[position] != 0)
+    {
+        val header = bytes[position..position + 512];
+        val size = octalNumber(header[124..136]);
+        position += 512;
+        if (size > bytes.length - position)
+        {
+            programs.stop("the archive ends too early");
+        }
+        val content = bytes[position..position + size];
+        position += (size + 511) / 512 * 512;
+        switch (cast<char8>(header[156]))
+        {
+            'x' =>
+            {
+                longPath = pathAmongAttributes(texts.textFromBytes(content));
+            }
+            'L' =>
+            {
+                longPath = textIn(content);
+            }
+            '0', '\0' =>
+            {
+                val name = textIn(header[..100]);
+                val folder = if (textIn(header[257..263]) == "ustar") textIn(header[345..500]) else "";
+                val path = longPath ?? (if (folder.length > 0) storage.format("{folder}/{name}") else name);
+                val parts = texts.splitAtFirst(path, "/");
+                files.add(if (parts != null) parts.after else path, content);
+                longPath = null;
+            }
+            // About the whole archive.
+            'g' => {}
+            else =>
+            {
+                longPath = null;
+            }
+        }
+    }
+    return files;
+}
+
+// ------------------------------------------------------------ zip
+
+struct ZipEntry
+{
+    usize position;
+    usize packedSize;
+    bool isPacked;
+}
+
+/// A zip file. Its files are unpacked when somebody asks for them.
+pub resource struct ZipArchive
+{
+    @escapes []uint8 bytes;
+    collections.Map<string, ZipEntry> entries;
+
+    @escapes pub Self open(@escapes []uint8 bytes)
+    {
+        // The end of the file says where the list of files is. Only a comment can follow.
+        var end = bytes.length;
+        while (end >= 4 && littleEndian(bytes, end - 4, 4) != 0x0605_4B50)
+        {
+            end -= 1;
+        }
+        if (end < 4)
+        {
+            programs.stop("this is not a zip file");
+        }
+        val count = littleEndian(bytes, end + 6, 2);
+        var position = cast<usize>(littleEndian(bytes, end + 12, 4));
+        if (count == 0xFFFF || position == 0xFFFF_FFFF)
+        {
+            programs.stop("the zip file is too large");
+        }
+        var entries = storage.newMap<string, ZipEntry>();
+        for (_ in 0..count)
+        {
+            if (littleEndian(bytes, position, 4) != 0x0201_4B50)
+            {
+                programs.stop("the zip file is damaged");
+            }
+            val method = littleEndian(bytes, position + 10, 2);
+            if (method != 0 && method != 8)
+            {
+                programs.stop("the zip file is packed in an unknown way");
+            }
+            val nameSize = cast<usize>(littleEndian(bytes, position + 28, 2));
+            val name = texts.textFromBytes(bytes[position + 46..position + 46 + nameSize]);
+            entries.set(name, ZipEntry
+            {
+                position = cast<usize>(littleEndian(bytes, position + 42, 4)),
+                packedSize = cast<usize>(littleEndian(bytes, position + 20, 4)),
+                isPacked = method == 8,
+            });
+            position += 46 + nameSize + cast<usize>(littleEndian(bytes, position + 30, 2) + littleEndian(bytes, position + 32, 2));
+        }
+        return Self { bytes = bytes, entries = entries };
+    }
+
+    /// The paths of all files, and of folders, which end with a "/".
+    pub []string paths(*self)
+    {
+        return self.entries.keys();
+    }
+
+    /// The content of a file that the archive has to have.
+    @escapes pub []uint8 read(*self, string path)
+    {
+        val entry = self.entries.get(path) ?? programs.stop("the archive has no '{path}'");
+        val names = littleEndian(self.bytes, entry.position + 26, 2) + littleEndian(self.bytes, entry.position + 28, 2);
+        val start = entry.position + 30 + cast<usize>(names);
+        val content = self.bytes[start..start + entry.packedSize];
+        return if (entry.isPacked) inflate.unpack(content) else content;
+    }
+
+    pub void release(self)
+    {
+        self.entries.release();
+        _ = self.bytes;
+    }
+}
+
+// ------------------------------------------------------------ tar
+
+/// A tar file with these files, sorted by name. The same files always give the same bytes.
+@escapes pub []uint8 writeTar(*Files files)
+{
+    var paths = collections.List<string>.create();
+    defer paths.release();
+    for (path in files.paths())
+    {
+        // The reader in the compiler knows only this field.
+        if (path.length >= 100)
+        {
+            programs.stop("'{path}' is too long for the reader in the compiler");
+        }
+        unsafe paths.append(path); // This list does not live longer than the files.
+    }
+    collections.sortItemsBy(paths.mutableItems(), bool(*string first, *string second) { return texts.comesBefore(*first, *second); });
+
+    var result = storage.newList<uint8>();
+    for (path in paths.items())
+    {
+        val content = files.read(path);
+        val header = tarHeader(path, content.length);
+        result.appendAll(header[..]);
+        result.appendAll(content);
+        fillUp(&var result, 512);
+    }
+    // Two empty blocks are the end.
+    val end = [cast<uint8>(0); 1024];
+    result.appendAll(end[..]);
+    fillUp(&var result, 10240);
+    return result.takeItems();
+}
+
+void fillUp(*var collections.List<uint8> bytes, usize blockSize)
+{
+    while (bytes.count() % blockSize != 0)
+    {
+        bytes.append(0);
+    }
+}
+
+[512]uint8 tarHeader(string path, usize size)
+{
+    var header = [cast<uint8>(0); 512];
+    putText(&var header[..100], path);
+    putText(&var header[100..108], "0000644");
+    putText(&var header[108..116], "0000000");
+    putText(&var header[116..124], "0000000");
+    putOctal(&var header[124..135], size);
+    putOctal(&var header[136..147], 0);
+    // The sum counts its own field as spaces.
+    putText(&var header[148..156], "        ");
+    putText(&var header[156..157], "0");
+    putText(&var header[257..264], "ustar  ");
+    var usize sum = 0;
+    for (byte in header)
+    {
+        sum += byte;
+    }
+    putOctal(&var header[148..154], sum);
+    header[154] = 0;
+    return header;
+}
+
+void putText([]var uint8 field, string text)
+{
+    for (i, letter in text)
+    {
+        field[i] = cast<uint8>(letter);
+    }
+}
+
+/// Fills the whole field with digits.
+void putOctal([]var uint8 field, usize number)
+{
+    var rest = number;
+    for (i in 0..field.length)
+    {
+        field[field.length - 1 - i] = cast<uint8>('0') + cast<uint8>(rest % 8);
+        rest /= 8;
+    }
+}
+
+test "a tar file"
+{
+    var files = Files.create();
+    defer files.release();
+    files.addText("b/two", "content");
+    files.add("a", []);
+    val tar = writeTar(&files);
+    expect(tar.length == 10240);
+    expect(textIn(tar[..100]) == "a" && textIn(tar[512..612]) == "b/two");
+    expect(octalNumber(tar[512 + 124..512 + 136]) == 7);
+    expect(texts.textFromBytes(tar[1024..1031]) == "content");
+    expect(pathAmongAttributes("12 size=100\n15 path=a/long\n") == "a/long");
+}

@@ -1,0 +1,736 @@
+// Regular expressions, for the formats of others that the tools take apart.
+//
+// They are written as in Python: `.` `[a-z]` `\w` `\d` `\s` `\b` `^` `$` `\Z` `|` `( )` `(?: )` `(?= )`
+// `(?! )` `*` `+` `?` `{2,5}`, and `*?` for as few as possible. Texts are in UTF-8, and a letter that
+// is not in ASCII counts as one, but only a `.` or a class such as `[^"]` matches it.
+
+import std.collections;
+import std.texts;
+import shared.programs;
+import shared.storage;
+
+pub struct PatternOptions
+{
+    /// Whether `^` and `$` also match at the start and the end of each line.
+    pub bool hasLines = false;
+    /// Whether `.` matches the end of a line.
+    pub bool dotMatchesAll = false;
+}
+
+usize mostGroups = 10;
+
+/// Where a pattern was found.
+pub struct Match
+{
+    string text;
+    [20]usize places; // The start and the end of each group.
+
+    pub usize start(*self)
+    {
+        return self.places[0];
+    }
+
+    pub usize end(*self)
+    {
+        return self.places[1];
+    }
+
+    /// What a group in parentheses matched, counted from 1. All of the match is number 0. A group that
+    /// was not needed is empty.
+    pub string group(*self, usize number)
+    {
+        val from = self.places[2 * number];
+        return if (from == notSet) "" else self.text[from..self.places[2 * number + 1]];
+    }
+}
+
+usize notSet = 0xFFFF_FFFF_FFFF_FFFF;
+
+/// Which of the first 128 characters belong to a class, and whether all others do.
+struct Class
+{
+    [128]bool letters = [false; 128];
+    bool hasOthers = false;
+
+    void addRange(*var self, char8 first, char8 last)
+    {
+        for (code in cast<usize>(first)..=cast<usize>(last))
+        {
+            self.letters[code] = true;
+        }
+    }
+
+    void addAll(*var self, Class other)
+    {
+        for (code in 0..128)
+        {
+            self.letters[code] = self.letters[code] || other.letters[code];
+        }
+        self.hasOthers = self.hasOthers || other.hasOthers;
+    }
+
+    Self opposite(*self)
+    {
+        var result = Self { hasOthers = !self.hasOthers };
+        for (code in 0..128)
+        {
+            result.letters[code] = !self.letters[code];
+        }
+        return result;
+    }
+}
+
+enum Instruction
+{
+    Letter(char8 letter),
+    OneOf(usize class),
+    /// Goes on at the first place, and at the second one if that did not lead to a match.
+    Either(usize first, usize second),
+    Jump(usize to),
+    Remember(usize place),
+    WordBoundary,
+    LineStart,
+    LineEnd,
+    TextStart,
+    TextEnd,
+    /// Matches what follows here without using it up, or requires that it does not match.
+    LookAhead(bool isWanted, usize next),
+    Done,
+}
+
+/// What to try when the current way does not lead to a match.
+enum Alternative
+{
+    Try(usize instruction, usize position),
+    Forget(usize place, usize before),
+}
+
+pub resource struct Pattern
+{
+    collections.List<Instruction> code;
+    collections.List<Class> classes;
+
+    /// Ends the tool if the pattern is wrong, because it is a part of it.
+    @escapes pub Self create(string pattern, PatternOptions options = PatternOptions {})
+    {
+        var compiler = Compiler { pattern = pattern, options = options };
+        var result = Self { code = storage.newList<Instruction>(), classes = storage.newList<Class>() };
+        result.code.append(.Remember(0));
+        _ = compiler.addAlternatives(&var result);
+        if (compiler.position < pattern.length)
+        {
+            compiler.complain("a ')' too much");
+        }
+        result.code.append(.Remember(1));
+        result.code.append(.Done);
+        return result;
+    }
+
+    /// The match that starts exactly here, or null.
+    pub ?Match matchAt(*self, string text, usize start)
+    {
+        var match = Match { text = text, places = [notSet; 20] };
+        return if (self.runFrom(0, text, start, &var match.places)) match else null;
+    }
+
+    /// The first match from here on, or null.
+    pub ?Match find(*self, string text, usize start = 0)
+    {
+        for (position in start..=text.length)
+        {
+            val match = self.matchAt(text, position);
+            if (match != null)
+            {
+                return match;
+            }
+        }
+        return null;
+    }
+
+    /// Whether the pattern matches the start of the text.
+    pub bool matchesStart(*self, string text)
+    {
+        return self.matchAt(text, 0) != null;
+    }
+
+    /// Goes over all matches that do not overlap.
+    pub Matches findAll(*self, string text)
+    {
+        return Matches { pattern = self, text = text };
+    }
+
+    /// The text with something else in place of each match. The function adds it.
+    @escapes pub string replaceAll(*self, string text, capturing void(*Match, *var texts.TextBuilder) addReplacement)
+    {
+        var result = storage.newText();
+        var usize copied = 0;
+        for (match in self.findAll(text))
+        {
+            result.writeText(text[copied..match.start()]);
+            addReplacement(&match, &var result);
+            copied = match.end();
+        }
+        result.writeText(text[copied..]);
+        return result.takeText();
+    }
+
+    bool runFrom(*self, usize firstInstruction, string text, usize start, *var [20]usize places)
+    {
+        val code = self.code.items();
+        var alternatives = storage.newList<Alternative>();
+        defer alternatives.release();
+        var next = firstInstruction;
+        var position = start;
+        while (true)
+        {
+            var isGood = true;
+            switch (code[next])
+            {
+                .Letter(letter) =>
+                {
+                    isGood = position < text.length && text[position] == letter;
+                    position += 1;
+                }
+                .OneOf(class) =>
+                {
+                    isGood = position < text.length && isInClass(&self.classes.items()[class], text[position]);
+                    position += if (isGood) lengthOfLetter(text, position) else 0;
+                }
+                .Either(first, second) =>
+                {
+                    alternatives.append(.Try(second, position));
+                    next = first;
+                    continue;
+                }
+                .Jump(to) =>
+                {
+                    next = to;
+                    continue;
+                }
+                .Remember(place) =>
+                {
+                    if (alternatives.count() > 0)
+                    {
+                        alternatives.append(.Forget(place, (*places)[place]));
+                    }
+                    (*places)[place] = position;
+                }
+                .WordBoundary =>
+                {
+                    isGood = isWordAt(text, position) != (position > 0 && isWordAt(text, position - 1));
+                }
+                .LineStart =>
+                {
+                    isGood = position == 0 || text[position - 1] == '\n';
+                }
+                .LineEnd =>
+                {
+                    isGood = position == text.length || text[position] == '\n';
+                }
+                .TextStart =>
+                {
+                    isGood = position == 0;
+                }
+                .TextEnd =>
+                {
+                    isGood = position == text.length;
+                }
+                .LookAhead(isWanted, behind) =>
+                {
+                    var ignored = *places;
+                    isGood = self.runFrom(next + 1, text, position, &var ignored) == isWanted;
+                    if (isGood)
+                    {
+                        next = behind;
+                        continue;
+                    }
+                }
+                .Done => return true,
+            }
+            if (isGood)
+            {
+                next += 1;
+                continue;
+            }
+            // Back to the last place with another way.
+            while (true)
+            {
+                switch (alternatives.removeLast() ?? return false)
+                {
+                    .Forget(place, before) =>
+                    {
+                        (*places)[place] = before;
+                    }
+                    .Try(instruction, place) =>
+                    {
+                        next = instruction;
+                        position = place;
+                        break;
+                    }
+                }
+            }
+        }
+    }
+
+    pub void release(self)
+    {
+        self.code.release();
+        self.classes.release();
+    }
+}
+
+pub struct Matches : Iterable<Match>
+{
+    *Pattern pattern;
+    string text;
+    usize position = 0;
+
+    ?Match next(*var self)
+    {
+        if (self.position > self.text.length)
+        {
+            return null;
+        }
+        val match = self.pattern.find(self.text, self.position);
+        if (match == null)
+        {
+            self.position = self.text.length + 1;
+            return null;
+        }
+        self.position = if (match.end() == match.start()) match.end() + 1 else match.end();
+        return match;
+    }
+}
+
+bool isInClass(*Class class, char8 letter)
+{
+    return if (letter < '\x80') class.letters[cast<usize>(letter)] else class.hasOthers;
+}
+
+/// How many bytes the letter here has. Bytes that are no UTF-8 count one by one.
+usize lengthOfLetter(string text, usize position)
+{
+    val first = cast<uint8>(text[position]);
+    usize length = if (first >= 0xF0) 4 else if (first >= 0xE0) 3 else if (first >= 0xC0) 2 else 1;
+    for (i in 1..length)
+    {
+        if (position + i >= text.length || cast<uint8>(text[position + i]) & 0xC0 != 0x80)
+        {
+            return 1;
+        }
+    }
+    return length;
+}
+
+bool isWordAt(string text, usize position)
+{
+    return position < text.length && isWordLetter(text[position]);
+}
+
+bool isWordLetter(char8 letter)
+{
+    return texts.isAsciiLetter(letter) || texts.isAsciiDigit(letter) || letter == '_';
+}
+
+/// Turns the text of a pattern into instructions.
+struct Compiler
+{
+    string pattern;
+    PatternOptions options;
+    usize position = 0;
+    usize groupCount = 1;
+
+    never complain(*self, string reason)
+    {
+        programs.stop("the pattern '{self.pattern}' is wrong at {self.position}: {reason}");
+    }
+
+    ?char8 peek(*self)
+    {
+        return if (self.position < self.pattern.length) self.pattern[self.position] else null;
+    }
+
+    bool take(*var self, string wanted)
+    {
+        val isThere = texts.startsWith(self.pattern[self.position..], wanted);
+        self.position += if (isThere) wanted.length else 0;
+        return isThere;
+    }
+
+    /// Returns whether this can match without using anything up.
+    bool addAlternatives(*var self, *var Pattern result)
+    {
+        val start = result.code.count();
+        var canBeEmpty = self.addSequence(result);
+        if (self.take("|"))
+        {
+            // The first way goes in front of the others: Either(first, others) first Jump(end) others.
+            shiftFrom(result, start, 1);
+            val jump = result.code.count();
+            result.code.append(.Jump(0));
+            result.code.mutableItems()[start] = .Either(start + 1, jump + 1);
+            canBeEmpty = self.addAlternatives(result) || canBeEmpty;
+            result.code.mutableItems()[jump] = .Jump(result.code.count());
+        }
+        return canBeEmpty;
+    }
+
+    bool addSequence(*var self, *var Pattern result)
+    {
+        var canBeEmpty = true;
+        while (true)
+        {
+            val letter = self.peek() ?? break;
+            if (letter == '|' || letter == ')')
+            {
+                break;
+            }
+            val start = result.code.count();
+            val isEmpty = self.addOne(result);
+            canBeEmpty = self.addRepetition(result, start, isEmpty) && canBeEmpty;
+        }
+        return canBeEmpty;
+    }
+
+    /// Repeats what was added since the start, if that is what the pattern says.
+    bool addRepetition(*var self, *var Pattern result, usize start, bool isEmpty)
+    {
+        var usize fewest = 0;
+        var ?usize most = null;
+        if (self.take("*"))
+        {
+        }
+        else if (self.take("+"))
+        {
+            fewest = 1;
+        }
+        else if (self.take("?"))
+        {
+            most = 1;
+        }
+        else if (self.take("{"))
+        {
+            fewest = self.readNumber();
+            most = if (!self.take(",")) fewest else if (self.peek() == '}') null else self.readNumber();
+            if (!self.take("}"))
+            {
+                self.complain("a '}' is missing");
+            }
+        }
+        else
+        {
+            return isEmpty;
+        }
+        if (isEmpty && most == null)
+        {
+            self.complain("this would repeat nothing forever");
+        }
+        val prefersFew = self.take("?");
+
+        val end = result.code.count();
+        var part = storage.newList<Instruction>();
+        defer part.release();
+        part.appendAll(result.code.items()[start..end]);
+        while (result.code.count() > start)
+        {
+            _ = result.code.removeLast();
+        }
+        for (_ in 0..fewest)
+        {
+            appendPart(result, part.items(), start);
+        }
+        val limit = most ?? fewest + 1;
+        for (_ in fewest..limit)
+        {
+            val either = result.code.count();
+            result.code.append(.Done);
+            appendPart(result, part.items(), start);
+            if (most == null)
+            {
+                result.code.append(.Jump(either));
+            }
+            // A way around this part, which also leaves out those behind it.
+            val behind = result.code.count();
+            result.code.mutableItems()[either] = if (prefersFew) .Either(behind, either + 1) else .Either(either + 1, behind);
+        }
+        return isEmpty || fewest == 0;
+    }
+
+    usize readNumber(*var self)
+    {
+        val start = self.position;
+        while (texts.isAsciiDigit(self.peek() ?? ' '))
+        {
+            self.position += 1;
+        }
+        return texts.readInteger<usize>(self.pattern[start..self.position]) catch (_) self.complain("a number is missing");
+    }
+
+    bool addOne(*var self, *var Pattern result)
+    {
+        if (self.take("(?="))
+        {
+            return self.addLookAhead(result, true);
+        }
+        if (self.take("(?!"))
+        {
+            return self.addLookAhead(result, false);
+        }
+        if (self.take("(?:"))
+        {
+            val isEmpty = self.addAlternatives(result);
+            self.endGroup();
+            return isEmpty;
+        }
+        if (self.take("("))
+        {
+            val number = self.groupCount;
+            if (number == mostGroups)
+            {
+                self.complain("too many groups");
+            }
+            self.groupCount += 1;
+            result.code.append(.Remember(2 * number));
+            val isEmpty = self.addAlternatives(result);
+            result.code.append(.Remember(2 * number + 1));
+            self.endGroup();
+            return isEmpty;
+        }
+        if (self.take("["))
+        {
+            self.addClass(result);
+            return false;
+        }
+        if (self.take("."))
+        {
+            var class = (Class {}).opposite();
+            class.letters[10] = self.options.dotMatchesAll;
+            addClassTo(result, class);
+            return false;
+        }
+        if (self.take("^"))
+        {
+            result.code.append(if (self.options.hasLines) .LineStart else .TextStart);
+            return true;
+        }
+        if (self.take("$"))
+        {
+            result.code.append(if (self.options.hasLines) .LineEnd else .TextEnd);
+            return true;
+        }
+        if (self.take("\\b"))
+        {
+            result.code.append(.WordBoundary);
+            return true;
+        }
+        if (self.take("\\Z"))
+        {
+            result.code.append(.TextEnd);
+            return true;
+        }
+        if (self.take("\\"))
+        {
+            val class = classWithName(self.peek() ?? ' ');
+            if (class != null)
+            {
+                self.position += 1;
+                addClassTo(result, class);
+                return false;
+            }
+            result.code.append(.Letter(self.readEscaped()));
+            return false;
+        }
+        result.code.append(.Letter(self.pattern[self.position]));
+        self.position += 1;
+        return false;
+    }
+
+    bool addLookAhead(*var self, *var Pattern result, bool isWanted)
+    {
+        val start = result.code.count();
+        result.code.append(.Done);
+        _ = self.addAlternatives(result);
+        result.code.append(.Done);
+        self.endGroup();
+        result.code.mutableItems()[start] = .LookAhead(isWanted, result.code.count());
+        return true;
+    }
+
+    void endGroup(*var self)
+    {
+        if (!self.take(")"))
+        {
+            self.complain("a ')' is missing");
+        }
+    }
+
+    void addClass(*var self, *var Pattern result)
+    {
+        var class = Class {};
+        val isOpposite = self.take("^");
+        var isFirst = true;
+        while (isFirst || self.peek() != ']')
+        {
+            isFirst = false;
+            var first = self.peek() ?? self.complain("a ']' is missing");
+            if (first >= '\x80')
+            {
+                self.complain("only letters in ASCII can be in a class");
+            }
+            self.position += 1;
+            if (first == '\\')
+            {
+                val named = classWithName(self.peek() ?? ' ');
+                if (named != null)
+                {
+                    self.position += 1;
+                    class.addAll(named);
+                    continue;
+                }
+                first = self.readEscaped();
+            }
+            var last = first;
+            val rest = self.pattern[self.position..];
+            if (rest.length > 1 && rest[0] == '-' && rest[1] != ']')
+            {
+                last = rest[1];
+                self.position += 2;
+                if (last == '\\')
+                {
+                    last = self.readEscaped();
+                }
+            }
+            class.addRange(first, last);
+        }
+        self.position += 1;
+        addClassTo(result, if (isOpposite) class.opposite() else class);
+    }
+
+    char8 readEscaped(*var self)
+    {
+        val letter = self.peek() ?? self.complain("something has to follow the '\\'");
+        self.position += 1;
+        return switch (letter)
+        {
+            'n' => '\n',
+            'r' => '\r',
+            't' => '\t',
+            else => if (isWordLetter(letter)) self.complain("this is not known") else letter,
+        };
+    }
+}
+
+?Class classWithName(char8 name)
+{
+    var class = Class {};
+    switch (name)
+    {
+        'd', 'D' => class.addRange('0', '9'),
+        'w', 'W' =>
+        {
+            class.addRange('0', '9');
+            class.addRange('A', 'Z');
+            class.addRange('a', 'z');
+            class.addRange('_', '_');
+        }
+        's', 'S' =>
+        {
+            class.addRange('\t', '\r');
+            class.addRange(' ', ' ');
+        }
+        else => return null,
+    }
+    return if (name < 'a') class.opposite() else class;
+}
+
+void addClassTo(*var Pattern result, Class class)
+{
+    result.classes.append(class);
+    result.code.append(.OneOf(result.classes.count() - 1));
+}
+
+/// Moves the instructions from here on further back. What they lead to moves with them.
+void shiftFrom(*var Pattern result, usize start, usize count)
+{
+    for (*var instruction in &var result.code.mutableItems()[start..])
+    {
+        *instruction = shifted(*instruction, start, start + count);
+    }
+    for (_ in 0..count)
+    {
+        result.code.insertAt(start, .Done);
+    }
+}
+
+/// Adds instructions that were at another place before.
+void appendPart(*var Pattern result, []Instruction part, usize oldStart)
+{
+    val newStart = result.code.count();
+    for (instruction in part)
+    {
+        result.code.append(shifted(instruction, oldStart, newStart));
+    }
+}
+
+Instruction shifted(Instruction instruction, usize oldStart, usize newStart)
+{
+    return switch (instruction)
+    {
+        .Either(first, second) => .Either(first - oldStart + newStart, second - oldStart + newStart),
+        .Jump(to) => .Jump(to - oldStart + newStart),
+        .LookAhead(isWanted, next) => .LookAhead(isWanted, next - oldStart + newStart),
+        else => instruction,
+    };
+}
+
+test "patterns match as in Python"
+{
+    // The pattern, the text, and what is found first, with groups behind a '/'.
+    val cases = [
+        ["abc", "xabcx", "abc"], ["a|bc|d", "xbcd", "bc"], ["a*", "aaab", "aaa"], ["a*?b", "aab", "aab"], ["<.*>", "<a><b>", "<a><b>"],
+        ["<.*?>", "<a><b>", "<a>"], ["(a|ab)(c|bcd)", "abcd", "abcd/a/bcd"], ["x{2,3}", "axxxx", "xxx"], ["x{2}", "axxxx", "xx"],
+        ["x{2,}", "axxxx", "xxxx"], ["x{2,3}?", "axxxx", "xx"], ["""\bfor\b""", "before for", "for"], ["""[^\d\s]+""", "12 ab3", "ab"],
+        ["a(?=b)", "acab", "a"], ["a(?!c)", "acab", "a"], ["""[\]a-c-]+""", "x]b-a", "]b-a"], ["(a)?b", "b", "b/"], ["(?:ab)+", "ababa", "abab"],
+        ["'([^'])'", "'ï'", "'ï'/ï"], ["(a|b)*c", "abac", "abac/a"], ["b$", "ab", "b"], ["(a|b|cd)x", "cdx", "cdx/cd"], ["(ab?|c){2}", "acab", "ac/c"],
+    ];
+    for (one in cases)
+    {
+        var pattern = Pattern.create(one[0]);
+        defer pattern.release();
+        val match = pattern.find(one[1]);
+        expect(match != null);
+        if (match != null)
+        {
+            var found = storage.newText();
+            defer found.release();
+            found.writeText(match.group(0));
+            for (number in cast<usize>(1)..3)
+            {
+                if (match.places[2 * number] != notSet)
+                {
+                    found.append("/{match.group(number)}");
+                }
+            }
+            expect(found.text() == one[2] || storage.format("{found.text()}/") == one[2]);
+        }
+    }
+}
+
+test "places, lines and all matches"
+{
+    var number = Pattern.create("""^(\w+) = (\d+)$""", PatternOptions { hasLines = true });
+    defer number.release();
+    var sum = 0;
+    for (match in number.findAll("a = 1\nb: 5\nc = 20"))
+    {
+        sum += texts.readInteger<int32>(match.group(2)) catch (_) 0;
+    }
+    expect(sum == 21);
+
+    var space = Pattern.create("""\s*,\s*""");
+    defer space.release();
+    val replaced = space.replaceAll("a , b,c", void(*Match match, *var texts.TextBuilder result) { result.append("<{match.group(0).length}>"); });
+    expect(replaced == "a<3>b<1>c");
+    expect(space.find("abc") == null);
+    expect(space.matchesStart(",") && !space.matchesStart("a,"));
+}

@@ -159,7 +159,8 @@ void runWindow(@escapes *var sdl.SDL_Window handle, @escapes *var sdl.SDL_Render
         if (makesPicture)
         {
             ui.drawAgainAt(ui.now + 100);
-            if (ui.now > 4000)
+            // The compiler may need longer than usual to find the problems in the project, and there may be none.
+            if (ui.now > 4000 && (bench.problems().length > 0 || ui.now > 30_000))
             {
                 savePicture(renderer, arguments.items()[1]);
                 return;

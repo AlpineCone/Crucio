@@ -1,0 +1,103 @@
+// Checks 'docs/grammar.lark' against the language reference and the test cases.
+//
+// Every sample must parse in exactly one way, and every reject case must fail. Samples in
+// 'reference.md' are fenced as ```crucio (declarations) or ```crucio-statements (code from inside of
+// a function).
+
+import std.console;
+import std.processes;
+import std.texts;
+import shared.grammarCases;
+import shared.parser;
+import shared.patterns;
+import shared.programs;
+import shared.storage;
+
+string usage = "usage: crucio run --project tools check-grammar";
+
+/// These have two readings in the grammar, and 'reference.md' gives the rule that picks one. The check
+/// demands that they stay the only kind.
+[]string knownAmbiguous = ["f(a < b, c > (d));", "f(a < b, c > .d);"];
+
+struct Check
+{
+    *var parser.Parser parser;
+    usize failures = 0;
+
+    /// Requires that a text can be read in this many ways, where 2 stands for more than one.
+    void expectWays(*var self, string label, string text, string rule, usize wanted)
+    {
+        val reading = self.parser.read(text, rule);
+        usize found = switch (reading)
+        {
+            .Wrong(_) => 0,
+            .One => 1,
+            .Several => 2,
+        };
+        if (found == wanted)
+        {
+            return;
+        }
+        self.failures += 1;
+        console.print("{label}: expected {wanted} readings, got {found}");
+        switch (reading)
+        {
+            .Wrong(position) =>
+            {
+                val before = text[..position];
+                val line = grammarCases.countLines(before);
+                val column = position - (texts.lastPositionOf(before, "\n") ?? 0);
+                console.print(", because nothing fits at line {line} near column {column}");
+            }
+            else => {}
+        }
+        console.printLine("\n{text}\n");
+    }
+}
+
+void main()
+{
+    _ = programs.argumentsOrUsage(usage, 0, 0);
+    val root = programs.repositoryFolder();
+    var grammarParser = parser.Parser.create(programs.readText(storage.format("{root}/docs/grammar.lark")));
+    defer grammarParser.release();
+    var check = Check { parser = &var grammarParser };
+
+    val accepted = grammarCases.readCases(root, "accept.txt");
+    val declarations = grammarCases.readCases(root, "declarations.txt");
+    val rejected = grammarCases.readCases(root, "reject.txt");
+    for (text in accepted)
+    {
+        check.expectWays("accept", text, "statements", 1);
+    }
+    for (text in declarations)
+    {
+        check.expectWays("declaration", text, "start", 1);
+    }
+    for (text in rejected)
+    {
+        check.expectWays("reject", text, "statements", 0);
+    }
+    for (text in knownAmbiguous)
+    {
+        check.expectWays("known ambiguous", text, "statements", 2);
+    }
+
+    val reference = programs.readText(storage.format("{root}/docs/reference.md"));
+    var fence = patterns.Pattern.create("""```(crucio(?:-statements)?)\n(.*?)```""", patterns.PatternOptions { dotMatchesAll = true });
+    defer fence.release();
+    var usize samples = 0;
+    for (sample in fence.findAll(reference))
+    {
+        samples += 1;
+        val line = grammarCases.countLines(reference[..sample.start()]);
+        val rule = if (sample.group(1) == "crucio") "start" else "statements";
+        check.expectWays(storage.format("reference.md:{line}"), sample.group(2), rule, 1);
+    }
+
+    console.printLine("{accepted.length + declarations.length} accept, {rejected.length} reject and {samples} reference samples, {check.failures} failures");
+    if (check.failures > 0)
+    {
+        processes.exitProgram(1);
+    }
+}

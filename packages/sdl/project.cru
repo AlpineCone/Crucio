@@ -1,6 +1,6 @@
 // SDL, built from its source by Crucio. See docs/sdl3.md for how to use it. `import c "SDL3/SDL.h" as sdl;` works in every project that uses this one.
 //
-// 'python tools/update_sdl.py' writes the lists of files, and everything in the folders 'SDL' and 'linux'.
+// 'update-sdl' in 'tools' writes the lists of files, and everything in the folders 'SDL' and 'linux'.
 Project project = Project
 {
     name = "sdl",

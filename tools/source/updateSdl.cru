@@ -1,0 +1,624 @@
+// Puts another version of SDL into 'packages/sdl'. Only those who work on Crucio need this.
+//
+// Change 'version' and 'checksum' first. SDL finds out with CMake what a Linux system has. Everyone gets
+// the result of that, 'settings/linux.h', and the headers it needs, so that nobody else needs CMake or
+// the packages below. SDL loads the libraries themselves when a program starts, and does without those that
+// are missing.
+
+import std.collections;
+import std.console;
+import std.files;
+import std.json;
+import std.texts;
+import std.threads;
+import shared.archives;
+import shared.patterns;
+import shared.programs;
+import shared.sha256;
+import shared.storage;
+
+string usage = """usage: crucio run --project tools --mode release-safe update-sdl
+
+It runs on Debian or Ubuntu, and needs CMake, GCC, curl and these packages:
+    sudo apt-get install cmake gcc curl libx11-dev libxext-dev libxrandr-dev libxcursor-dev libxi-dev libxfixes-dev \
+        libxss-dev libxtst-dev libxkbcommon-dev libwayland-dev wayland-protocols libdecor-0-dev libegl-dev \
+        libgl-dev libdbus-1-dev libudev-dev libasound2-dev libpulse-dev libpipewire-0.3-dev""";
+
+string version = "3.4.22";
+string checksum = "2cbd7913d7516da9b6b06701ef3b0b6f0aaba998d3ab8845c87cddd649ba30bd";
+
+/// Folders in 'src' for systems that the package does not support, and what is not part of the library.
+[]string leftOut = [
+    "3ds", "bsd", "dist", "documentation", "doxygen", "freebsd", "gdk", "haiku", "hidtest", "m4", "n3ds", "netbsd", "ngage", "openbsd",
+    "openvr", "pp_data_dump", "ps2", "psp", "qnx", "raspberry", "riscos", "subprojects", "test", "testgui", "udev", "vita", "vitagxm",
+    "vivante",
+];
+
+/// These belong to the C library and the compiler, which a Linux system always has together.
+[]string fromSystem = ["libc6-dev", "linux-libc-dev", "libgcc-", "libcrypt-dev"];
+
+string settingsStart = """// What SDL can use on Linux. 'update-sdl' in 'tools' wrote this with the help of CMake.
+#ifndef sdlSettingsForLinux
+#define sdlSettingsForLinux
+
+""";
+
+/// Not every Linux has these functions in its C library, and SDL has its own. The last one is only the
+/// guard of the header.
+[]string leftOutSettings = ["HAVE_STRLCPY", "HAVE_STRLCAT", "HAVE_WCSLCPY", "HAVE_WCSLCAT", "SDL_build_config_h_"];
+
+/// The settings of SDL for CMake that are off.
+[]string leftOutParts = ["SHARED", "TESTS", "TEST_LIBRARY", "EXAMPLES", "INSTALL_DOCS", "KMSDRM", "IBUS"];
+
+void main()
+{
+    _ = programs.argumentsOrUsage(usage, 0, 0);
+    val root = programs.repositoryFolder();
+    val package = storage.format("{root}/packages/sdl");
+    // The folder 'build' is not under version control.
+    val work = storage.format("{root}/tools/build/sdl");
+    programs.deleteFolder(work);
+    val source = downloadSource(work);
+    val build = storage.format("{work}/build");
+
+    val linux = configure(source, build);
+    val headers = headersOf(linux);
+    val generated = storage.format("{build}/wayland-generated-protocols");
+    programs.deleteFolder(storage.format("{package}/linux/wayland"));
+    copyFolder(generated, storage.format("{package}/linux/wayland"), .Everything);
+    writeSettings(build, package);
+    copyHeaders(headers, package);
+    copySource(source, package);
+    writeProject(source, generated, linux, package);
+    programs.deleteFolder(work);
+    console.printLine("SDL {version} is in {package}");
+}
+
+/// Unpacks the source of SDL, unchanged, and returns its folder.
+@escapes string downloadSource(string work)
+{
+    val file = storage.format("{work}/sdl.tar.gz");
+    programs.createFolders(work);
+    val address = storage.format("https://static.crates.io/crates/sdl3-src/sdl3-src-{version}.crate");
+    programs.run(["curl", "--fail", "--silent", "--show-error", "--location", "--retry", "3", "--output", file, address]);
+    val bytes = programs.readBytes(file);
+    if (sha256.checksumText(bytes) != checksum)
+    {
+        programs.stop("the downloaded archive is not the one that was expected");
+    }
+    val content = archives.readTarGz(bytes);
+    defer content.release();
+    for (path in content.paths())
+    {
+        if (texts.startsWith(path, "/") || texts.contains(storage.format("/{path}/"), "/../"))
+        {
+            programs.stop("the archive has the wrong path '{path}'");
+        }
+        val target = storage.format("{work}/source/{path}");
+        programs.createFolders(files.folderOf(target));
+        programs.writeBytes(target, content.read(path));
+    }
+    return storage.format("{work}/source/SDL");
+}
+
+/// A command from the list that CMake writes.
+struct Compilation
+{
+    @escapes string folder;
+    @escapes string command;
+    @escapes string file;
+}
+
+/// Lets CMake look at this system and make the files for Wayland. Returns how it would compile SDL.
+@escapes []Compilation configure(string source, string build)
+{
+    var command = storage.newList<string>();
+    storage.appendCopies(&var command, [
+        "cmake", "-S", source, "-B", build, "-DCMAKE_BUILD_TYPE=Release", "-DSDL_STATIC=ON", "-DCMAKE_EXPORT_COMPILE_COMMANDS=ON",
+    ]);
+    for (name in leftOutParts)
+    {
+        command.append(storage.format("-DSDL_{name}=OFF"));
+    }
+    _ = programs.runForOutput(command.takeItems());
+
+    val rulesPath = "CMakeFiles/SDL3-static.dir/build.make";
+    var generated = patterns.Pattern.create("""wayland-generated-protocols/[\w-]+\.[ch](?=:)""");
+    defer generated.release();
+    var made = storage.newSet<string>();
+    defer made.release();
+    for (match in generated.findAll(programs.readText(storage.format("{build}/{rulesPath}"))))
+    {
+        val name = storage.copyOf(match.group(0));
+        if (made.add(name))
+        {
+            _ = programs.runForOutput(["make", "-s", "-C", build, "-f", rulesPath, name]);
+        }
+    }
+
+    val document = json.readJson(programs.readText(storage.format("{build}/compile_commands.json"))) catch (_)
+        programs.stop("cannot read what CMake wrote");
+    defer document.release();
+    var result = storage.newList<Compilation>();
+    for (one in document.root().items())
+    {
+        val file = one.member("file").text() ?? "";
+        if (!texts.contains(file, "cmake_pch"))
+        {
+            result.append(Compilation
+            {
+                folder = storage.copyOf(one.member("directory").text() ?? ""),
+                command = storage.copyOf(one.member("command").text() ?? ""),
+                file = storage.copyOf(file),
+            });
+        }
+    }
+    return result.takeItems();
+}
+
+/// The arguments in a command, where quotes and a '\' work as in a shell.
+@escapes []string splitCommand(string command)
+{
+    var result = storage.newList<string>();
+    var current = storage.newText();
+    var isInside = false;
+    var ?char8 quote = null;
+    var usize position = 0;
+    while (position < command.length)
+    {
+        val letter = command[position];
+        position += 1;
+        if (letter == '\\' && quote != '\'' && position < command.length)
+        {
+            current.writeText(command[position..position + 1]);
+            position += 1;
+            isInside = true;
+        }
+        else if (quote == null && (letter == '"' || letter == '\''))
+        {
+            quote = letter;
+            isInside = true;
+        }
+        else if (quote == letter)
+        {
+            quote = null;
+        }
+        else if (quote == null && texts.isSpace(letter))
+        {
+            if (isInside)
+            {
+                result.append(replaceValue(&var current, storage.newText()).takeText());
+            }
+            isInside = false;
+        }
+        else
+        {
+            current.writeText([letter]);
+            isInside = true;
+        }
+    }
+    val last = current.takeText();
+    if (isInside)
+    {
+        result.append(last);
+    }
+    return result.takeItems();
+}
+
+/// The path without "." and "..".
+@escapes string normalPath(string path)
+{
+    var parts = storage.newList<string>();
+    for (part in texts.split(path, "/"))
+    {
+        if (part == ".." && !parts.isEmpty() && parts.items()[parts.count() - 1] != "..")
+        {
+            _ = parts.removeLast();
+        }
+        else if (part.length > 0 && part != ".")
+        {
+            parts.append(storage.copyOf(part));
+        }
+    }
+    var result = storage.newText();
+    result.writeText(if (texts.startsWith(path, "/")) "/" else "");
+    result.appendJoined(parts.takeItems(), "/");
+    return result.takeText();
+}
+
+/// The headers of the system that SDL needs, sorted.
+@escapes []string headersOf([]Compilation compilations)
+{
+    var results = storage.newList<string>();
+    for (_ in compilations)
+    {
+        results.append("");
+    }
+    val outputs = results.takeItems();
+    threads.runForEachIndex(compilations.length, void(usize i)
+    {
+        outputs[i] = headersOfFile(compilations[i]);
+    });
+    var headers = storage.newSet<string>();
+    defer headers.release();
+    for (output in outputs)
+    {
+        for (word in texts.splitWords(output))
+        {
+            if (texts.startsWith(word, "/usr/"))
+            {
+                _ = headers.add(normalPath(word));
+            }
+        }
+    }
+    return sorted(headers.items());
+}
+
+/// What GCC says about the files that a file needs, in the format of a makefile.
+@escapes string headersOfFile(Compilation compilation)
+{
+    var command = storage.newList<string>();
+    command.append("gcc");
+    command.append("-M");
+    for (i, argument in splitCommand(compilation.command))
+    {
+        if (argument == "-o")
+        {
+            break;
+        }
+        if (i > 0 && !texts.contains(argument, "cmake_pch") && argument != "-include" && argument != "-Winvalid-pch")
+        {
+            command.append(argument);
+        }
+    }
+    command.append(compilation.file);
+    return programs.runForOutput(command.takeItems(), compilation.folder);
+}
+
+/// The texts in order, without those that are there twice.
+@escapes []string sorted([]string items)
+{
+    var all = storage.newSet<string>();
+    defer all.release();
+    var list = storage.newList<string>();
+    for (item in items)
+    {
+        if (!all.contains(item))
+        {
+            val copy = storage.copyOf(item);
+            _ = all.add(copy);
+            list.append(copy);
+        }
+    }
+    val result = list.takeItems();
+    collections.sortItemsBy(result, bool(*string first, *string second) { return texts.comesBefore(*first, *second); });
+    return result;
+}
+
+// ------------------------------------------------------------ what goes into the package
+
+void writeSettings(string build, string package)
+{
+    var setting = patterns.Pattern.create("""#define (\w+)(\(.*\))? \S""");
+    defer setting.release();
+    // SDL sees by itself what the processor has.
+    var aboutProcessor = patterns.Pattern.create("""SDL_DISABLE_(NEON|LSX|LASX|SSE\w*|MMX|AVX\w*)$""");
+    defer aboutProcessor.release();
+    var lines = storage.newSet<string>();
+    defer lines.release();
+    for (line in texts.splitLines(programs.readText(storage.format("{build}/include-config-release/build_config/SDL_build_config.h"))))
+    {
+        val name = (setting.matchAt(line, 0) ?? continue).group(1);
+        if (collections.positionOfItem(leftOutSettings, name) == null && !aboutProcessor.matchesStart(name))
+        {
+            _ = lines.add(storage.copyOf(texts.trimSpacesAtEnd(line)));
+        }
+    }
+    // The names that input methods use are in 'linux/include/ibus.h', so its large headers are not needed.
+    _ = lines.add("#define HAVE_IBUS_IBUS_H 1");
+    _ = lines.add("#define SDL_USE_IME 1");
+    var text = storage.newText();
+    text.writeText(settingsStart);
+    text.appendJoined(lines.items(), "\n");
+    text.writeText("\n\n#endif\n");
+    programs.writeText(storage.format("{package}/settings/linux.h"), text.takeText());
+}
+
+/// Copies headers of the system, together with their licenses.
+void copyHeaders([]string headers, string package)
+{
+    val target = storage.format("{package}/linux/include");
+    val licenses = storage.format("{package}/linux/licenses");
+    for (*entry in entriesOf(target))
+    {
+        val old = storage.format("{target}/{entry.name}");
+        if (entry.isFolder)
+        {
+            programs.deleteFolder(old);
+        }
+        else if (entry.name != "ibus.h")
+        {
+            files.deleteFile(old) catch (problem)
+            {
+                programs.stop("cannot delete '{old}': {problem}");
+            };
+        }
+    }
+    programs.deleteFolder(licenses);
+
+    // Some are in a folder with a version, which programs are told about, or in one for the processor.
+    var folder = patterns.Pattern.create("""/usr/(include/(dbus-1\.0|libdecor-0|pipewire-0\.3|spa-0\.2)/|include/|lib/[^/]+/dbus-1\.0/include/)""");
+    defer folder.release();
+    var command = storage.newList<string>();
+    command.append("dpkg");
+    command.append("-S");
+    storage.appendCopies(&var command, headers);
+    for (line in texts.splitLines(programs.runForOutput(command.takeItems())))
+    {
+        val parts = texts.splitAtFirst(line, ": ") ?? continue;
+        val owner = (texts.splitAtFirst(parts.before, ":") ?? texts.SplitText { before = parts.before, after = "" }).before;
+        if (isFromSystem(owner))
+        {
+            continue;
+        }
+        val path = parts.after;
+        val start = folder.matchAt(path, 0);
+        val name = if (start != null) path[start.end()..] else path[1..];
+        if (files.exists(storage.format("{package}/linux/wayland/{name}")))
+        {
+            continue; // SDL's own is newer.
+        }
+        programs.copyFile(path, storage.format("{target}/{name}"));
+        programs.copyFile(storage.format("/usr/share/doc/{owner}/copyright"), storage.format("{licenses}/{owner}.txt"));
+    }
+}
+
+bool isFromSystem(string owner)
+{
+    for (start in fromSystem)
+    {
+        if (texts.startsWith(owner, start))
+        {
+            return true;
+        }
+    }
+    return false;
+}
+
+struct Entry
+{
+    @escapes string name;
+    bool isFolder;
+}
+
+@escapes []Entry entriesOf(string folder)
+{
+    val contents = files.readFolder(folder) catch (problem) programs.stop("cannot read the folder '{folder}': {problem}");
+    defer contents.release();
+    var entries = storage.newList<Entry>();
+    for (*entry in contents.entries())
+    {
+        entries.append(Entry { name = storage.copyOf(entry.name), isFolder = entry.kind == .Folder });
+    }
+    return entries.takeItems();
+}
+
+/// Which files of a folder are copied.
+enum CopyKind
+{
+    Everything,
+    /// The parts of SDL that Crucio compiles, for the systems that it supports.
+    Source,
+}
+
+void copyFolder(string source, string target, CopyKind kind)
+{
+    programs.createFolders(target);
+    for (*entry in entriesOf(source))
+    {
+        val name = entry.name;
+        val isWanted = switch (kind)
+        {
+            .Everything => true,
+            .Source => if (entry.isFolder) collections.positionOfItem(leftOut, name) == null else isSource(name),
+        };
+        val from = storage.format("{source}/{name}");
+        val to = storage.format("{target}/{name}");
+        if (isWanted && entry.isFolder)
+        {
+            copyFolder(from, to, kind);
+        }
+        else if (isWanted)
+        {
+            programs.copyFile(from, to);
+        }
+    }
+}
+
+bool isSource(string name)
+{
+    if (texts.startsWith(name, "vulkan") && texts.endsWith(name, ".hpp"))
+    {
+        return false;
+    }
+    return collections.positionOfItem(["c", "h", "m", "cpp", "hpp", "inc"], files.extensionOf(name)) != null;
+}
+
+void copySource(string source, string package)
+{
+    val target = storage.format("{package}/SDL");
+    programs.deleteFolder(target);
+    copyFolder(storage.format("{source}/src"), storage.format("{target}/src"), .Source);
+    copyFolder(storage.format("{source}/include"), storage.format("{target}/include"), .Source);
+    programs.copyFile(storage.format("{source}/LICENSE.txt"), storage.format("{target}/LICENSE.txt"));
+}
+
+// ------------------------------------------------------------ lists of files
+
+/// Writes the lists of files for all systems into 'project.cru'.
+void writeProject(string source, string generated, []Compilation linux, string package)
+{
+    val path = storage.format("{package}/project.cru");
+    var text = programs.readText(path);
+    text = withList(text, "windows", windowsFiles(source), "extra/gameInput.c");
+    text = withList(text, "mac", macFiles(source), null);
+
+    var names = storage.newList<string>();
+    for (*compilation in linux)
+    {
+        val file = compilation.file;
+        val isGenerated = texts.startsWith(file, storage.format("{generated}/"));
+        names.append(if (isGenerated) storage.format("linux/wayland/{files.fileNameOf(file)}") else storage.format("SDL/{file[source.length + 1..]}"));
+    }
+    text = withList(text, "linux", names.takeItems(), "SDL/src/core/linux/SDL_ibus.c"); // See 'writeSettings'.
+
+    var versionField = patterns.Pattern.create("""version = "[^"]+["]""");
+    defer versionField.release();
+    text = versionField.replaceAll(text, void(*patterns.Match _, *var texts.TextBuilder result) { result.append("version = \"{version}\""); });
+    programs.writeText(path, text);
+}
+
+/// Puts files into the list for a system, and leaves out those that are only for others. SDL's projects
+/// have such files as well, which are empty everywhere else.
+@escapes string withList(string text, string system, []string names, ?string addition)
+{
+    var wanted = storage.newList<string>();
+    for (name in names)
+    {
+        if (!hasFolderIn(name, leftOut))
+        {
+            wanted.append(storage.copyOf(name));
+        }
+    }
+    if (addition != null)
+    {
+        wanted.append(storage.copyOf(addition));
+    }
+    val list = wanted.takeItems();
+    collections.sortItemsBy(list, bool(*string first, *string second) { return texts.comesBefore(*first, *second); });
+
+    val start = storage.format("[]string {system}Files = [\n");
+    val before = texts.splitAtFirst(text, start) ?? programs.stop("'project.cru' has no place for the files of {system}");
+    val end = texts.positionOf(before.after, "];") ?? programs.stop("'project.cru' does not end the list of files of {system}");
+    var result = storage.newText();
+    result.append("{before.before}{start}");
+    for (name in list)
+    {
+        result.append("    \"{name}\",\n");
+    }
+    result.writeText(before.after[end..]);
+    return result.takeText();
+}
+
+/// Whether a part of the path is one of these.
+bool hasFolderIn(string path, []string folders)
+{
+    for (part in texts.split(path, "/"))
+    {
+        if (collections.positionOfItem(folders, part) != null)
+        {
+            return true;
+        }
+    }
+    return false;
+}
+
+/// The files in SDL's project for Visual Studio, without those in C++.
+@escapes []string windowsFiles(string source)
+{
+    var compiled = patterns.Pattern.create("""<ClCompile Include="([^"]+\.c)["]""");
+    defer compiled.release();
+    var result = storage.newList<string>();
+    for (match in compiled.findAll(programs.readText(storage.format("{source}/VisualC/SDL/SDL.vcxproj"))))
+    {
+        var name = storage.newText();
+        name.appendReplaced(match.group(1), "\\", "/");
+        val path = name.takeText();
+        if (!texts.endsWith(path, "/pch.c"))
+        {
+            // They start at the folder of the project.
+            val start = if (texts.startsWith(path, "../../")) "../../".length else 0;
+            result.append(storage.format("SDL/{path[start..]}"));
+        }
+    }
+    return result.takeItems();
+}
+
+/// The files in SDL's project for Xcode, without those for iPhones.
+@escapes []string macFiles(string source)
+{
+    val text = programs.readText(storage.format("{source}/Xcode/SDL/SDL.xcodeproj/project.pbxproj"));
+    // Each file and folder has a key, and folders list the keys of what is in them.
+    var folders = storage.newMap<string, string>();
+    defer folders.release();
+    var parents = storage.newMap<string, string>();
+    defer parents.release();
+    var paths = storage.newMap<string, string>();
+    defer paths.release();
+
+    var file = patterns.Pattern.create("""(\w{24}) /\*[^*]*\*/ = \{isa = PBXFileReference;[^}]*?path = ([^;]+);""");
+    defer file.release();
+    for (match in file.findAll(text))
+    {
+        paths.set(storage.copyOf(match.group(1)), storage.copyOf(withoutQuotes(match.group(2))));
+    }
+    var group = patterns.Pattern.create("""(\w{24})(?: /\*[^*]*\*/)? = \{\s*isa = PBXGroup;(.*?)\n\t\t\};""", patterns.PatternOptions { dotMatchesAll = true });
+    defer group.release();
+    var pathOfGroup = patterns.Pattern.create("""\bpath = ([^;]+);""");
+    defer pathOfGroup.release();
+    var children = patterns.Pattern.create("""children = \((.*?)\);""", patterns.PatternOptions { dotMatchesAll = true });
+    defer children.release();
+    var key = patterns.Pattern.create("""\w{24}""");
+    defer key.release();
+    for (match in group.findAll(text))
+    {
+        val own = storage.copyOf(match.group(1));
+        val body = match.group(2);
+        val path = pathOfGroup.find(body);
+        folders.set(own, if (path != null) storage.copyOf(withoutQuotes(path.group(1))) else "");
+        val inside = children.find(body) ?? programs.stop("a folder in the project for Xcode has no content");
+        for (child in key.findAll(inside.group(1)))
+        {
+            parents.set(storage.copyOf(child.group(0)), own);
+        }
+    }
+
+    var result = storage.newList<string>();
+    var use = patterns.Pattern.create("""in Sources \*/ = \{isa = PBXBuildFile; fileRef = (\w{24})""");
+    defer use.release();
+    for (match in use.findAll(text))
+    {
+        var current = match.group(1);
+        var path = paths.get(current) ?? continue;
+        if (!texts.endsWith(path, ".c") && !texts.endsWith(path, ".m"))
+        {
+            continue;
+        }
+        while (true)
+        {
+            current = parents.get(current) ?? break;
+            val folder = folders.get(current) ?? "";
+            path = storage.format("{folder}/{path}");
+        }
+        val whole = normalPath(storage.format("Xcode/SDL/{path}"));
+        if (!hasFolderIn(whole, ["ios", "uikit", "coremotion"]))
+        {
+            result.append(storage.format("SDL/{whole}"));
+        }
+    }
+    return result.takeItems();
+}
+
+string withoutQuotes(string text)
+{
+    return if (text.length > 1 && text[0] == '"' && text[text.length - 1] == '"') text[1..text.length - 1] else text;
+}
+
+test "arguments and paths"
+{
+    val parts = splitCommand("""gcc  -DNAME="a b" '-I x' c\ d ''""");
+    expect(parts.length == 5);
+    expect(parts[1] == "-DNAME=a b" && parts[2] == "-I x" && parts[3] == "c d" && parts[4] == "");
+    expect(normalPath("/usr/lib/gcc/../../include/./a.h") == "/usr/include/a.h");
+    expect(normalPath("Xcode/SDL/../../src/a.c") == "src/a.c");
+}

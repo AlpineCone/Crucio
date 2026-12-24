@@ -1,0 +1,374 @@
+// Reads 'docs/grammar.lark', which is in the format of Lark, a parser generator for Python.
+//
+// The rules come out in their simplest form: each one is a list of ways to write it, and each way is
+// a list of symbols. What stands in parentheses or before a '*' becomes a rule of its own.
+
+import std.collections;
+import std.texts;
+import shared.patterns;
+import shared.programs;
+import shared.storage;
+
+pub enum Symbol
+{
+    Rule(usize number),
+    Token(usize number),
+}
+
+pub struct Rule
+{
+    pub string name;
+    /// The ways to write it.
+    pub [][]Symbol ways = [];
+}
+
+/// Something that the text itself consists of. It has several patterns if one of them is enough, and
+/// the longest match counts.
+pub resource struct Token
+{
+    pub string name;
+    collections.List<patterns.Pattern> patterns;
+
+    /// Where the token ends that starts here, or null.
+    pub ?usize endFrom(*self, string text, usize start)
+    {
+        var ?usize longest = null;
+        for (*pattern in self.patterns.items())
+        {
+            val match = pattern.matchAt(text, start) ?? continue;
+            if (match.end() > start && match.end() > (longest ?? 0))
+            {
+                longest = match.end();
+            }
+        }
+        return longest;
+    }
+
+    void release(self)
+    {
+        self.patterns.releaseEach(void(patterns.Pattern pattern) { pattern.release(); });
+        _ = self.name;
+    }
+}
+
+pub resource struct Grammar
+{
+    pub collections.List<Rule> rules;
+    pub collections.List<Token> tokens;
+    /// Tokens that can stand everywhere, such as spaces.
+    pub collections.List<usize> ignored;
+    collections.Map<string, usize> ruleNumbers;
+    collections.Map<string, usize> tokenNumbers;
+
+    pub Self read(string text)
+    {
+        var grammar = Self
+        {
+            rules = storage.newList<Rule>(),
+            tokens = storage.newList<Token>(),
+            ignored = storage.newList<usize>(),
+            ruleNumbers = storage.newMap<string, usize>(),
+            tokenNumbers = storage.newMap<string, usize>(),
+        };
+        val words = splitWords(storage.copyOf(text));
+        var reader = Reader { words = words };
+        while (reader.position < words.length)
+        {
+            reader.readDefinition(&var grammar);
+        }
+        for (*rule in grammar.rules.items())
+        {
+            if (rule.ways.length == 0)
+            {
+                programs.stop("the grammar has no rule '{rule.name}'");
+            }
+        }
+        for (*token in grammar.tokens.items())
+        {
+            if (token.patterns.isEmpty())
+            {
+                programs.stop("the grammar has no token '{token.name}'");
+            }
+        }
+        return grammar;
+    }
+
+    /// The number of a rule that the grammar has to have.
+    pub usize ruleWithName(*self, string name)
+    {
+        return self.ruleNumbers.get(name) ?? programs.stop("the grammar has no rule '{name}'");
+    }
+
+    /// The number of a rule that may follow later.
+    usize numberOfRule(*var self, @escapes string name)
+    {
+        val known = self.ruleNumbers.get(name);
+        if (known != null)
+        {
+            return known;
+        }
+        self.ruleNumbers.set(name, self.rules.count());
+        return self.addRule(name, []);
+    }
+
+    usize addRule(*var self, @escapes string name, @escapes [][]Symbol ways)
+    {
+        self.rules.append(Rule { name = name, ways = ways });
+        return self.rules.count() - 1;
+    }
+
+    usize numberOfToken(*var self, @escapes string name)
+    {
+        val known = self.tokenNumbers.get(name);
+        if (known != null)
+        {
+            return known;
+        }
+        self.tokenNumbers.set(name, self.tokens.count());
+        self.tokens.append(Token { name = name, patterns = storage.newList<patterns.Pattern>() });
+        return self.tokens.count() - 1;
+    }
+
+    pub void release(self)
+    {
+        self.rules.release();
+        self.tokens.releaseEach(void(Token token) { token.release(); });
+        self.ignored.release();
+        self.ruleNumbers.release();
+        self.tokenNumbers.release();
+    }
+}
+
+/// The names, signs, texts in quotes and patterns between slashes, without comments.
+@escapes []string splitWords(@escapes string text)
+{
+    var word = patterns.Pattern.create(""""(?:[^"\\]|\\.)*"|//[^\n]*|/(?:[^/\\]|\\.)+/|->|%ignore|\w+|\S""");
+    defer word.release();
+    var words = storage.newList<string>();
+    for (match in word.findAll(text))
+    {
+        val found = text[match.start()..match.end()];
+        if (!texts.startsWith(found, "//"))
+        {
+            words.append(found);
+        }
+    }
+    return words.takeItems();
+}
+
+struct Reader
+{
+    @escapes []string words;
+    usize position = 0;
+
+    /// The word that is this far away, or an empty text at the end.
+    @escapes string peek(*self, usize distance = 0)
+    {
+        val index = self.position + distance;
+        return if (index < self.words.length) self.words[index] else "";
+    }
+
+    bool take(*var self, string wanted)
+    {
+        val isThere = self.peek() == wanted;
+        self.position += if (isThere) 1 else 0;
+        return isThere;
+    }
+
+    void require(*var self, string wanted)
+    {
+        if (!self.take(wanted))
+        {
+            programs.stop("the grammar should have '{wanted}' in place of '{self.peek()}'");
+        }
+    }
+
+    /// Whether another definition starts here, such as `name:` or `?name:`.
+    bool isAtDefinition(*self)
+    {
+        val nameAt = if (self.peek() == "?") cast<usize>(1) else 0;
+        return self.peek() == "" || self.peek() == "%ignore" || isName(self.peek(nameAt)) && self.peek(nameAt + 1) == ":";
+    }
+
+    void readDefinition(*var self, *var Grammar grammar)
+    {
+        if (self.take("%ignore"))
+        {
+            val word = self.peek();
+            grammar.ignored.append(grammar.numberOfToken(word));
+            self.position += 1;
+            if (!isName(word))
+            {
+                addPattern(grammar, grammar.numberOfToken(word), word);
+            }
+            return;
+        }
+        // Which rules are shown in the tree does not matter here.
+        _ = self.take("?");
+        val name = self.peek();
+        self.position += 1;
+        self.require(":");
+        if (isNameOfToken(name))
+        {
+            val number = grammar.numberOfToken(name);
+            addPattern(grammar, number, self.peek());
+            self.position += 1;
+            while (self.take("|"))
+            {
+                addPattern(grammar, number, self.peek());
+                self.position += 1;
+            }
+            if (!self.isAtDefinition())
+            {
+                programs.stop("the token '{name}' has more than patterns: '{self.peek()}'");
+            }
+            return;
+        }
+        val number = grammar.numberOfRule(name);
+        val ways = self.readWays(grammar);
+        if (!self.isAtDefinition())
+        {
+            programs.stop("the rule '{name}' has a '{self.peek()}' too much");
+        }
+        grammar.rules.mutableItems()[number].ways = ways;
+    }
+
+    @escapes [][]Symbol readWays(*var self, *var Grammar grammar)
+    {
+        var ways = storage.newList<[]Symbol>();
+        ways.append(self.readWay(grammar));
+        while (self.take("|"))
+        {
+            ways.append(self.readWay(grammar));
+        }
+        return ways.takeItems();
+    }
+
+    @escapes []Symbol readWay(*var self, *var Grammar grammar)
+    {
+        var symbols = storage.newList<Symbol>();
+        while (!self.isAtDefinition() && self.peek() != "|" && self.peek() != ")" && self.peek() != "]")
+        {
+            if (self.take("->"))
+            {
+                self.position += 1; // The name in the tree.
+                break;
+            }
+            symbols.append(self.readRepeated(grammar));
+        }
+        return symbols.takeItems();
+    }
+
+    Symbol readRepeated(*var self, *var Grammar grammar)
+    {
+        val one = self.readSymbol(grammar);
+        // The '?' of the next rule is not one of these.
+        if (self.isAtDefinition())
+        {
+            return one;
+        }
+        val isStar = self.take("*");
+        if (isStar || self.take("+"))
+        {
+            val number = grammar.addRule("repetition", []);
+            var ways = storage.newList<[]Symbol>();
+            ways.append(if (isStar) [] else listOf([one]));
+            ways.append(listOf([.Rule(number), one]));
+            grammar.rules.mutableItems()[number].ways = ways.takeItems();
+            return .Rule(number);
+        }
+        return if (self.take("?")) optional(grammar, listOf([one])) else one;
+    }
+
+    Symbol readSymbol(*var self, *var Grammar grammar)
+    {
+        if (self.take("("))
+        {
+            val ways = self.readWays(grammar);
+            self.require(")");
+            return .Rule(grammar.addRule("group", ways));
+        }
+        if (self.take("["))
+        {
+            var ways = storage.newList<[]Symbol>();
+            ways.append([]);
+            for (way in self.readWays(grammar))
+            {
+                ways.append(way);
+            }
+            self.require("]");
+            return .Rule(grammar.addRule("optional", ways.takeItems()));
+        }
+        val word = self.peek();
+        self.position += 1;
+        if (isName(word))
+        {
+            return if (isNameOfToken(word)) .Token(grammar.numberOfToken(word)) else .Rule(grammar.numberOfRule(word));
+        }
+        val number = grammar.numberOfToken(word);
+        if (grammar.tokens.items()[number].patterns.isEmpty())
+        {
+            addPattern(grammar, number, word);
+        }
+        return .Token(number);
+    }
+}
+
+Symbol optional(*var Grammar grammar, @escapes []Symbol symbols)
+{
+    var ways = storage.newList<[]Symbol>();
+    ways.append([]);
+    ways.append(symbols);
+    return .Rule(grammar.addRule("optional", ways.takeItems()));
+}
+
+@escapes []Symbol listOf([]Symbol symbols)
+{
+    var list = storage.newList<Symbol>();
+    list.appendAll(symbols);
+    return list.takeItems();
+}
+
+/// Adds a pattern between slashes or a text in quotes to a token.
+void addPattern(*var Grammar grammar, usize token, string word)
+{
+    if (word.length < 3 || word[0] != '/' && word[0] != '"')
+    {
+        programs.stop("the grammar should have a pattern or a text in place of '{word}'");
+    }
+    val inside = word[1..word.length - 1];
+    var pattern = storage.newText();
+    defer pattern.release();
+    if (word[0] == '/')
+    {
+        pattern.writeText(inside);
+    }
+    else
+    {
+        for (letter in inside)
+        {
+            // Letters with a '\' would mean something else.
+            pattern.writeText(if (isName([letter])) "" else "\\");
+            pattern.writeText([letter]);
+        }
+    }
+    grammar.tokens.mutableItems()[token].patterns.append(patterns.Pattern.create(pattern.text()));
+}
+
+bool isName(string word)
+{
+    return word.length > 0 && (texts.isAsciiLetter(word[0]) || word[0] == '_');
+}
+
+/// The names of tokens are in capital letters.
+bool isNameOfToken(string name)
+{
+    for (letter in name)
+    {
+        if (texts.isAsciiLetter(letter))
+        {
+            return letter <= 'Z';
+        }
+    }
+    return false;
+}
