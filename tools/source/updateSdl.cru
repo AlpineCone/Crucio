@@ -462,6 +462,7 @@ void writeProject(string source, string generated, []Compilation linux, string p
     var text = programs.readText(path);
     text = withList(text, "windows", windowsFiles(source), "extra/gameInput.c");
     text = withList(text, "mac", macFiles(source), null);
+    text = withList(text, "android", androidFiles(source), "extra/android.c");
 
     var names = storage.newList<string>();
     for (*compilation in linux)
@@ -612,6 +613,55 @@ bool hasFolderIn(string path, []string folders)
 string withoutQuotes(string text)
 {
     return if (text.length > 1 && text[0] == '"' && text[text.length - 1] == '"') text[1..text.length - 1] else text;
+}
+
+/// The files in SDL's makefile for Android, without those in C++.
+@escapes []string androidFiles(string source)
+{
+    val text = programs.readText(storage.format("{source}/Android.mk"));
+    val start = texts.positionOf(text, "LOCAL_SRC_FILES") ?? programs.stop("the makefile for Android has no files");
+    val end = texts.positionOf(text, "LOCAL_CFLAGS") ?? text.length;
+    var entry = patterns.Pattern.create("""\$\(LOCAL_PATH\)/(src/[^\s)]+)""");
+    defer entry.release();
+    var result = storage.newSet<string>();
+    defer result.release();
+    for (match in entry.findAll(text[start..end]))
+    {
+        val path = match.group(1);
+        val plain = if (texts.endsWith(path, ".arm")) path[..path.length - ".arm".length] else path;
+        if (texts.endsWith(plain, ".cpp"))
+        {
+            continue;
+        }
+        addMatches(&var result, source, "", plain);
+    }
+    return sorted(result.items());
+}
+
+/// Adds the files with paths like this one, where each part can have a '*' that stands for anything.
+void addMatches(*var collections.Set<string> result, string source, string folder, string rest)
+{
+    val whole = storage.format("{source}{folder}");
+    if (!files.isFolder(whole))
+    {
+        return; // The makefile still names some that are gone.
+    }
+    val parts = texts.splitAtFirst(rest, "/");
+    val name = if (parts != null) parts.before else rest;
+    val star = texts.splitAtFirst(name, "*");
+    for (*entry in entriesOf(whole))
+    {
+        val isMeant = if (star != null) texts.startsWith(entry.name, star.before) && texts.endsWith(entry.name, star.after) else entry.name == name;
+        val path = storage.format("{folder}/{entry.name}");
+        if (isMeant && parts != null)
+        {
+            addMatches(result, source, path, parts.after);
+        }
+        else if (isMeant)
+        {
+            _ = result.add(storage.format("SDL{path}"));
+        }
+    }
 }
 
 test "arguments and paths"

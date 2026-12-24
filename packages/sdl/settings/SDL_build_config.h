@@ -16,4 +16,10 @@
 #undef HAVE_GAMEINPUT_H
 #undef SDL_JOYSTICK_GAMEINPUT
 
+// Android itself knows gamepads. SDL's own way to them there is in C++, and asks players for Bluetooth.
+#ifdef SDL_PLATFORM_ANDROID
+#undef SDL_JOYSTICK_HIDAPI
+#define SDL_HIDAPI_DISABLED 1
+#endif
+
 #endif
