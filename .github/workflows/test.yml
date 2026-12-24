@@ -98,6 +98,14 @@ jobs:
       - name: Debugger
         if: "!cancelled() && steps.build.outcome == 'success'"
         run: $PYTHON tests/debugger.py $CRUCIO
+      - name: Tools
+        if: "!cancelled() && steps.build.outcome == 'success'"
+        run: $CRUCIO test --project tools
+      - name: Parser against the formal grammar
+        if: "!cancelled() && steps.build.outcome == 'success' && matrix.name == 'Linux with GCC'"
+        run: |
+          $CRUCIO run --project tools check-grammar
+          $CRUCIO run --project tools --mode release-safe compare-parsers build/parserTests 10000 ${{ github.run_number }}
       - name: Style of files
         if: "!cancelled() && steps.build.outcome == 'success'"
         run: $PYTHON tests/formats.py $CRUCIO
@@ -135,16 +143,11 @@ jobs:
         if: "!cancelled() && steps.build.outcome == 'success'"
         run: $PYTHON tests/fuzz.py $CRUCIO 60
 
-  grammar:
-    name: Parser against the formal grammar
+  syntax:
+    name: Compiler without LLVM
     runs-on: ubuntu-24.04
     timeout-minutes: 20
     steps:
       - uses: actions/checkout@v7
-      - uses: actions/setup-python@v7
-        with:
-          python-version: "3.12"
-      - run: pip install lark==1.3.1
-      - run: python tools/check_grammar.py
       - run: cmake -S . -B build -DCMAKE_BUILD_TYPE=Release && cmake --build build --parallel 4
-      - run: python tools/compare_parsers.py build/parserTests 10000 ${{ github.run_number }}
+      - run: ctest --test-dir build --output-on-failure

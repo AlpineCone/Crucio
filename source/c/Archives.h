@@ -17,11 +17,11 @@ struct PackedArchive {
     size_t size; ///< Of the archive, or a little more.
 };
 extern const PackedArchive packedClangHeaders;
-extern const PackedArchive packedLinux;   ///< See tools/pack_linux.py.
-extern const PackedArchive packedWindows; ///< See tools/pack_windows.py.
-extern const PackedArchive packedGlibc;   ///< See tools/pack_glibc.py.
-extern const PackedArchive packedAndroid; ///< See tools/pack_android.py.
-extern const PackedArchive packedMacos;   ///< See tools/pack_macos.py.
+extern const PackedArchive packedLinux;   ///< See tools/source/packLinux.cru.
+extern const PackedArchive packedWindows; ///< See tools/source/packWindows.cru.
+extern const PackedArchive packedGlibc;   ///< See tools/source/packGlibc.cru.
+extern const PackedArchive packedAndroid; ///< See tools/source/packAndroid.cru.
+extern const PackedArchive packedMacos;   ///< See tools/source/packMacos.cru.
 
 /// The names and contents of the files in an archive.
 using ArchiveFiles = std::vector<std::pair<std::string, llvm::StringRef>>;

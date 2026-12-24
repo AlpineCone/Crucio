@@ -1,0 +1,98 @@
+// Makes 'runtime/macos.tar.zst': the names of the functions and variables in the system library of
+// macOS, which is all that a linker needs to know about it. They come from the Zig project. Run this
+// to use a newer list. Nothing of Apple is in the archive except these names.
+
+import std.collections;
+import std.texts;
+import shared.archives;
+import shared.packing;
+import shared.patterns;
+import shared.programs;
+import shared.storage;
+
+string usage = "usage: crucio run --project tools pack-macos <empty folder for downloads>\n\nNeeds 'curl' and 'zstd'.";
+
+string address = "https://raw.githubusercontent.com/ziglang/zig/0.15.2/lib/libc/darwin/libSystem.tbd";
+
+/// The parts of the library that programs may use.
+[]string parts = [
+    "compiler_rt", "copyfile", "commonCrypto", "dispatch", "dyld", "keymgr", "macho", "removefile", "system_asl", "system_blocks", "system_c",
+    "system_info", "system_kernel", "system_m", "system_malloc", "system_notify", "system_platform", "system_pthread", "system_trace", "unwind",
+    "xpc",
+];
+
+/// How the list calls the processors in 'packing.processors'.
+[2]string targets = ["x86_64-macos", "arm64-macos"];
+
+void main()
+{
+    val folder = programs.argumentsOrUsage(usage, 1, 1)[0];
+    val list = texts.textFromBytes(packing.download(address, folder, "libSystem.tbd"));
+
+    var library = patterns.Pattern.create("""install-name: +'/usr/lib/system/lib(\w+)\.dylib'""");
+    defer library.release();
+    val matchesAll = patterns.PatternOptions { dotMatchesAll = true };
+    var group = patterns.Pattern.create("""- targets: +\[(.*?)\](.*?)(?=\n  - targets|\Z)""", matchesAll);
+    defer group.release();
+    var symbols = patterns.Pattern.create("""symbols: +\[(.*?)\]""", matchesAll);
+    defer symbols.release();
+
+    var files = archives.Files.create();
+    defer files.release();
+    for (i, processor in packing.processors)
+    {
+        var names = storage.newSet<string>();
+        defer names.release();
+        for (document in texts.split(list, "\n--- "))
+        {
+            val found = library.find(document) ?? continue;
+            if (collections.positionOfItem(parts, found.group(1)) == null)
+            {
+                continue;
+            }
+            for (part in group.findAll(document))
+            {
+                if (!isInList(part.group(1), targets[i]))
+                {
+                    continue;
+                }
+                for (match in symbols.findAll(part.group(2)))
+                {
+                    for (name in texts.split(match.group(1), ","))
+                    {
+                        _ = names.add(storage.copyOf(withoutQuotes(texts.trimSpaces(name))));
+                    }
+                }
+            }
+        }
+        files.add(storage.format("names/{processor}"), packing.sortedLines(&names));
+    }
+    packing.writeArchive(&files, "macos");
+}
+
+/// Whether one of the texts between the commas is this one.
+bool isInList(string list, string wanted)
+{
+    for (item in texts.split(list, ","))
+    {
+        if (texts.trimSpaces(item) == wanted)
+        {
+            return true;
+        }
+    }
+    return false;
+}
+
+string withoutQuotes(string text)
+{
+    var inside = text;
+    while (texts.startsWith(inside, "'"))
+    {
+        inside = inside[1..];
+    }
+    while (texts.endsWith(inside, "'"))
+    {
+        inside = inside[..inside.length - 1];
+    }
+    return inside;
+}

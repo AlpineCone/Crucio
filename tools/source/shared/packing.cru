@@ -1,0 +1,72 @@
+// What the tools that make the archives in 'runtime' have in common.
+
+import std.collections;
+import std.console;
+import std.files;
+import std.texts;
+import shared.archives;
+import shared.programs;
+import shared.sha256;
+import shared.storage;
+
+/// The processors that the archives are for, by the names in the compiler.
+pub [2]string processors = ["x86_64", "aarch64"];
+
+/// Downloads a file, if it is not in the folder already.
+@escapes pub []uint8 download(string address, string folder, string name)
+{
+    val path = storage.format("{folder}/{name}");
+    if (!files.exists(path))
+    {
+        programs.createFolders(files.folderOf(path));
+        // It gets its name at the end, so that half of a file does not count.
+        val unfinished = storage.format("{path}.part");
+        programs.run(["curl", "--fail", "--silent", "--show-error", "--location", "--retry", "3", "--output", unfinished, address]);
+        files.move(unfinished, path) catch (problem)
+        {
+            programs.stop("cannot write '{path}': {problem}");
+        };
+    }
+    return programs.readBytes(path);
+}
+
+/// The same, and makes sure that it is the expected file.
+@escapes pub []uint8 downloadChecked(string address, string folder, string name, string checksum)
+{
+    val bytes = download(address, folder, name);
+    val found = sha256.checksumText(bytes);
+    if (found != checksum)
+    {
+        programs.stop("'{name}' has the checksum {found}, and not {checksum}");
+    }
+    return bytes;
+}
+
+/// Packs the files into 'runtime/<name>.tar.zst'.
+pub void writeArchive(*archives.Files content, string name)
+{
+    val root = programs.repositoryFolder();
+    val target = storage.format("{root}/runtime/{name}.tar.zst");
+    val tar = archives.writeTar(content);
+    programs.runWithInput(["zstd", "-19", "--long=27", "--quiet", "--force", "-o", target], tar);
+    val information = files.informationAbout(target) catch (problem) programs.stop("cannot find '{target}': {problem}");
+    console.printLine("{content.paths().length} files, {tar.length} bytes, packed {information.size}");
+}
+
+/// Lines of text, sorted and with an end after each, as the bytes of a file.
+@escapes pub []uint8 sortedLines(*collections.Set<string> lines)
+{
+    var sorted = collections.List<string>.create();
+    defer sorted.release();
+    for (line in lines.items())
+    {
+        unsafe sorted.append(line); // This list does not live longer than the lines.
+    }
+    collections.sortItemsBy(sorted.mutableItems(), bool(*string first, *string second) { return texts.comesBefore(*first, *second); });
+    var result = storage.newText();
+    for (line in sorted.items())
+    {
+        result.append("{line}\n");
+    }
+    return texts.bytesOf(result.takeText());
+}

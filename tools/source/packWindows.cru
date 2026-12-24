@@ -1,0 +1,280 @@
+// Makes 'runtime/windows.tar.zst': the headers, the start-up code and the names in the DLLs of Windows,
+// all from mingw-w64, which `crucio` uses for Windows programs without Visual Studio. Run this to use a
+// newer version.
+//
+// Most of mingw-w64 is in the public domain, and the rest has licenses that allow this. They are in the
+// archive.
+
+import std.collections;
+import std.texts;
+import shared.archives;
+import shared.packing;
+import shared.patterns;
+import shared.programs;
+import shared.storage;
+
+string usage = "usage: crucio run --project tools --mode release-safe pack-windows <empty folder for downloads>\n\nNeeds 'curl', 'zstd' and 'cc'.";
+
+string version = "14.0.0";
+string checksum = "d71cc644cd5a37c337f2719f3e0c79d89e8d8d5fb9e2952a62d3fa23623dc137";
+
+/// How the makefile calls the processors in 'packing.processors'.
+[2]string endings = ["64", "arm64"];
+
+/// Most of these have only the numbers of interfaces, so they are compiled when a program asks for them.
+[]string otherLibraries = [
+    "uuid", "ws2_32", "dxguid", "dinput8", "ksuser", "dmoguids", "strmiids", "wmcodecdspuuid", "mfuuid", "sapi", "sensorsapi", "locationapi",
+    "portabledeviceguids", "taskschd", "wbemuuid", "shell32", "gdiplus", "windowscodecs", "amstrmid", "msxml6",
+];
+
+void main()
+{
+    val folder = programs.argumentsOrUsage(usage, 1, 1)[0];
+    val address = storage.format("https://codeload.github.com/mingw-w64/mingw-w64/tar.gz/refs/tags/v{version}");
+    val mingw = archives.readTarGz(packing.downloadChecked(address, folder, "mingw.tar.gz", checksum));
+    defer mingw.release();
+    var files = archives.Files.create();
+    defer files.release();
+    addHeaders(&var files, &mingw);
+    addSources(&var files, &mingw);
+    addNames(&var files, &mingw, folder);
+    packing.writeArchive(&files, "windows");
+}
+
+/// All headers end up in one folder.
+void addHeaders(*var archives.Files files, *archives.Files mingw)
+{
+    var header = patterns.Pattern.create("""mingw-w64-headers/(crt|include)/(?!wrl/)(.*\.(h|hxx|inl|c|h16))$""");
+    defer header.release();
+    for (path in mingw.paths())
+    {
+        if (texts.startsWith(path, "COPYING") || texts.startsWith(path, "DISCLAIMER"))
+        {
+            files.add(storage.copyOf(path), mingw.read(path));
+        }
+        val match = header.matchAt(path, 0) ?? continue;
+        files.add(storage.format("include/{match.group(2)}"), mingw.read(path));
+    }
+    // As its script for the configuration does it.
+    var first = storage.newText();
+    first.appendReplaced(mingw.readText("mingw-w64-headers/crt/_mingw.h.in"), "@DEFAULT_MSVCRT_VERSION@", "0xE00");
+    var second = storage.newText();
+    second.appendReplaced(first.takeText(), "@DEFAULT_WIN32_WINNT@", "0xa00");
+    files.addText("include/_mingw.h", second.takeText());
+}
+
+// ------------------------------------------------------------ source files
+
+/// The lists of source files in the makefile.
+struct Makefile
+{
+    string text;
+
+    /// Adds the files in a list and in the lists that it names. Each line has the name of the library in
+    /// front.
+    void addSources(*self, string list, string library, *collections.Set<string> own, *var collections.Set<string> lines)
+    {
+        val matchesLines = patterns.PatternOptions { hasLines = true };
+        var definition = patterns.Pattern.create(storage.format("""^{list} *\+?= *((?:.*\\\n)*.*)$"""), matchesLines);
+        defer definition.release();
+        var isThere = false;
+        for (match in definition.findAll(self.text))
+        {
+            isThere = true;
+            for (word in texts.splitWords(match.group(1)))
+            {
+                if (texts.startsWith(word, "$(") && texts.endsWith(word, ")"))
+                {
+                    self.addSources(word[2..word.length - 1], library, own, lines);
+                }
+                else if (texts.endsWith(word, ".c") || texts.endsWith(word, ".S"))
+                {
+                    // Those of the C library itself are compiled in another way.
+                    val name = if (own.contains(word)) "ucrt" else library;
+                    _ = lines.add(if (name.length > 0) storage.format("{name} {word}") else storage.copyOf(word));
+                }
+            }
+        }
+        if (!isThere)
+        {
+            programs.stop("the makefile of mingw-w64 has no '{list}'");
+        }
+    }
+}
+
+void addSources(*var archives.Files files, *archives.Files mingw)
+{
+    var otherBuild = patterns.Pattern.create("""^if ARM64EC$.*?^endif$""", patterns.PatternOptions { hasLines = true, dotMatchesAll = true });
+    defer otherBuild.release();
+    val makefile = Makefile
+    {
+        text = otherBuild.replaceAll(mingw.readText("mingw-w64-crt/Makefile.am"), void(*patterns.Match _, *var texts.TextBuilder _) {}),
+    };
+    val nothing = storage.newSet<string>();
+    defer nothing.release();
+    var waiting = storage.newList<string>();
+    defer waiting.release();
+    for (i, processor in packing.processors)
+    {
+        val ending = endings[i];
+        var own = storage.newSet<string>();
+        defer own.release();
+        makefile.addSources(storage.format("src_ucrtbase{ending}"), "", &nothing, &var own);
+        var lines = storage.newSet<string>();
+        defer lines.release();
+        for (group in ["libmingw32", "libmingwex", storage.format("libmingwex{ending}"), "intrincs", storage.format("intrincs{ending}"), storage.format("ucrtbase{ending}")])
+        {
+            makefile.addSources(storage.format("src_{group}"), "c", &own, &var lines);
+        }
+        for (group in otherLibraries)
+        {
+            makefile.addSources(storage.format("src_lib{group}"), group, &nothing, &var lines);
+        }
+        var text = storage.newText();
+        for (line in lines.items())
+        {
+            text.append("{line}\n");
+            waiting.append(storage.copyOf((texts.splitAtFirst(line, " ") ?? continue).after));
+        }
+        files.addText(storage.format("sources/{processor}"), text.takeText());
+    }
+
+    // With the headers that they need.
+    waiting.append("crt/crtexe.c");
+    waiting.append("crt/crtdll.c");
+    var include = patterns.Pattern.create("""^\s*#\s*include\s*["<]([^">]+)[">]""", patterns.PatternOptions { hasLines = true });
+    defer include.release();
+    while (true)
+    {
+        val name = storage.copyOf(waiting.removeLast() ?? break);
+        val target = storage.format("crt/{name}");
+        if (files.contains(target))
+        {
+            continue;
+        }
+        val source = storage.format("mingw-w64-crt/{name}");
+        files.add(target, mingw.read(source));
+        val folder = (texts.splitAtLast(name, "/") ?? texts.SplitText { before = "", after = name }).before;
+        for (match in include.findAll(mingw.readText(source)))
+        {
+            for (place in [folder, "include"])
+            {
+                val path = withoutSteps(storage.format("{place}/{match.group(1)}"));
+                if (mingw.contains(storage.format("mingw-w64-crt/{path}")))
+                {
+                    waiting.append(path);
+                    break;
+                }
+            }
+        }
+    }
+}
+
+/// The path without "folder/../".
+@escapes string withoutSteps(string path)
+{
+    var step = patterns.Pattern.create("""[^/]+/\.\./""");
+    defer step.release();
+    var result = storage.copyOf(path);
+    while (true)
+    {
+        val match = step.find(result) ?? return result;
+        result = storage.format("{result[..match.start()]}{result[match.end()..]}");
+    }
+}
+
+// ------------------------------------------------------------ names
+
+/// The names in each DLL, where the preprocessor chooses those for a processor.
+void addNames(*var archives.Files files, *archives.Files mingw, string folder)
+{
+    // `name@8` is only for 32 bits.
+    var decorated = patterns.Pattern.create("""^(\w+)@\d+""");
+    defer decorated.release();
+    for (i, processor in packing.processors)
+    {
+        val lists = findLists(mingw, endings[i]);
+        defer lists.release();
+        for (k, library in lists.keys())
+        {
+            if (!isWanted(library))
+            {
+                continue;
+            }
+            var result = storage.newText();
+            for (line in texts.splitLines(readList(mingw, lists.values()[k], processor, folder)))
+            {
+                val name = texts.trimSpacesAtEnd((texts.splitAtFirst(line, ";") ?? texts.SplitText { before = line, after = "" }).before);
+                val match = decorated.matchAt(name, 0);
+                val start = if (match != null) match.group(1) else "";
+                val rest = if (match != null) name[match.end()..] else name;
+                if (name.length > 0)
+                {
+                    result.append("{start}{rest}\n");
+                }
+            }
+            files.addText(storage.format("names/{processor}/{library}.def"), result.takeText());
+        }
+    }
+}
+
+/// The path of the list for each library. One for the processor goes before one for all.
+@escapes collections.Map<string, string> findLists(*archives.Files mingw, string ending)
+{
+    var paths = collections.List<string>.create();
+    defer paths.release();
+    for (path in mingw.paths())
+    {
+        unsafe paths.append(path); // This list does not live longer than the files.
+    }
+    collections.sortItemsBy(paths.mutableItems(), bool(*string first, *string second) { return texts.comesBefore(*first, *second); });
+
+    var lists = storage.newMap<string, string>();
+    for (folder in [storage.format("mingw-w64-crt/lib{ending}/"), "mingw-w64-crt/lib-common/"])
+    {
+        for (path in paths.items())
+        {
+            val plainPath = if (texts.endsWith(path, ".in")) path[..path.length - ".in".length] else path;
+            if (texts.startsWith(path, folder) && texts.endsWith(plainPath, ".def"))
+            {
+                val name = (texts.splitAtLast(plainPath, "/") ?? continue).after;
+                _ = lists.getOrAdd(storage.copyOf(name[..name.length - ".def".length]), storage.copyOf(path));
+            }
+        }
+    }
+    return lists;
+}
+
+bool isWanted(string library)
+{
+    for (start in ["msvcr", "msvcp", "api-ms-win-core", "ext-ms"])
+    {
+        if (texts.startsWith(library, start))
+        {
+            return false;
+        }
+    }
+    return !texts.contains(library, "_windowsapp");
+}
+
+@escapes string readList(*archives.Files mingw, string path, string processor, string folder)
+{
+    var text = mingw.readText(path);
+    if (!texts.endsWith(path, ".in"))
+    {
+        return text;
+    }
+    var include = patterns.Pattern.create("""^#include "(.*)"$""", patterns.PatternOptions { hasLines = true });
+    defer include.release();
+    while (include.find(text) != null)
+    {
+        text = include.replaceAll(text, void(*patterns.Match match, *var texts.TextBuilder result)
+        {
+            val own = storage.format("mingw-w64-crt/def-include/{match.group(1)}");
+            result.writeText(mingw.readText(if (mingw.contains(own)) own else storage.format("mingw-w64-crt/lib-common/{match.group(1)}")));
+        });
+    }
+    val file = storage.format("{folder}/names.def");
+    programs.writeText(file, text);
+    return programs.runForOutput(["cc", "-E", "-P", "-undef", "-w", "-x", "assembler-with-cpp", storage.format("-D__{processor}__"), file]);
+}

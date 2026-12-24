@@ -2,7 +2,7 @@
 //
 // parserTests --verdicts statements reads code from standard input, one case per
 // line, and prints 1 for each that parses and 0 for each that does not. With
-// `start` in place of `statements`, the lines are declarations. tools/compare_parsers.py uses it.
+// `start` in place of `statements`, the lines are declarations. compare-parsers in tools uses it.
 
 #include "syntax/Parser.h"
 

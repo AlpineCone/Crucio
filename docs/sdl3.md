@@ -231,4 +231,4 @@ Project project = Project
 - `loadsLibraries` says that SDL loads parts of the desktop while the program runs, such as Wayland or X11. Programs for Linux then use the C library of the system.
 - `libraries` and `frameworks` are parts of the system that exist on every computer with it.
 
-The source of SDL is unchanged. The folder `settings` has what CMake would find out about each system, and `linux` has the headers of X11, Wayland and others, so nobody has to install those. `tools/update_sdl.py` puts a newer version of SDL into the package.
+The source of SDL is unchanged. The folder `settings` has what CMake would find out about each system, and `linux` has the headers of X11, Wayland and others, so nobody has to install those. `crucio run --project tools --mode release-safe update-sdl` puts a newer version of SDL into the package.
