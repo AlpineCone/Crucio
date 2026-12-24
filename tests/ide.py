@@ -45,7 +45,7 @@ def main():
         subprocess.run([compiler, "create", "--kind", "static-library", folder / "numbers"], check=True, stdout=subprocess.DEVNULL)
         picture = folder / "window.bmp"
         environment = dict(os.environ, SDL_VIDEODRIVER="dummy", CRUCIO=str(compiler))
-        subprocess.run([program, "--picture", picture, folder / "hello", folder / "numbers"], env=environment, check=True, timeout=60)
+        subprocess.run([program, "--picture", picture, folder / "numbers", folder / "hello"], env=environment, check=True, timeout=60)
         width, height, counts = colors(picture)
         if len(sys.argv) > 2:
             pathlib.Path(sys.argv[2]).parent.mkdir(parents=True, exist_ok=True)

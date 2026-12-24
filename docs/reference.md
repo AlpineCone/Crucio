@@ -1165,6 +1165,8 @@ Larger programs are projects. `crucio create game` makes one:
 | `build` | Everything that is made, such as `build/debug/game` |
 | `project.lock` | The exact versions of its packages, if it has any |
 
+With `--kind static-library` or `--kind shared-library`, it makes a library, which other projects can import by its name.
+
 Below that folder, `crucio build`, `crucio run`, `crucio test` and `crucio check` need no files. `crucio build first second` builds only these outputs, and `crucio run first` starts that program.
 
 ```crucio
@@ -1182,8 +1184,6 @@ Project project = Project
     targets = ["x86_64-linux", "x86_64-windows"],
 };
 ```
-
-With `--kind static-library` or `--kind shared-library`, it makes a library, which other projects can import by its name.
 
 - The file has only values, one of which is called `project`. `Project`, `Output`, `OutputKind` and `Dependency` are known there without an import, and `library/std/projects.cru` describes all their fields.
 - Conditions on `target` are allowed. Calls and imports are not, so opening a project never runs its code.
