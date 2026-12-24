@@ -730,7 +730,7 @@ comptime for (field in typeInfo<T>().fields)
 - `comptime if` drops the branch that is not taken. It must parse, and its names are not checked. If the branch that is taken leaves the block, the rest of the block is dropped as well.
 - `comptime for` repeats its body for each element of a range, array or slice. The element is a constant, so the body can use other types each time. `break` and `continue` do not work in it.
 - The sizes, layouts and arithmetic are those of the target, so building for another system gives the same result.
-- There is no access to the network, clock, environment or files, except `embed("path")` for files inside the project. A step limit stops endless loops, and `@stepLimit(n)` raises it.
+- There is no access to the network, clock, environment or files, except `embed("path")` for files inside the project. The path starts at the folder of the first file, and in a package at its source folder. A step limit stops endless loops, and `@stepLimit(n)` raises it.
 
 | Function | Gives |
 | --- | --- |
@@ -1080,7 +1080,7 @@ pub extern "C" int32 crucioAdd(int32 a, int32 b)
 - Vector types such as `__m128` are the vectors of 2.3. The intrinsics that are functions can be called. Those that are macros cannot.
 - A bit-field is a field like others, except that it has no address. Storing a number that does not fit in its bits stops the program in the modes with checks.
 - Function-like macros, bit-field addresses and inline assembly are not imported. Using such a name gives an error that says why.
-- C++ headers are not read in the first version, except for what they declare as `extern "C"`. `.c` and `.cpp` files can be compiled into the same program.
+- C++ headers are not read in the first version, except for what they declare as `extern "C"`. `.c`, `.cpp` and `.m` files can be compiled into the same program.
 
 | C | Crucio |
 | --- | --- |
@@ -1187,7 +1187,9 @@ Project project = Project
 - Conditions on `target` are allowed. Calls and imports are not, so opening a project never runs its code.
 - Paths start at the folder of the project. A project without `outputs` builds one program that has its name. A program starts with `source/main.cru`, and everything else with a file that has the name of the output, unless `source` says otherwise.
 - With `targets`, one command builds the outputs for all of them. They go to `build/x86_64-linux/debug` and similar then.
-- `files` can be C and C++ files, object files and libraries.
+- `files` can be C, C++ and Objective-C files, object files and libraries.
+- C files are compiled on all processors at once. The results stay in the user's folder for such files, for all projects, until a file that went into them changes or nobody used them for 30 days. Warnings about C files of packages are not shown.
+- Objective-C files (`.m`, and `.mm` together with C++) are compiled with automatic reference counting. They need Apple's headers, and `libraries = ["objc"]`.
 - `frameworks = ["Cocoa"]` links frameworks of macOS, for the project or for one output. Other systems skip them.
 - An output with `hasConsole = false` does not open a console on Windows. That is for programs with windows of their own.
 
@@ -1230,12 +1232,14 @@ The first targets are `x86_64` and `aarch64`, each for `linux`, `macos` and `win
 | Target | What programs are linked with | What they need where they run |
 |---|---|---|
 | Linux | musl, inside of the program | nothing, any Linux works |
+| Linux, for shared libraries and with `loadsLibraries` | the names in glibc 2.31 | a Linux with glibc from 2020 or newer |
 | Windows | mingw-w64 | Windows 10 or newer |
 | macOS | the names in the library of the system | macOS 12 or newer |
 
 - The compiler compiles musl and mingw-w64 itself the first time they are needed, which takes a few seconds, and keeps the result in the user's folder for such files.
 - C files and `import c` work the same way for Linux and Windows, with the headers of musl and mingw-w64. For macOS they need Apple's headers, whose license does not allow shipping them.
-- `--sysroot` says where the headers and libraries of a system are, to use those instead. C++ files always need the C++ library of a system, and so does a shared library for Linux.
+- `--sysroot` says where the headers and libraries of a system are, to use those instead. C++ files always need the C++ library of a system.
+- Musl is inside of the program, so such a program cannot load libraries of the system while it runs. Code that does so, as SDL does for windows and sound, says `loadsLibraries = true` in its `project.cru`, or `--loads-libraries` without one. This holds for every program that uses the package. The program then uses the glibc of the system where it runs. It comes out the same on every computer that builds it, unless it has C++ files or needs other libraries of the system.
 - Files of a program can also be assembly: `.s`, or `.S` with the preprocessor of C.
 - `crucio run` for another target stops after building, unless `--runner` names an emulator. `crucio test` needs one. Longer names of targets, such as `aarch64-unknown-linux-musl`, work as well.
 

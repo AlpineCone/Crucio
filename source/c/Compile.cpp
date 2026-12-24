@@ -9,6 +9,8 @@
 #include <clang/Frontend/CompilerInstance.h>
 #include <clang/Frontend/FrontendActions.h>
 #include <clang/Frontend/TextDiagnosticPrinter.h>
+#include <clang/Frontend/Utils.h>
+#include <llvm/ADT/ScopeExit.h>
 #include <llvm/IR/LLVMContext.h>
 #include <llvm/IR/Module.h>
 #include <llvm/Support/MemoryBuffer.h>
@@ -20,7 +22,12 @@ namespace crucio {
 
 bool isCppSource(const std::string& path) {
     const llvm::StringRef ending = llvm::sys::path::extension(path);
-    return ending == ".cpp" || ending == ".cc" || ending == ".cxx";
+    return ending == ".cpp" || ending == ".cc" || ending == ".cxx" || ending == ".mm";
+}
+
+bool isObjectiveC(const std::string& path) {
+    const llvm::StringRef ending = llvm::sys::path::extension(path);
+    return ending == ".m" || ending == ".mm";
 }
 
 bool isAssembly(const std::string& path) {
@@ -29,13 +36,9 @@ bool isAssembly(const std::string& path) {
 }
 
 bool isCSource(const std::string& path) {
-    return llvm::sys::path::extension(path) == ".c" || isCppSource(path) || isAssembly(path);
+    return llvm::sys::path::extension(path) == ".c" || isCppSource(path) || isObjectiveC(path) || isAssembly(path);
 }
 
-namespace {
-
-/// Makes an object file out of assembly. `text` has gone through the
-/// preprocessor.
 bool assemble(const std::string& text, const std::string& name, const std::string& triple, const std::string& output, std::string& messages) {
     TargetOptions options;
     options.triple = triple;
@@ -51,14 +54,27 @@ bool assemble(const std::string& text, const std::string& name, const std::strin
     return writeObject(module, *target, output, messages);
 }
 
+namespace {
+
+/// Finds out which files Clang reads, those of the system included.
+class ReadFiles : public clang::DependencyCollector {
+public:
+    bool needSystemDependencies() override { return true; }
+};
+
 /// Compiles `source`, which may be one of `extraFiles` in the virtual folder.
+/// `readFiles` gets the paths of all files that were read for that.
 bool compileFile(const std::string& source, const COptions& options, const std::vector<std::string>& flags,
                  const std::string& output, std::string& messages,
-                 const std::vector<std::pair<std::string, std::string>>& extraFiles = {}) {
+                 const std::vector<std::pair<std::string, std::string>>& extraFiles = {},
+                 std::vector<std::string>* readFiles = nullptr) {
     std::vector<std::string> arguments = clangCommand(options);
     arguments.insert(arguments.end(), flags.begin(), flags.end());
     if (isCppSource(source)) {
         arguments.push_back("-std=c++23"); // The default is older for Windows.
+    }
+    if (isObjectiveC(source) && llvm::Triple(options.triple).isOSDarwin()) {
+        arguments.push_back("-fobjc-arc"); // Xcode does the same for new projects.
     }
     if (isAssembly(source)) {
         arguments.insert(arguments.end(), {"-E", "-P", "-x", "assembler-with-cpp", source});
@@ -82,6 +98,9 @@ bool compileFile(const std::string& source, const COptions& options, const std::
             stream << "cannot read '" << source << "'\n";
             return false;
         }
+        if (readFiles != nullptr) {
+            readFiles->push_back(source);
+        }
         return assemble((*text)->getBuffer().str(), source, options.triple, output, messages);
     }
     clang::driver::Driver driver(arguments[0], options.triple, *diagnostics, "crucio", files);
@@ -103,6 +122,15 @@ bool compileFile(const std::string& source, const COptions& options, const std::
         clang::CompilerInstance compiler(std::move(invocation));
         compiler.setVirtualFileSystem(files);
         compiler.createDiagnostics(&printer, false);
+        const auto seen = std::make_shared<ReadFiles>();
+        if (readFiles != nullptr) {
+            compiler.addDependencyCollector(seen);
+        }
+        const llvm::scope_exit report([&] {
+            if (readFiles != nullptr) {
+                readFiles->insert(readFiles->end(), seen->getDependencies().begin(), seen->getDependencies().end());
+            }
+        });
         if (isAssembly(source)) {
             compiler.getFrontendOpts().OutputFile = output;
             clang::PrintPreprocessedAction print;
@@ -135,8 +163,10 @@ bool compileInternal(const std::string& source, const COptions& options, const s
     return compileFile(std::string(virtualFolder) + "/" + source, options, flags, output, messages);
 }
 
-bool compileC(const std::string& source, const COptions& options, const TargetOptions& target,
-              const std::string& output, std::string& messages) {
+namespace {
+
+/// The flags for Clang that depend on what is built.
+std::vector<std::string> flagsFor(const COptions& options, const TargetOptions& target) {
     std::vector<std::string> flags;
     switch (target.mode) {
     case BuildMode::Debug: flags = {"-O0", "-g"}; break;
@@ -155,7 +185,25 @@ bool compileC(const std::string& source, const COptions& options, const TargetOp
     if (target.kind == OutputKind::SharedLibrary) {
         flags.push_back("-fvisibility=hidden");
     }
-    return compileFile(source, options, flags, output, messages);
+    return flags;
+}
+
+} // namespace
+
+std::vector<std::string> commandForC(const COptions& options, const TargetOptions& target) {
+    std::vector<std::string> command = clangCommand(options);
+    const std::vector<std::string> flags = flagsFor(options, target);
+    command.insert(command.end(), flags.begin(), flags.end());
+    return command;
+}
+
+bool compileC(const std::string& source, bool isQuiet, const COptions& options, const TargetOptions& target,
+              const std::string& output, std::string& messages, std::vector<std::string>& readFiles) {
+    std::vector<std::string> flags = flagsFor(options, target);
+    if (isQuiet) {
+        flags.push_back("-w");
+    }
+    return compileFile(source, options, flags, output, messages, {}, &readFiles);
 }
 
 bool compileRuntime(const COptions& options, const std::string& output, std::string& messages) {

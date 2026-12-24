@@ -6,6 +6,7 @@
 #include <deque>
 #include <filesystem>
 #include <optional>
+#include <set>
 #include <string>
 #include <vector>
 
@@ -42,6 +43,7 @@ struct Project {
     std::vector<std::string> frameworks;
     std::vector<std::string> includeFolders;
     std::vector<std::string> definitions;
+    bool loadsLibraries = false;
 };
 
 /// The folder with `project.cru` that a folder belongs to, if there is one.
@@ -56,10 +58,12 @@ struct ProjectGraph {
     std::deque<Package> packages; ///< The first one is the project.
     // Those of the project and of all packages.
     std::vector<std::string> files;
+    std::set<std::string> packageFiles; ///< Those of `files` that belong to packages.
     std::vector<std::string> libraries;
     std::vector<std::string> frameworks;
     std::vector<std::string> includeFolders;
     std::vector<std::string> definitions;
+    bool loadsLibraries = false; ///< Whether any of them does.
 };
 
 /// Reads a project, gets the packages it needs, and checks them against

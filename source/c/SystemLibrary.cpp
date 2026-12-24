@@ -21,6 +21,7 @@
 #include <atomic>
 #include <iostream>
 #include <mutex>
+#include <set>
 #include <vector>
 
 namespace crucio {
@@ -29,7 +30,7 @@ namespace {
 
 /// Changes whenever the same sources are compiled in another way, so that old
 /// results are not used again.
-constexpr llvm::StringRef recipe = "4 " LLVM_VERSION_STRING;
+constexpr llvm::StringRef recipe = "5 " LLVM_VERSION_STRING;
 
 /// A file to compile, and its name in the end.
 struct Source {
@@ -112,6 +113,20 @@ std::vector<Source> linuxSources(const std::string& processor, const std::vector
     return sources;
 }
 
+/// What is in a program besides glibc, which is a part of the system.
+std::vector<Source> glibcSources(const std::string& processor, const std::vector<std::string>& common) {
+    std::vector<Source> sources;
+    addBuiltins(processor, common, sources);
+    std::vector<std::string> flags = common;
+    flags.insert(flags.end(), {"-fno-builtin", "-fvisibility=hidden"});
+    sources.push_back({"glibc/runtime.c", "glibc.o", flags});
+    flags.emplace_back("-DSTART_PROGRAM");
+    sources.push_back({"glibc/runtime.c", "start.o", flags});
+    flags.back() = "-DSTART_LIBRARY";
+    sources.push_back({"glibc/runtime.c", "startLibrary.o", flags});
+    return sources;
+}
+
 /// The files of mingw-w64 for a library, which is `c` or has a name for programs.
 std::vector<Source> windowsSources(const std::string& processor, const std::vector<std::string>& common, llvm::StringRef library) {
     std::vector<Source> sources;
@@ -183,6 +198,9 @@ std::vector<Source> sourcesOf(const llvm::Triple& triple, llvm::StringRef librar
     }
     if (triple.isAArch64()) {
         common.emplace_back("-mno-outline-atomics");
+    }
+    if (triple.isOSLinux() && !triple.isMusl()) {
+        return glibcSources(processorOf(triple), common);
     }
     return triple.isOSLinux() ? linuxSources(processorOf(triple), common) : windowsSources(processorOf(triple), common, library);
 }
@@ -268,15 +286,71 @@ bool describeMacos(const std::string& folder, const llvm::Triple& triple, std::s
     return true;
 }
 
+/// Makes shared libraries that have the same names in them as those of glibc and
+/// nothing else. A program that is linked with them asks for the real ones when it starts.
+bool makeGlibc(const std::string& folder, const llvm::Triple& triple, std::string& problem) {
+    const std::string start = "names/" + processorOf(triple) + "/";
+    for (const auto& [path, names] : glibcFiles()) {
+        llvm::StringRef library(path);
+        if (!library.consume_front(start)) {
+            continue;
+        }
+        std::string text;
+        std::set<llvm::StringRef> versions;
+        llvm::SmallVector<llvm::StringRef> lines;
+        names.split(lines, '\n', -1, false);
+        for (size_t i = 0; i < lines.size(); ++i) {
+            // A name, the version that programs get, and the size if it is a variable.
+            llvm::SmallVector<llvm::StringRef, 3> parts;
+            lines[i].split(parts, ' ');
+            versions.insert(parts[1]);
+            const std::string own = "symbol" + std::to_string(i);
+            const bool isVariable = parts.size() > 2;
+            text += (isVariable ? ".data\n" : ".text\n") + (".balign 16\n.globl " + own + "\n.type " + own) +
+                    (isVariable ? ", %object\n.size " + own + ", " + parts[2].str() + "\n" : ", %function\n") + ".symver " + own + ", " +
+                    parts[0].str() + "@@GLIBC_" + parts[1].str() + ", remove\n" + own + ": .zero " + (isVariable ? parts[2].str() : "8") + "\n";
+        }
+        const std::string place = folder + "/" + library.str();
+        std::error_code failure;
+        llvm::raw_fd_ostream script(place + ".map", failure);
+        if (failure) {
+            problem = "cannot write to '" + folder + "': " + failure.message();
+            return false;
+        }
+        for (const llvm::StringRef version : versions) {
+            script << "GLIBC_" << version << " { };\n";
+        }
+        script.close();
+        if (!assemble(text, library.str(), triple.str(), place + ".o", problem) ||
+            !linkNames(place + ".o", place + ".map", glibcName(library, triple), folder + "/lib" + library.str() + ".so", problem)) {
+            return false;
+        }
+        llvm::sys::fs::remove(place + ".o");
+        llvm::sys::fs::remove(place + ".map");
+    }
+    return true;
+}
+
 } // namespace
+
+std::string glibcName(llvm::StringRef library, const llvm::Triple& triple) {
+    if (library == "ld") {
+        return triple.isAArch64() ? "ld-linux-aarch64.so.1" : "ld-linux-x86-64.so.2";
+    }
+    return "lib" + library.str() + (library == "c" || library == "m" ? ".so.6" : library == "dl" || library == "resolv" ? ".so.2" : library == "pthread" ? ".so.0" : ".so.1");
+}
+
+bool isPartOfGlibc(llvm::StringRef library) { return llvm::is_contained({"m", "c", "pthread", "dl", "rt", "util", "resolv"}, library); }
 
 bool hasOwnLibrary(const llvm::Triple& triple) {
     return (triple.isOSLinux() || triple.isOSWindows() || triple.isMacOSX()) && triple.isArch64Bit() && (triple.isX86() || triple.isAArch64());
 }
 
 bool findSystemLibrary(const llvm::Triple& triple, std::string& result, std::string& problem) {
-    std::string all = recipe.str() + linuxRuntime;
-    const std::vector<PackedArchive> parts = triple.isOSLinux()  ? std::vector{packedLinux}
+    const bool isGlibc = triple.isOSLinux() && !triple.isMusl();
+    std::string all = recipe.str() + linuxRuntime + (isGlibc ? glibcRuntime : "");
+    const std::vector<PackedArchive> parts = isGlibc             ? std::vector{packedLinux, packedGlibc}
+                                             : triple.isOSLinux() ? std::vector{packedLinux}
                                              : triple.isMacOSX() ? std::vector{packedMacos}
                                                                  : std::vector{packedLinux, packedWindows};
     for (const PackedArchive& part : parts) {
@@ -285,7 +359,7 @@ bool findSystemLibrary(const llvm::Triple& triple, std::string& result, std::str
         all += llvm::utohexstr(hash.high64) + llvm::utohexstr(hash.low64);
     }
     const std::string id = llvm::utohexstr(llvm::xxh3_64bits(all), true, 16);
-    const std::string system = triple.isOSLinux() ? "linux" : triple.isMacOSX() ? "macos" : "windows";
+    const std::string system = isGlibc ? "glibc" : triple.isOSLinux() ? "linux" : triple.isMacOSX() ? "macos" : "windows";
 
     llvm::SmallString<128> folder;
     if (!llvm::sys::path::cache_directory(folder)) {
@@ -300,9 +374,9 @@ bool findSystemLibrary(const llvm::Triple& triple, std::string& result, std::str
     if (triple.isMacOSX()) {
         return makeFolder(result, problem, [&](const std::string& unfinished) { return describeMacos(unfinished, triple, problem); });
     }
-    std::cerr << "compiling the system library for " << system << " on " << processorOf(triple) << ", which happens only once\n";
+    std::cerr << "compiling the system library for " << (isGlibc ? "linux" : system) << " on " << processorOf(triple) << ", which happens only once\n";
     return makeFolder(result, problem, [&](const std::string& unfinished) {
-        return makeLibrary(sourcesOf(triple, "c"), unfinished, triple, problem);
+        return makeLibrary(sourcesOf(triple, "c"), unfinished, triple, problem) && (!isGlibc || makeGlibc(unfinished, triple, problem));
     });
 }
 

@@ -209,6 +209,11 @@ std::shared_ptr<View> Workspace::check(const Entry& entry, const std::map<std::s
         options.package = &entry.project->packages.front();
         options.includePaths = entry.project->includeFolders;
         options.defines = entry.project->definitions;
+        if (entry.project->loadsLibraries) {
+            options.loadsLibraries = true;
+            options.libraries = entry.project->libraries;
+            chooseLibrary(options);
+        }
     }
     if (!entry.text.empty()) {
         view->made = entry.source;

@@ -2050,7 +2050,7 @@ void main()
 
 ### C files in the program
 
-The compiler contains Clang, so a project can have C and C++ files: `files = ["c/sound.c"]`, or `crucio run sound.c main.cru` without a project. Libraries work in the same way, as `files = ["external/libSDL3.a"]` for one that becomes a part of the program, and `libraries = ["m"]` for one of the system. [Using SDL3](sdl3.md) goes through all steps with a real library.
+The compiler contains Clang, so a project can have C, C++ and Objective-C files: `files = ["c/sound.c"]`, or `crucio run sound.c main.cru` without a project. Libraries work in the same way, as `files = ["external/libSDL3.a"]` for one that becomes a part of the program, and `libraries = ["m"]` for one of the system. [Using SDL3](sdl3.md) goes through all steps with a real library.
 
 C++ headers cannot be read yet. Give C++ code a few functions with `extern "C"`, and declare those in a C header.
 

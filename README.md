@@ -52,7 +52,7 @@ seahorses  1  (a long word)
 - **Safe by default.** Pointers cannot outlive what they point to, `null` has to be checked, resources have to be released, and errors cannot be overlooked. The compiler finds all of this. Indexes and arithmetic are checked while the program runs. What cannot be checked stands after the word `unsafe`.
 - **Nothing hidden.** There are no exceptions, no hidden allocations, no implicit copies of resources and no overloading. What a line costs is visible in the line.
 - **Modern where it counts.** Generics with interfaces, enums with data, `switch` that knows all cases, optionals, inline functions, values inside of texts, vectors, and ordinary functions that run while compiling.
-- **C without bindings.** `import c "SDL3/SDL.h" as sdl;` is all it takes. C and C++ files can be part of a project, and Crucio libraries come with a C header.
+- **C without bindings.** `import c "SDL3/SDL.h" as sdl;` is all it takes. C, C++ and Objective-C files can be part of a project, and Crucio libraries come with a C header.
 - **Everything in one file.** The compiler, linker, formatter, test runner, documentation generator, package manager and language server are one executable that needs nothing else.
 - **Builds for everywhere from anywhere.** Linux, Windows and macOS, on x86-64 and ARM64, as programs that are one file, and also machines without an operating system.
 - **An IDE of its own**, written in Crucio.
@@ -148,7 +148,7 @@ cmake --build build
 build/crucio run tests/programs/basics.cru
 ```
 
-Without the package the result can only check syntax. Linking uses the C library of the system if its files are there: on Linux those of the packages `libc6-dev` and `gcc`, on macOS the Xcode command line tools, and on Windows the C++ build tools of Visual Studio. Otherwise the compiler uses its own, which are musl for Linux and mingw-w64 for Windows. Their licenses are in the archives in `runtime/`.
+Without the package the result can only check syntax. Linking uses the C library of the system if its files are there: on Linux those of the packages `libc6-dev` and `gcc`, on macOS the Xcode command line tools, and on Windows the C++ build tools of Visual Studio. Otherwise the compiler uses its own, which are musl or the names in glibc for Linux, and mingw-w64 for Windows. Their licenses are in the archives in `runtime/`.
 
 On Windows, give the first command the folder with forward slashes, build with `cmake --build build --config Release`, and find the compiler at `build/Release/crucio.exe`.
 
@@ -212,6 +212,7 @@ What other people made keeps its own license:
 | LLVM, Clang and LLD, inside of the compiler | Apache 2.0 with LLVM Exceptions |
 | zlib, zstd and libxml2, inside of the compiler | zlib, BSD and MIT |
 | musl and mingw-w64, for programs that use nothing of the system | MIT, and the licenses in the archives in `runtime` |
+| The headers of glibc and Linux, for programs that use the glibc of a system | LGPL 2.1 and GPL 2 with the exception for system calls, which leave your programs free |
 | SDL, in the IDE | zlib |
 | The fonts Inter and JetBrains Mono, in the IDE | SIL Open Font License |
 

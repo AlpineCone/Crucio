@@ -59,6 +59,8 @@ if(LLVMClangStatic_FOUND)
   embed_archive("${CMAKE_CURRENT_SOURCE_DIR}/runtime/linux.tar.zst" packedLinux 8000000 "${linuxLibrary}")
   set(windowsLibrary "${CMAKE_CURRENT_BINARY_DIR}/Windows.cpp")
   embed_archive("${CMAKE_CURRENT_SOURCE_DIR}/runtime/windows.tar.zst" packedWindows 100000000 "${windowsLibrary}")
+  set(glibcLibrary "${CMAKE_CURRENT_BINARY_DIR}/Glibc.cpp")
+  embed_archive("${CMAKE_CURRENT_SOURCE_DIR}/runtime/glibc.tar.zst" packedGlibc 20000000 "${glibcLibrary}")
   set(macosLibrary "${CMAKE_CURRENT_BINARY_DIR}/Macos.cpp")
   embed_archive("${CMAKE_CURRENT_SOURCE_DIR}/runtime/macos.tar.zst" packedMacos 1000000 "${macosLibrary}")
   include(cmake/EmbedLibrary.cmake)
@@ -69,6 +71,7 @@ if(LLVMClangStatic_FOUND)
     source/c/Archives.cpp
     source/c/Clang.cpp
     source/c/Compile.cpp
+    source/c/ObjectFiles.cpp
     source/c/Headers.cpp
     source/c/SystemLibrary.cpp)
   set_target_properties(crucioClang PROPERTIES CXX_STANDARD 20)
@@ -77,6 +80,7 @@ if(LLVMClangStatic_FOUND)
     ${clangHeaders}
     ${linuxLibrary}
     ${windowsLibrary}
+    ${glibcLibrary}
     ${macosLibrary}
     "${CMAKE_CURRENT_BINARY_DIR}/Library.cpp"
     source/backend/CodeGenerator.cpp

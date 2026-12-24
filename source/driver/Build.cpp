@@ -3,6 +3,7 @@
 #include "backend/DebugMap.h"
 #include "backend/Linker.h"
 #include "c/ExportHeader.h"
+#include "c/ObjectFiles.h"
 #include "driver/Analysis.h"
 #include "driver/Files.h"
 #include "driver/Project.h"
@@ -78,6 +79,10 @@ bool parseOptions(const std::vector<std::string>& arguments, bool runs, Options&
         }
         if (argument == "--self-contained") {
             options.isSelfContained = true;
+            continue;
+        }
+        if (argument == "--loads-libraries") {
+            options.loadsLibraries = true;
             continue;
         }
         if (argument == "--library" && options.target.runsTests) {
@@ -268,9 +273,6 @@ bool compile(Options& options, Analysis& analysis) {
         }
     }
     if (options.isSelfContained) {
-        if (options.target.kind == OutputKind::SharedLibrary && llvm::Triple(tripleOf(options)).isOSLinux()) {
-            return fail("a shared library uses the C library of the system, so give the folder where that is with '--sysroot'");
-        }
         if (std::ranges::any_of(options.cSources, isCppSource)) {
             return fail("C++ files need the C++ library of the system, so give the folder where that is with '--sysroot'");
         }
@@ -311,11 +313,20 @@ bool compile(Options& options, Analysis& analysis) {
     }
 
     LinkOptions linking;
-    // One for the Crucio code, one for each C file, and one for the runtime.
+    std::vector<std::string> fromC;
+    std::string messages;
+    const bool isGood = compileSources(options.cSources, options.packageSources, cOptions(options), options.target, fromC, messages);
+    std::cerr << messages;
+    if (!isGood) {
+        return false;
+    }
+    linking.usesCpp = std::ranges::any_of(options.cSources, isCppSource);
+
+    // One for the Crucio code, one for the runtime, and one for the debugger.
     const bool needsRuntime = target->getTargetTriple().isWindowsMSVCEnvironment() || !program.target.hasSystem() ||
                               (target->getTargetTriple().isMacOSX() && !(options.cSources.empty() && options.objects.empty()));
     const bool hasDebugger = options.target.debugMap != nullptr;
-    const size_t made = 1 + options.cSources.size() + (needsRuntime ? 1 : 0) + (hasDebugger ? 1 : 0);
+    const size_t made = 1 + (needsRuntime ? 1 : 0) + (hasDebugger ? 1 : 0);
     const llvm::scope_exit cleanup([&] {
         for (size_t i = 0; i < made && i < linking.objects.size(); ++i) {
             llvm::sys::fs::remove(linking.objects[i]);
@@ -331,37 +342,23 @@ bool compile(Options& options, Analysis& analysis) {
     if (!writeObject(*module, *target, linking.objects[0], problem)) {
         return fail(problem);
     }
-    for (size_t i = 0; i < options.cSources.size(); ++i) {
-        const std::string& source = options.cSources[i];
-        std::string messages;
-        const bool isGood = compileC(source, cOptions(options), options.target, linking.objects[i + 1], messages);
-        std::cerr << messages;
-        if (!isGood) {
-            return fail("'" + source + "' could not be compiled");
-        }
-        linking.usesCpp |= isCppSource(source);
+    if (needsRuntime && !compileRuntime(cOptions(options), linking.objects[1], problem)) {
+        return fail("the runtime could not be compiled\n" + problem);
     }
-    if (needsRuntime) {
-        std::string messages;
-        if (!compileRuntime(cOptions(options), linking.objects[1 + options.cSources.size()], messages)) {
-            return fail("the runtime could not be compiled\n" + messages);
-        }
+    if (hasDebugger && !compileDebugger(cOptions(options), linking.objects.back(), problem)) {
+        return fail("the debugger could not be compiled\n" + problem);
     }
-    if (hasDebugger) {
-        std::string messages;
-        if (!compileDebugger(cOptions(options), linking.objects.back(), messages)) {
-            return fail("the debugger could not be compiled\n" + messages);
-        }
-    }
+    linking.objects.insert(linking.objects.end(), fromC.begin(), fromC.end());
     linking.objects.insert(linking.objects.end(), options.objects.begin(), options.objects.end());
     if (options.target.kind == OutputKind::StaticLibrary) {
         const std::string ending = target->getTargetTriple().isOSWindows() ? ".obj" : ".o";
         std::vector<std::pair<std::string, std::string>> members;
         for (size_t i = 0; i < linking.objects.size(); ++i) {
-            const std::string name = i == 0                              ? llvm::sys::path::stem(options.source).str() + ending
-                                     : i <= options.cSources.size() ? llvm::sys::path::filename(options.cSources[i - 1]).str() + ending
-                                     : i < made                          ? "crucioRuntime" + ending
-                                                                         : llvm::sys::path::filename(linking.objects[i]).str();
+            const std::string name = i == 0     ? llvm::sys::path::stem(options.source).str() + ending
+                                     : i < made ? "crucioRuntime" + ending
+                                     : i < made + fromC.size()
+                                         ? llvm::sys::path::filename(options.cSources[i - made]).str() + ending
+                                         : llvm::sys::path::filename(linking.objects[i]).str();
             members.emplace_back(name, linking.objects[i]);
         }
         return makeArchive(members, options.output, target->getTargetTriple(), problem) ||
@@ -408,6 +405,8 @@ Options optionsFor(const Options& options, const ProjectGraph& graph, const Proj
     const auto append = [](std::vector<std::string>& all, const std::vector<std::string>& more) { all.insert(all.end(), more.begin(), more.end()); };
     append(made.includePaths, graph.includeFolders);
     append(made.defines, graph.definitions);
+    made.packageSources = graph.packageFiles;
+    made.loadsLibraries = graph.loadsLibraries;
     if (output.kind == OutputKind::Object && !options.target.runsTests) {
         chooseLibrary(made);
         return made; // It has only the Crucio code.

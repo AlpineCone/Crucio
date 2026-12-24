@@ -29,6 +29,10 @@ bool hasSystemLibrary(const llvm::Triple& triple);
 /// Links an executable or a shared library inside this process. Returns false and sets `problem` if that fails.
 bool link(const LinkOptions& options, const llvm::Triple& triple, std::string& problem);
 
+/// Makes a shared library for Linux that only says which names the real one has. `name`
+/// is what programs look for, and `script` has the versions of the names.
+bool linkNames(const std::string& object, const std::string& script, const std::string& name, const std::string& output, std::string& problem);
+
 /// Puts object files into a static library. `members` has the name of each one
 /// there. Returns false and sets `problem` if that fails.
 bool makeArchive(const std::vector<std::pair<std::string, std::string>>& members, const std::string& output,

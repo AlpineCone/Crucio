@@ -15,11 +15,13 @@ namespace crucio {
 struct Options {
     std::string source;
     std::vector<std::string> cSources;
+    std::set<std::string> packageSources; ///< Those of them that belong to packages, whose warnings are not for the user.
     std::vector<std::string> objects; ///< Object files and libraries that exist already.
     std::string output;
     std::string header; ///< Where the C header of a library goes. Empty for next to it.
     std::string sysroot;
     bool isSelfContained = false; ///< Whether programs need nothing from the system, not even to be linked.
+    bool loadsLibraries = false; ///< Whether it loads libraries of the system while it runs. See `Project` in std.projects.
     std::string linkerScript;
     std::string runner; ///< Runs a program for another system.
     std::vector<std::string> libraries;
