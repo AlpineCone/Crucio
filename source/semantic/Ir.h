@@ -402,6 +402,7 @@ struct TargetNames {
     std::string operatingSystem = "Linux";
     std::string architecture = "X64";
     std::string buildMode = "Debug";
+    bool isAndroid = false;
 };
 
 /// Everything that code generation needs from all modules.

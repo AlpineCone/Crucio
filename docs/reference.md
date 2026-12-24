@@ -740,7 +740,7 @@ comptime for (field in typeInfo<T>().fields)
 | `embed("path")` | A file's bytes |
 | `compileError("text")` | Stops compilation with a message, if this code is not dropped |
 
-`target.operatingSystem`, `target.architecture` and `target.buildMode` tell what the program is built for: `.Linux`, `.MacOs` or `.Windows`; `.X64` or `.Arm64`; `.Debug`, `.ReleaseSafe` or `.ReleaseFast`.
+`target.operatingSystem`, `target.architecture` and `target.buildMode` tell what the program is built for: `.Linux`, `.MacOs` or `.Windows`; `.X64` or `.Arm64`; `.Debug`, `.ReleaseSafe` or `.ReleaseFast`. For Android, `target.operatingSystem` is `.Linux`, which it is built on, and `target.isAndroid` is true.
 
 Each of the `fields` has a `name`, `typeName`, `offset` and `isPublic`. In a `comptime for`, `field.Type` is its type, and `field.pointerIn(&value)` is a pointer to that field of `value`. Each of the `variants` has a `name`, `number` and `dataCount`.
 
@@ -1226,7 +1226,7 @@ crucio build --target aarch64-linux
 crucio build --target x86_64-windows --kind shared-library
 ```
 
-The first targets are `x86_64` and `aarch64`, each for `linux`, `macos` and `windows`. The project file can list several, and one command then builds them all.
+The first targets are `x86_64` and `aarch64`, each for `linux`, `macos`, `windows` and `android`. The project file can list several, and one command then builds them all.
 
 - Compile-time code sees the target's sizes, layout and `target` value, never those of the machine that is building.
 - Programs need no files of the target's system. If there are none, or with `--self-contained`, the compiler uses what it brings along:
@@ -1237,11 +1237,13 @@ The first targets are `x86_64` and `aarch64`, each for `linux`, `macos` and `win
 | Linux, for shared libraries and with `loadsLibraries` | the names in glibc 2.31 | a Linux with glibc from 2020 or newer |
 | Windows | mingw-w64 | Windows 10 or newer |
 | macOS | the names in the library of the system | macOS 12 or newer |
+| Android | the names in the libraries of the system | Android 10 or newer |
 
 - The compiler compiles musl and mingw-w64 itself the first time they are needed, which takes a few seconds, and keeps the result in the user's folder for such files.
 - C files and `import c` work the same way for Linux and Windows, with the headers of musl and mingw-w64. For macOS they need Apple's headers, whose license does not allow shipping them.
 - `--sysroot` says where the headers and libraries of a system are, to use those instead. C++ files always need the C++ library of a system.
 - Musl is inside of the program, so such a program cannot load libraries of the system while it runs. Code that does so, as SDL does for windows and sound, says `loadsLibraries = true` in its `project.cru`, or `--loads-libraries` without one. This holds for every program that uses the package. The program then uses the glibc of the system where it runs. It comes out the same on every computer that builds it, unless it has C++ files or needs other libraries of the system.
+- Android has no programs, only apps that load libraries. So a program becomes `lib<name>.so`, with `main` as a function that the app can call. What it prints goes to the log of the phone, under the name `crucio`. C files get the headers of Android's own C library, OpenGL ES, Vulkan and the rest of its native interface. The app around the library is the work of another tool, such as the one of a game engine.
 - Files of a program can also be assembly: `.s`, or `.S` with the preprocessor of C.
 - `crucio run` for another target stops after building, unless `--runner` names an emulator. `crucio test` needs one. Longer names of targets, such as `aarch64-unknown-linux-musl`, work as well.
 

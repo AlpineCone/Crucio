@@ -2214,7 +2214,7 @@ crucio build --mode release-safe --target x86_64-windows
 crucio build --mode release-safe --target aarch64-linux
 ```
 
-The processors are `x86_64` and `aarch64`, and the systems `linux`, `windows` and `macos`. A program for Linux contains its C library, so one file runs on every distribution. C libraries that you use must exist for the target too.
+The processors are `x86_64` and `aarch64`, and the systems `linux`, `windows`, `macos` and `android`. A program for Linux contains its C library, so one file runs on every distribution. For Android it becomes a library that an app loads. C libraries that you use must exist for the target too.
 
 ### Libraries
 

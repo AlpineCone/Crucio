@@ -61,6 +61,8 @@ if(LLVMClangStatic_FOUND)
   embed_archive("${CMAKE_CURRENT_SOURCE_DIR}/runtime/windows.tar.zst" packedWindows 100000000 "${windowsLibrary}")
   set(glibcLibrary "${CMAKE_CURRENT_BINARY_DIR}/Glibc.cpp")
   embed_archive("${CMAKE_CURRENT_SOURCE_DIR}/runtime/glibc.tar.zst" packedGlibc 20000000 "${glibcLibrary}")
+  set(androidLibrary "${CMAKE_CURRENT_BINARY_DIR}/Android.cpp")
+  embed_archive("${CMAKE_CURRENT_SOURCE_DIR}/runtime/android.tar.zst" packedAndroid 20000000 "${androidLibrary}")
   set(macosLibrary "${CMAKE_CURRENT_BINARY_DIR}/Macos.cpp")
   embed_archive("${CMAKE_CURRENT_SOURCE_DIR}/runtime/macos.tar.zst" packedMacos 1000000 "${macosLibrary}")
   include(cmake/EmbedLibrary.cmake)
@@ -81,6 +83,7 @@ if(LLVMClangStatic_FOUND)
     ${linuxLibrary}
     ${windowsLibrary}
     ${glibcLibrary}
+    ${androidLibrary}
     ${macosLibrary}
     "${CMAKE_CURRENT_BINARY_DIR}/Library.cpp"
     source/backend/CodeGenerator.cpp

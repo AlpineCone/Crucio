@@ -10,6 +10,7 @@ import pathlib
 import re
 import shutil
 import stat
+import struct
 import subprocess
 import sys
 import tempfile
@@ -275,6 +276,78 @@ void loadAll(void) {}
         expect("run with glibc", crucio(folder, "run"), 0, "first 1", "folder 1, errno 0, loaded 1, exp 2.718", "last 10")
 
 
+def android(root):
+    """A program for Android is a library with 'main', and needs only libraries of the phone."""
+    folder = root / "android"
+    write(folder, {
+        "project.cru": """Project project = Project
+{
+    name = "app",
+    files = if (target.isAndroid) ["phone.c"] else [],
+    libraries = if (target.isAndroid) ["android", "vulkan"] else [],
+};
+""",
+        "source/main.cru": """import std.console;
+extern "C" int32 levelOfSystem();
+void main()
+{
+    comptime if (target.isAndroid) { console.printLine("level {unsafe levelOfSystem()}"); }
+    console.printLine("{target.operatingSystem == .Linux}");
+}
+""",
+        "phone.c": """#include <android/log.h>
+#include <android/native_window.h>
+#include <jni.h>
+#include <math.h>
+#include <stdlib.h>
+#include <sys/stat.h>
+#include <vulkan/vulkan.h>
+#ifndef __ANDROID__
+#error "not for Android"
+#endif
+static _Thread_local int number;
+static void last(void) {}
+int levelOfSystem(void) {
+    struct stat state;
+    unsigned version = 0;
+    atexit(last);
+    vkEnumerateInstanceVersion(&version);
+    number += stat("/", &state) + (int)sin(version) + ANativeWindow_getWidth(NULL);
+    __android_log_print(ANDROID_LOG_INFO, "test", "%d", number);
+    return __ANDROID_API__;
+}
+""",
+    })
+    for architecture, machine in (("x86_64", 62), ("aarch64", 183)):
+        expect("android", crucio(folder, "build", "--target", f"{architecture}-android"), 0, "libapp.so")
+        path = folder / f"build/{architecture}-android/debug/libapp.so"
+        if not path.exists():
+            continue
+        kind, foundMachine, needed, names, alignment = read_library(path.read_bytes())
+        if (kind, foundMachine) != (3, machine) or "main" not in names or alignment < 16384:
+            problems.append(f"the library for Android on {architecture} is of kind {kind}, for {foundMachine}, with pages of {alignment}")
+        others = needed - {"libc.so", "libm.so", "libdl.so", "liblog.so", "libandroid.so", "libvulkan.so"}
+        if others or "libc.so" not in needed:
+            problems.append(f"the library for Android on {architecture} needs {needed}")
+
+
+def read_library(data):
+    """The kind, the processor, the needed libraries, the names for others and the size of pages of a 64-bit ELF file."""
+    kind, machine = struct.unpack_from("<HH", data, 16)
+    start, = struct.unpack_from("<Q", data, 32)
+    size, count = struct.unpack_from("<HH", data, 54)
+    parts = [struct.unpack_from("<IIQQQQQQ", data, start + i * size) for i in range(count)]
+    place = lambda address: next(address - part[3] + part[2] for part in parts if part[0] == 1 and part[3] <= address < part[3] + part[5])
+    dynamic = next(part for part in parts if part[0] == 2)
+    entries = [struct.unpack_from("<QQ", data, dynamic[2] + i) for i in range(0, dynamic[5], 16)]
+    table = dict(entries)
+    texts = place(table[5])
+    text = lambda offset: data[texts + offset:data.index(0, texts + offset)].decode()
+    symbols = [struct.unpack_from("<IBBH", data, i) for i in range(place(table[6]), texts, 24)] if table[6] < table[5] else []
+    names = {text(symbol[0]) for symbol in symbols if symbol[3] != 0 and 0 < symbol[0] < table[10]}
+    return kind, machine, {text(value) for tag, value in entries if tag == 1}, names, min(part[7] for part in parts if part[0] == 1)
+
+
 def mistakes(root):
     cases = {
         "no value": ("int32 a = 3;", "a value with the name 'project'"),
@@ -384,7 +457,7 @@ def remove(function, path, _):
 
 root = pathlib.Path(tempfile.mkdtemp(prefix="crucio-projects-")).resolve()
 try:
-    for part in (new_project, outputs, windows_and_frameworks, kept_objects, system_library, mistakes, packages):
+    for part in (new_project, outputs, windows_and_frameworks, kept_objects, system_library, android, mistakes, packages):
         part(root)
 finally:
     shutil.rmtree(root, onerror=remove)
