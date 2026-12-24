@@ -1,2 +1,4 @@
 * text=auto eol=lf
 *.zst binary
+packages/sdl/SDL/** -text linguist-vendored
+packages/sdl/linux/** -text linguist-vendored

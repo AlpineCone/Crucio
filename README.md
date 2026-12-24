@@ -99,11 +99,10 @@ Start `crucio-ide`, or press **Run** in it. Everything works with the mouse, and
 - Every project opens as it was left: with the same files, cursors and breakpoints.
 - Colors, fonts and sizes can be changed in the settings.
 
-To build it, SDL is needed first. The start of the file `get_sdl.py` says what that takes on Linux:
+It is written in Crucio, and builds with nothing but the compiler. The first time takes about half a minute longer, because Crucio compiles SDL as well:
 
 ```
 cd ide
-python get_sdl.py
 crucio run --mode release-safe
 ```
 
@@ -213,7 +212,8 @@ What other people made keeps its own license:
 | zlib, zstd and libxml2, inside of the compiler | zlib, BSD and MIT |
 | musl and mingw-w64, for programs that use nothing of the system | MIT, and the licenses in the archives in `runtime` |
 | The headers of glibc and Linux, for programs that use the glibc of a system | LGPL 2.1 and GPL 2 with the exception for system calls, which leave your programs free |
-| SDL, in the IDE | zlib |
+| [SDL](packages/sdl/SDL/LICENSE.txt), in the IDE and in `packages/sdl` | zlib |
+| [Headers for Linux](packages/sdl/linux/licenses) that SDL is compiled with | MIT and similar, and LGPL 2.1 |
 | The fonts Inter and JetBrains Mono, in the IDE | SIL Open Font License |
 
 The downloads have the texts of all these licenses in the folder `licenses`.

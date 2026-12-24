@@ -1,35 +1,6 @@
-// See docs/sdl3.md for how the folder 'external' is filled.
 Project project = Project
 {
     name = "bounce",
     outputs = [Output { name = "bounce", hasConsole = false }],
-    includeFolders = switch (target.operatingSystem)
-    {
-        .Windows => ["external/windows/include"],
-        .MacOs => ["external/macos/include"],
-        else => ["external/linux/include"],
-    },
-    files = switch (target.operatingSystem)
-    {
-        .Windows => ["external/windows/lib/SDL3-static.lib"],
-        .MacOs => ["external/macos/lib/libSDL3.a"],
-        else => ["external/linux/lib/libSDL3.a"],
-    },
-    libraries = switch (target.operatingSystem)
-    {
-        .Windows => windowsLibraries,
-        .MacOs => ["iconv", "objc"],
-        else => ["m"],
-    },
-    frameworks = macLibraries,
+    dependencies = [Dependency { name = "sdl", path = "../../packages/sdl" }],
 };
-
-[]string windowsLibraries = [
-    "user32", "gdi32", "shell32", "advapi32", "winmm", "imm32", "ole32", "oleaut32", "version", "uuid", "setupapi",
-    "cfgmgr32", "dinput8",
-];
-
-[]string macLibraries = [
-    "Cocoa", "Carbon", "Foundation", "IOKit", "CoreVideo", "CoreMedia", "CoreAudio", "AudioToolbox", "AVFoundation",
-    "CoreHaptics", "GameController", "ForceFeedback", "Metal", "QuartzCore", "UniformTypeIdentifiers",
-];

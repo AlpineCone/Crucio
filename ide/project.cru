@@ -1,12 +1,7 @@
-// 'python get_sdl.py' puts SDL into the folder 'external'.
 Project project = Project
 {
     name = "crucio-ide",
     outputs = [Output { name = "crucio-ide", hasConsole = false }],
-    includeFolders = ["external/include"],
-    files = if (target.operatingSystem == .Windows) ["external/SDL3.lib"] else ["external/libSDL3.a"],
-    libraries = switch (target.operatingSystem) { .Windows => windowsLibraries, .MacOs => ["iconv", "objc"], else => ["m"] },
-    frameworks = ["Cocoa", "Carbon", "CoreVideo", "IOKit", "Metal", "QuartzCore", "UniformTypeIdentifiers"],
+    // Crucio compiles SDL as well, and keeps the result for the next time.
+    dependencies = [Dependency { name = "sdl", path = "../packages/sdl" }],
 };
-
-[]string windowsLibraries = ["shell32", "gdi32", "winmm", "imm32", "ole32", "oleaut32", "version", "uuid", "setupapi", "cfgmgr32"];

@@ -18,6 +18,10 @@ IDE = pathlib.Path(__file__).resolve().parent
 README = """Start '{program}'. The compiler '{compiler}' next to it is all that it needs.
 {more}
 The compiler works without the IDE too: '{compiler} help' shows how.
+
+The folder 'packages' has SDL3 for your own projects. Copy it into a project, and name it in 'project.cru':
+
+    dependencies = [Dependency {{ name = "sdl", path = "packages/sdl" }}],
 """
 
 
@@ -30,8 +34,12 @@ def main():
         folder = pathlib.Path(temporary) / "Crucio"
         licenses = folder / "licenses"
         licenses.mkdir(parents=True)
-        for path in [*(IDE / "source" / "assets").glob("*-license.txt"), IDE / "external" / "SDL-license.txt"]:
+        for path in (IDE / "source" / "assets").glob("*-license.txt"):
             shutil.copy(path, licenses)
+        # For projects that use SDL, see docs/sdl3.md.
+        sdl = IDE.parent / "packages" / "sdl"
+        shutil.copytree(sdl, folder / "packages" / "sdl", ignore=shutil.ignore_patterns("build"))
+        shutil.copy(sdl / "SDL" / "LICENSE.txt", licenses / "SDL-license.txt")
         shutil.copy(IDE.parent / "LICENSE", folder / "LICENSE.txt")
         # Those of the C libraries that the compiler brings for other systems.
         for system in ("linux", "glibc", "windows"):

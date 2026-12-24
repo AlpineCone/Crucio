@@ -2,7 +2,7 @@
 
 usage: python tests/ide.py <crucio> [file for the picture]
 
-SDL has to be there already, see ide/get_sdl.py.
+Crucio compiles SDL for it, which takes about half a minute the first time.
 """
 
 import os

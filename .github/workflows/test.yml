@@ -63,18 +63,8 @@ jobs:
         run: which gdb || (sudo apt-get update && sudo apt-get install -y gdb)
       - name: Programs, traps and errors
         run: $PYTHON tests/run.py $CRUCIO
-      - name: SDL for the IDE
-        if: matrix.name != 'Linux with sanitizers' && !cancelled() && steps.build.outcome == 'success'
-        id: sdl
-        run: |
-          if [ "$RUNNER_OS" = Linux ]; then
-            sudo apt-get update
-            sudo apt-get install -y libx11-dev libxext-dev libxrandr-dev libxcursor-dev libxi-dev libxfixes-dev libxss-dev \
-              libxtst-dev libxkbcommon-dev libwayland-dev wayland-protocols libegl-dev libgl-dev libdbus-1-dev libibus-1.0-dev
-          fi
-          $PYTHON ide/get_sdl.py
       - name: IDE
-        if: "!cancelled() && steps.sdl.outcome == 'success'"
+        if: "!cancelled() && steps.build.outcome == 'success' && matrix.name != 'Linux with sanitizers'"
         id: ide
         run: |
           $PYTHON tests/ide.py $CRUCIO package/window.bmp
@@ -94,23 +84,14 @@ jobs:
       - name: Samples in the guide
         if: "!cancelled() && steps.build.outcome == 'success'"
         run: $PYTHON tests/guide.py $CRUCIO
-      - name: SDL3 tutorial
-        if: "!cancelled() && steps.sdl.outcome == 'success'"
+      - name: SDL3 example
+        if: "!cancelled() && steps.ide.outcome == 'success'"
         run: |
-          # The commands in docs/sdl3.md.
-          crucio=$PWD/$CRUCIO
-          cd examples/sdl3
-          case "$RUNNER_OS" in
-            Windows) folder=windows; options="-DCMAKE_POLICY_DEFAULT_CMP0091=NEW -DCMAKE_MSVC_RUNTIME_LIBRARY=MultiThreaded" ;;
-            macOS) folder=macos; options=-DCMAKE_BUILD_TYPE=Release ;;
-            *) folder=linux; options=-DCMAKE_BUILD_TYPE=Release ;;
-          esac
-          git clone --depth 1 --branch release-3.4.22 https://github.com/libsdl-org/SDL.git build/sdl
-          cmake -S build/sdl -B build/sdl-build -DSDL_STATIC=ON -DSDL_SHARED=OFF -DCMAKE_INSTALL_LIBDIR=lib $options
-          cmake --build build/sdl-build --config Release --parallel
-          cmake --install build/sdl-build --config Release --prefix external/$folder
-          "$crucio" build
-          "$crucio" build --mode release-safe
+          $CRUCIO build --project examples/sdl3
+          $CRUCIO build --project examples/sdl3 --mode release-safe
+          # As docs/sdl3.md shows it. This uses nothing of the system.
+          $CRUCIO build --project examples/sdl3 --mode release-safe --target x86_64-windows --self-contained
+          $CRUCIO build --project examples/sdl3 --mode release-safe --target x86_64-linux
       - name: Language server
         if: "!cancelled() && steps.build.outcome == 'success'"
         run: $PYTHON tests/languageServer.py $CRUCIO ${{ matrix.name == 'Linux with sanitizers' && '15' || '60' }}
