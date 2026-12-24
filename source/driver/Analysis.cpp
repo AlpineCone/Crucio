@@ -26,6 +26,7 @@ std::string fullTriple(const std::string& name) {
     const auto [architecture, system] = llvm::StringRef(name).split('-');
     const std::string rest = llvm::StringSwitch<std::string>(system)
                                  .Case("linux", "-unknown-linux-gnu")
+                                 .Case("android", "-unknown-linux-android29")
                                  .Case("macos", "-apple-macosx12.0")
                                  .Case("windows", "-pc-windows-msvc")
                                  .Case("none", "-unknown-none-elf")
@@ -47,6 +48,10 @@ bool needsSystem(const Options& options) {
 void chooseLibrary(Options& options) {
     llvm::Triple triple(tripleOf(options));
     if (!hasOwnLibrary(triple) || !options.sysroot.empty()) {
+        return;
+    }
+    if (triple.isAndroid()) {
+        options.isSelfContained = true;
         return;
     }
     // Libraries of the system need its C library, so musl cannot be in the same program. This is not
@@ -82,7 +87,8 @@ bool readProgram(const Options& options, const FileReader& read, Analysis& analy
                                .architecture = triple.isAArch64() ? "Arm64" : "X64",
                                .buildMode = options.target.mode == BuildMode::Debug         ? "Debug"
                                        : options.target.mode == BuildMode::ReleaseSafe ? "ReleaseSafe"
-                                                                                       : "ReleaseFast"};
+                                                                                       : "ReleaseFast",
+                               .isAndroid = triple.isAndroid()};
     analysis.headers = std::make_unique<Headers>(cOptions(options), analysis.program);
     return true;
 }

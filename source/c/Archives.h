@@ -20,6 +20,7 @@ extern const PackedArchive packedClangHeaders;
 extern const PackedArchive packedLinux;   ///< See tools/pack_linux.py.
 extern const PackedArchive packedWindows; ///< See tools/pack_windows.py.
 extern const PackedArchive packedGlibc;   ///< See tools/pack_glibc.py.
+extern const PackedArchive packedAndroid; ///< See tools/pack_android.py.
 extern const PackedArchive packedMacos;   ///< See tools/pack_macos.py.
 
 /// The names and contents of the files in an archive.
@@ -34,6 +35,8 @@ const ArchiveFiles& linuxFiles();
 const ArchiveFiles& windowsFiles();
 /// The headers of glibc and Linux, and the names in the libraries.
 const ArchiveFiles& glibcFiles();
+/// The headers of the libraries of Android, and the names in them.
+const ArchiveFiles& androidFiles();
 /// The names in the system library of macOS.
 const ArchiveFiles& macosFiles();
 

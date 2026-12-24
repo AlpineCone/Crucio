@@ -23,6 +23,8 @@ extern const char* const macosRuntime;
 extern const char* const linuxRuntime;
 /// The text of `runtime/glibc.c`.
 extern const char* const glibcRuntime;
+/// The text of `runtime/android.c`.
+extern const char* const androidRuntime;
 /// The text of `runtime/debugger.c`.
 extern const char* const debuggerRuntime;
 

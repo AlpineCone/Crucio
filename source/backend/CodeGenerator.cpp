@@ -76,7 +76,7 @@ public:
         if (!hasNoSystem(target.getTargetTriple())) {
             module->setPICLevel(llvm::PICLevel::BigPIC);
         }
-        if (!hasNoSystem(target.getTargetTriple()) && kind == OutputKind::Executable) {
+        if (!hasNoSystem(target.getTargetTriple()) && !target.getTargetTriple().isAndroid() && kind == OutputKind::Executable) {
             // Other code may become part of a shared library.
             module->setPIELevel(llvm::PIELevel::Large);
         }
